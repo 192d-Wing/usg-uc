@@ -149,8 +149,12 @@ func handshakeRecord(recSeq uint64, msgSeq uint16, body int) []byte {
 }
 
 // SEC-010: one forged, malformed plaintext ChangeCipherSpec must not make us
-// send the genuine peer an alert. Without the gate it does (second half), so
-// a pion upgrade that changes this shows up here.
+// send the genuine peer an alert. pion v3.1.5 did, without the gate; since
+// v3.1.16 pion itself discards epoch-0 records other than handshake once its
+// handshake has completed (conn.go handleIncomingPacket: "discarded control
+// record from the old plaintext epoch"), so the gate is a second line here.
+// The second half pins that pion behaviour: a pion upgrade that brings the
+// alert back shows up here.
 func TestMalformedChangeCipherSpecDoesNotAlertThePeer(t *testing.T) {
 	for _, role := range []Role{RoleServer, RoleClient} {
 		victim, other, inj := establishedPair(t, role)
@@ -169,9 +173,12 @@ func TestMalformedChangeCipherSpecDoesNotAlertThePeer(t *testing.T) {
 	victim, other, inj := establishedPair(t, RoleServer)
 	victim.gate.established.Store(false)
 	inj.inject(plaintextRecord(20, 9, 2))
-	if err := readOutcome(other, 5*time.Second); !errors.Is(err, io.EOF) {
-		t.Fatalf("without the gate the genuine peer's Read returned %v; "+
-			"pion used to send it a fatal alert (io.EOF)", err)
+	if err := readOutcome(other, 2*time.Second); !isDeadline(err) {
+		t.Fatalf("without the gate the genuine peer's Read returned %v; pion v3.1.16 "+
+			"discards an epoch-0 ChangeCipherSpec after the handshake and sends nothing", err)
+	}
+	if err := readOutcome(victim, 300*time.Millisecond); !isDeadline(err) {
+		t.Fatalf("without the gate the association ended: %v", err)
 	}
 }
 
@@ -349,19 +356,23 @@ func TestForgedUnprotectedAlertsDoNotEndAnEstablishedAssociation(t *testing.T) {
 	}
 }
 
-// What the gate is for: without it, one forged unprotected close_notify ends
-// an established pion association and makes pion send a genuine close_notify
-// to the real peer. If a pion upgrade changes that, this test fails and the
-// gate can be reconsidered.
-func TestPionHonoursUnprotectedCloseNotifyAfterHandshake(t *testing.T) {
+// pion v3.1.5 ended an established association on one forged unprotected
+// close_notify and answered it with a genuine close_notify to the real peer;
+// that is what the gate was written against. Since v3.1.16 pion discards
+// epoch-0 alerts once its handshake has completed, so without the gate the
+// association stays up and the real peer is told nothing. The gate stays as
+// a second line and still bounds the handshake-class records pion does act
+// on (TestHandshakeFloodAfterHandshakeIsBounded). If a pion upgrade brings
+// the old behaviour back, this test fails.
+func TestPionDiscardsUnprotectedCloseNotifyAfterHandshake(t *testing.T) {
 	victim, other, inj := establishedPair(t, RoleServer)
 	victim.gate.established.Store(false)
 	inj.inject(plaintextRecord(21, 1, 1, 0))
-	if err := readOutcome(victim, 5*time.Second); !errors.Is(err, io.EOF) {
-		t.Fatalf("victim Read returned %v, want io.EOF", err)
+	if err := readOutcome(victim, 2*time.Second); !isDeadline(err) {
+		t.Fatalf("victim Read returned %v; pion v3.1.16 discards an epoch-0 close_notify after the handshake", err)
 	}
-	if err := readOutcome(other, 5*time.Second); !errors.Is(err, io.EOF) {
-		t.Fatalf("genuine peer Read returned %v, want io.EOF (close_notify from the victim)", err)
+	if err := readOutcome(other, 300*time.Millisecond); !isDeadline(err) {
+		t.Fatalf("genuine peer Read returned %v; nothing should have been sent to it", err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
@@ -24,7 +26,11 @@ import (
 	"time"
 
 	"github.com/pion/dtls/v3"
+	"github.com/pion/dtls/v3/pkg/crypto/ciphersuite"
 	dtlselliptic "github.com/pion/dtls/v3/pkg/crypto/elliptic"
+	"github.com/pion/dtls/v3/pkg/crypto/prf"
+	"github.com/pion/dtls/v3/pkg/protocol"
+	"github.com/pion/dtls/v3/pkg/protocol/recordlayer"
 
 	dtlssession "github.com/192d-Wing/usg-uc/sidecar/dtls-terminator"
 	"github.com/192d-Wing/usg-uc/sidecar/dtls-terminator/ipc"
@@ -461,16 +467,77 @@ func rawPionPeer(t *testing.T, s *liveSession, priv *ecdsa.PrivateKey, der []byt
 	return conn
 }
 
+// protectedMalformedAlert returns one epoch-1 record, protected under the
+// key the sidecar (DTLS server) writes with, that holds a 1-byte alert. The
+// keys are derived from the raw pion peer's exported state.
+func protectedMalformedAlert(t *testing.T, peer *dtls.Conn, seq uint64) []byte {
+	t.Helper()
+	state, ok := peer.ConnectionState()
+	if !ok {
+		t.Fatal("the pion peer has no connection state")
+	}
+	raw, err := state.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The fields of pion's serialized state that the keys need (gob matches
+	// them by name).
+	var exported struct {
+		LocalRandom   [32]byte
+		RemoteRandom  [32]byte
+		CipherSuiteID uint16
+		MasterSecret  []byte
+		IsClient      bool
+	}
+	if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&exported); err != nil {
+		t.Fatal(err)
+	}
+	if !exported.IsClient || exported.CipherSuiteID != uint16(dtls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384) {
+		t.Fatalf("unexpected peer state: client %v, suite %#x", exported.IsClient, exported.CipherSuiteID)
+	}
+	keys, err := prf.GenerateEncryptionKeys(exported.MasterSecret, exported.LocalRandom[:],
+		exported.RemoteRandom[:], 0, 32, 4, sha512.New384)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := ciphersuite.NewGCM(keys.ServerWriteKey, keys.ServerWriteIV, keys.ClientWriteKey, keys.ClientWriteIV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := recordlayer.Header{
+		ContentType:    protocol.ContentTypeAlert,
+		ContentLen:     1,
+		Version:        protocol.Version1_2,
+		Epoch:          1,
+		SequenceNumber: seq,
+	}
+	plain, err := header.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := gcm.Encrypt(&recordlayer.RecordLayer{Header: header}, append(plain, alertLevelFatalByte))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return record
+}
+
+// alertLevelFatalByte is the first octet of an alert; alone it does not
+// parse as one.
+const alertLevelFatalByte = 2
+
 // NIST-017: the peer ends the association with a genuine, protected fatal
 // alert after Ready. The sidecar sends nothing back (a fatal alert is not
 // answered), tells the relay which of the two ways the peer ended it, and
 // ends the session.
 //
-// pion has no call that sends a fatal alert, so the peer is made to: it is
-// a pion endpoint without the plaintext gate, and it is handed a malformed
-// plaintext ChangeCipherSpec, which pion answers with a protected fatal
-// decode_error to the other side (the defect the gate keeps from the
-// sidecar's own associations, SEC-010).
+// pion has no call that sends a fatal alert, so the peer is made to. pion
+// v3.1.5 answered a forged, malformed plaintext ChangeCipherSpec with one;
+// v3.1.16 discards epoch-0 records other than handshake after the
+// handshake. It still answers an authenticated record that does not parse
+// with a protected fatal decode_error (conn.go handleIncomingPacket), so
+// the test hands the raw peer one: an alert record of one octet, protected
+// under the sidecar's own write key, derived from the peer's exported state.
 func TestPeerFatalAlertIsReportedToRelay(t *testing.T) {
 	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
@@ -494,11 +561,11 @@ func TestPeerFatalAlertIsReportedToRelay(t *testing.T) {
 	fingerprint := "sha-384 " + strings.Join(hexb, ":")
 
 	s := startSessionFor(t, context.Background(), dtlssession.RoleServer, handshakeTimeout, fingerprint)
-	rawPionPeer(t, s, priv, der)
+	peer := rawPionPeer(t, s, priv, der)
 	s.awaitReady(t)
 
-	// Epoch 0, sequence number far above the handshake's, body 2.
-	s.tap.injectToPeer([]byte{recChangeCipherSpec, 0xfe, 0xfd, 0, 0, 0, 0, 0xff, 0xff, 0xff, 9, 0, 1, 2})
+	// Epoch 1, sequence number far above any the sidecar uses.
+	s.tap.injectToPeer(protectedMalformedAlert(t, peer, 1<<20))
 
 	select {
 	case raw := <-s.tap.control:

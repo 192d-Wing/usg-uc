@@ -1128,9 +1128,12 @@ relax it. A peer must:
   fingerprint in SDP;
 - sign its handshake with ECDSA P-384/SHA-384 (a P-384 peer that signs with
   SHA-256, as stock pion does, is refused);
-- use ECDHE on secp384r1 and, **if it sends `supported_groups`, list secp384r1
-  first** (a peer that supports the group but lists X25519 or P-256 first is
-  refused with a fatal `handshake_failure` alert; NIST POA&M-336);
+- use ECDHE on secp384r1. Since 2026-11-29 (sidecar on pion/dtls v3.1.16)
+  secp384r1 may appear anywhere in the peer's `supported_groups`: a peer
+  that lists X25519 or P-256 first gets secp384r1. Before, such a peer was
+  refused with a fatal `handshake_failure` alert unless it listed secp384r1
+  first (NIST POA&M-336, closed). Rebuild the `dtls-terminator` image to
+  get this;
 - support the extended master secret (RFC 7627).
 
 Before this change only the cipher suite, the SRTP profile and the

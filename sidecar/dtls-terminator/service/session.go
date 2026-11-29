@@ -205,9 +205,12 @@ func holdAssociation(ctx context.Context, ft ipc.FrameTransport, ch *dtlsChannel
 			// The peer ended the association and pion has closed it; nothing
 			// more goes to the peer. pion reports close_notify and a fatal
 			// alert alike (io.EOF), but it answers a close_notify with one
-			// of its own before it closes (conn.go:1177-1183) and a fatal
-			// alert with nothing, and after Ready it sends no other alert
-			// unless an authenticated record of the peer failed to decode.
+			// of its own before it closes (conn.go handleIncomingPacket,
+			// alert case; v3.1.16 does so only for a close_notify of level
+			// warning) and a fatal alert with nothing, and after Ready it
+			// sends no other alert unless an authenticated record of the
+			// peer failed to decode (epoch-0 records other than handshake
+			// it discards after the handshake).
 			// So an alert record of ours on the wire means close_notify.
 			// NIST 800-53 Rev5: AU-3.
 			reason := ErrPeerFatalAlert

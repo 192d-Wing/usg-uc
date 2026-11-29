@@ -74,7 +74,8 @@ relay maps it to the `reason` of its `dtls.association.closed` log record
 (`peer-close-notify`, `peer-fatal-alert`, `sidecar-shutdown`). pion reports a
 peer's `close_notify` and a fatal alert the same way (`io.EOF`); the sidecar
 tells them apart by whether pion answered with an alert of its own, which it
-does for `close_notify` only. The sidecar also logs one line per ended
+does for `close_notify` only (pion v3.1.16: for a `close_notify` of level
+warning only). The sidecar also logs one line per ended
 association (`session: association ended: <token>`); it does not know the
 call id, the relay's record has it. The `close_notify` / fatal-alert
 distinction is therefore an inference: it is wrong if pion earlier sent an
@@ -115,8 +116,14 @@ message_seq the peer's role never sends are dropped (`prehandshake.go`);
 handshakes in progress share a 32 MiB pool, returned as each handshake ends.
 After the handshake the plaintext gate admits at most 32 handshake-class
 datagrams and 16 KiB, and an association hands pion at most 128 handshake
-fragments over its life (pion keeps each fragment as an object of its own). So
-about 55 KiB per session more; for hostile peers size with
+fragments over its life (pion keeps each fragment as an entry of its own).
+Since pion v3.1.16 a kept fragment also holds on to pion's copy of the whole
+record it came in, while pion counts only the fragment's bytes: without the
+limiter one peer could pin up to about 8 MiB that way (extrapolated from
+`TestPreHandshakeRecordPinningIsBounded`). Both 16 KiB budgets count whole
+datagrams, so they bound that too. So about 55 KiB per session more (the
+per-fragment overhead in that figure is from pion v3.1.5 and was not
+re-measured on v3.1.16); for hostile peers size with
 `16 MiB + max_calls x 260 KiB` (NIST POA&M-520, POA&M-342). The
 once-a-minute line also carries `handshake_pool_bytes` and
 `handshake_pool_refused`.
@@ -136,22 +143,32 @@ Consequences to know about:
   affected handshakes in flight. The liveness probe restarts a wedged sidecar,
   so this now reaches live calls (NIST POA&M-341). At shutdown the process
   waits at most 5 s for the sessions to finish their teardown.
-- **Unprotected records after the handshake.** pion accepts epoch-0 (plaintext)
-  records for the life of a connection, so one forged plaintext `close_notify`
-  from the peer's address would end an established association and make pion
-  send a genuine `close_notify` to the real peer
-  (`TestPionHonoursUnprotectedCloseNotifyAfterHandshake` shows it). With
-  associations now living for the whole call, `plaintextgate.go` drops, after
-  the handshake, every datagram carrying an epoch-0 record that is not
-  handshake or a well-formed ChangeCipherSpec. A ChangeCipherSpec whose body is
-  not the single octet `0x01` is dropped too: pion would answer it with a
-  protected fatal alert to the real peer
-  (`TestMalformedChangeCipherSpecDoesNotAlertThePeer`).
+- **Unprotected records after the handshake.** pion does not authenticate
+  epoch-0 (plaintext) records. pion v3.1.5, which the gate was written
+  against, acted on them for the life of a connection, so one forged
+  plaintext `close_notify` from the peer's address ended an established
+  association and made pion send a genuine `close_notify` to the real peer.
+  With associations now living for the whole call, `plaintextgate.go` drops,
+  after the handshake, every datagram carrying an epoch-0 record that is not
+  handshake or a well-formed ChangeCipherSpec. A ChangeCipherSpec whose body
+  is not the single octet `0x01` is dropped too: pion v3.1.5 answered it with
+  a protected fatal alert to the real peer
+  (`TestMalformedChangeCipherSpecDoesNotAlertThePeer`). Since v3.1.16 pion
+  itself discards epoch-0 alerts, ChangeCipherSpec and application data once
+  its handshake has completed, so for those the gate is a second line that
+  also counts what it drops
+  (`TestPionDiscardsUnprotectedCloseNotifyAfterHandshake` and the second half
+  of `TestMalformedChangeCipherSpecDoesNotAlertThePeer` show pion's own
+  behaviour without the gate; they fail if a pion upgrade brings the old
+  behaviour back).
 - **Unprotected handshake records after the handshake.** Epoch-0 handshake and
   ChangeCipherSpec records are what a retransmitted final flight consists of,
-  so they must pass; but pion keeps every complete epoch-0 handshake message
-  for the life of the connection, so an unlimited stream of them from the
-  peer's address grew the process without bound. Each association therefore
+  so they must pass; but pion v3.1.5 kept every complete epoch-0 handshake
+  message for the life of the connection, so an unlimited stream of them from
+  the peer's address grew the process without bound. pion v3.1.16 caches no
+  new message after the handshake, but it still reassembles epoch-0 handshake
+  records (a kept fragment holding pion's copy of its record) and, as server,
+  still resends its final flight when they arrive. Each association therefore
   accepts at most **32** such datagrams, and only in the first **60 s** after
   its handshake; the rest are dropped and counted
   (`TestHandshakeFloodAfterHandshakeIsBounded`,
@@ -226,8 +243,13 @@ and the fingerprint hash were restricted.
 | Peer certificate key is ECDSA P-384 | `requireP384Key` (same callback) |
 | Signatures we verify: ECDSA P-384/SHA-384 only | pion `SignatureSchemes` |
 | Our `ServerKeyExchange` is signed with ECDSA P-384/SHA-384 | pion config |
-| Our `CertificateVerify` (client role) is ECDSA P-384/SHA-384 | wire guard |
-| ECDHE group is secp384r1 | wire guard |
+| Our `CertificateVerify` (client role) is ECDSA P-384/SHA-384 | pion + guard |
+| ECDHE group is secp384r1 | pion config + wire guard |
+
+pion enforces the last two rows from its configuration (`SignatureSchemes`,
+`EllipticCurves`) since v3.1.16 (2026-11-29). On v3.1.5 only the wire guard
+did; it stays as a second line, and its inbound drop of an off-profile
+`ServerKeyExchange` is still needed (next section).
 
 ChaCha20 suites are excluded, so no non-FIPS cipher is reachable. The peer
 certificate's own signature, chain and validity period are not checked: the
@@ -235,42 +257,71 @@ SDP fingerprint is the trust anchor.
 
 ### The wire guard (`groupguard.go`)
 
-pion/dtls v3.1.5 cannot be configured to enforce two of these. As server it
-uses the first group in the client's `supported_groups`, whatever
-`EllipticCurves` says; as client it uses whatever group the server's
-`ServerKeyExchange` names; and as client it signs `CertificateVerify` with
-the first scheme of the server's `CertificateRequest` that fits its key. The
-negotiated group is not exposed afterwards. Both values cross the transport
-in the clear during the handshake, so `groupGuard` wraps the `PacketConn`
-handed to pion and checks them there. It is disarmed after the handshake.
+pion/dtls v3.1.5, which the guard was written against, could not be
+configured to enforce two of these. As server it used the first group in the
+client's `supported_groups`, whatever `EllipticCurves` said; as client it
+used whatever group the server's `ServerKeyExchange` named; and as client it
+signed `CertificateVerify` with the first scheme of the server's
+`CertificateRequest` that fit its key.
+
+pion/dtls v3.1.16, the version in use since 2026-11-29, enforces both from
+its configuration. As server it takes the first group of the client's
+`supported_groups` that is in `EllipticCurves` (secp384r1 only). As client it
+aborts with a fatal `illegal_parameter` on a `ServerKeyExchange` whose group
+the `ClientHello` did not offer, and signs `CertificateVerify` with the first
+scheme of the server's `CertificateRequest` that is also in
+`SignatureSchemes`; with none left it refuses with a fatal
+`insufficient_security`. Under `fips140` mode pion removes X25519 from its
+curve list (v3.1.5 did too; what is new is that the server picks only from
+that list).
+
+The guard stays as a second line: it fails closed if a later pion loosens
+this again. It is not a protection against a forged datagram ending a
+handshake: pion treats a forged in-profile plaintext `ServerKeyExchange` as
+the peer's and aborts when its signature fails, and a forged plaintext fatal
+alert ends a handshake too (NIST POA&M-335). The guard only makes sure it
+adds no abort path of its own on unauthenticated input. pion does
+not expose the negotiated group. Both values cross the transport in the clear
+during the handshake, so `groupGuard` wraps the `PacketConn` handed to pion
+and checks them there. It is disarmed after the handshake.
 
 The guard is project code on the SBC media path. It is not part of pion and
-not part of any validated module. It depends on how pion v3.1.5 reassembles
-handshake fragments; the canary test `TestPionReassemblyAssumptions` fails if
-the pion version changes or that behaviour changes, and must be re-evaluated
-on every pion upgrade.
+not part of any validated module. It depends on how pion reassembles
+handshake fragments (reviewed for v3.1.16 on 2026-11-29; per message_seq the
+first stored fragment fixes type and length, fragments are byte ranges, and
+the header comes from the first offset-0 fragment); the canary test
+`TestPionReassemblyAssumptions` fails if the pion version changes or that
+behaviour changes, and must be re-evaluated on every pion upgrade.
 
 What it does:
 
 - **Server role, our `ServerKeyExchange`.** If it names a group other than
   secp384r1, the datagram is withheld, one fatal `handshake_failure` alert is
   sent in its place, every later write is swallowed and the handshake is
-  aborted.
+  aborted. A second line since v3.1.16, which builds it on secp384r1 only.
 - **Client role, our `CertificateVerify`.** If its scheme is not ECDSA
   P-384/SHA-384, the same happens. The out-of-profile signature never leaves.
+  A second line since v3.1.16, which refuses with `insufficient_security`
+  before it would sign with another scheme
+  (`TestDtlsCertificateVerifySchemeEnforced`); the guard's own check is
+  covered by `TestGuardWritePathWithholdsAlertsAndAborts`, and both
+  outbound trips end to end through `Run` by `TestGuardTripThroughRun`.
 - **Client role, the server's `ServerKeyExchange`.** A datagram holding one
   on another group is dropped and counted. It is not delivered to pion and it
   does not abort the handshake: inbound datagrams at this stage are
-  unauthenticated, and aborting on one would let anyone who can spoof the
-  peer's address end a handshake with a conformant peer.
+  unauthenticated, so the guard adds no abort path of its own (pion v3.1.16
+  would abort on a complete such message, fatal `illegal_parameter`; a
+  forged in-profile one ends the handshake anyway, NIST POA&M-335).
 
 ### Consequences for peers
 
-- **If a peer sends `supported_groups`, secp384r1 must be first.** As server
-  the sidecar refuses a client that supports secp384r1 but lists another
-  group (X25519, P-256) ahead of it, with a fatal `handshake_failure`.
-  Selecting P-384 from the client's list needs a change in pion (NIST
-  POA&M-336).
+- **A client may list secp384r1 anywhere in `supported_groups` (since
+  2026-11-29).** As server the sidecar on pion v3.1.16 picks secp384r1 from
+  the client's list, so a client that lists another group (X25519, P-256)
+  ahead of it gets secp384r1 (`TestDtlsClientListingP384SecondGetsP384`).
+  On pion v3.1.5 such a client was refused with a fatal `handshake_failure`
+  (NIST POA&M-336, closed). A client that does not offer secp384r1 is
+  refused (`TestDtlsP256KeyExchangeRejected`).
 - **Client role: an out-of-profile server is refused at the handshake
   deadline, with no alert.** Its `ServerKeyExchange` never reaches pion, so
   the handshake cannot complete and ends when `ctx` expires; `Run` then
@@ -284,18 +335,23 @@ What it does:
   offset 1 or 2, is refused, although RFC 6347 §4.2.3 allows such fragments.
   The same rule applies to the first two bytes of our own
   `CertificateVerify`. No stack is known to fragment that way.
-- A server that asks for another `CertificateVerify` scheme first is refused,
-  not answered with a scheme further down its list.
+- A server whose `CertificateRequest` does not list ECDSA P-384/SHA-384 is
+  refused (fatal `insufficient_security` from pion v3.1.16). On pion v3.1.5
+  a server that asked for another scheme first was refused, not answered
+  with a scheme further down its list; on v3.1.16 a server that lists ECDSA
+  P-384/SHA-384 after another scheme is answered with it. That last point is
+  from reading pion's `flight5handler.go`; no test covers that order.
 - A peer that signs with ECDSA/SHA-256 over a P-384 key (stock pion without
   `SignatureSchemes`), has a P-256 or RSA certificate, or does not support
   the extended master secret is refused.
 
-Not changed by the guard (NIST POA&M-335): pion itself ends a handshake on a
-forged plaintext fatal alert, treats forged in-profile-looking plaintext
-handshake fragments as the peer's, and lets unauthenticated epoch-0 records
-move its replay window, so one forged record with a high sequence number can
-stall a handshake. The last point is from reading pion's `conn.go` and one
-observation; there is no regression test for it.
+Not changed by the guard (NIST POA&M-335): during the handshake pion itself
+(v3.1.5, and v3.1.16 from reading its source) ends a handshake on a forged
+plaintext fatal alert, treats forged in-profile-looking plaintext handshake
+fragments as the peer's, and lets unauthenticated epoch-0 records move its
+replay window, so one forged record with a high sequence number can stall a
+handshake. The last point is from reading pion's `conn.go` and one
+observation on v3.1.5; there is no regression test for it.
 
 ### What "runs in the module" covers
 
@@ -320,8 +376,10 @@ per refusal: `TestDtlsSha256SignatureRejected`,
 `TestDtlsServerChoosingNonP384GroupRejected`,
 `TestDtlsPeerWithoutExtendedMasterSecretRejected`,
 `TestDtlsP256CertificateRejected`, `TestDtlsCertificateVerifySchemeEnforced`,
-`TestDtlsClientListingP384SecondIsRefused` (pins the POA&M-336 refusal and
-the alert), `TestRunRequiresADeadline`. Guard behaviour:
+`TestRunRequiresADeadline`. Acceptance of a client that lists secp384r1
+second: `TestDtlsClientListingP384SecondGetsP384` (until 2026-11-29
+`TestDtlsClientListingP384SecondIsRefused`, which pinned the POA&M-336
+refusal on pion v3.1.5). Guard behaviour:
 `TestGuardReadPathDropsWithoutAborting`,
 `TestGuardWritePathWithholdsAlertsAndAborts`,
 `TestDtlsSpoofedKeyExchangeDoesNotAbortHandshake`,
@@ -331,7 +389,9 @@ the alert), `TestRunRequiresADeadline`. Guard behaviour:
 
 Association lifetime (added 2026-11-17). In this package (`lifetime_test.go`):
 `TestForgedUnprotectedAlertsDoNotEndAnEstablishedAssociation`,
-`TestPionHonoursUnprotectedCloseNotifyAfterHandshake`,
+`TestPionDiscardsUnprotectedCloseNotifyAfterHandshake` (until 2026-11-29
+`TestPionHonoursUnprotectedCloseNotifyAfterHandshake`, which showed pion
+v3.1.5 ending the association),
 `TestMalformedChangeCipherSpecDoesNotAlertThePeer`,
 `TestHandshakeFloodAfterHandshakeIsBounded`,
 `TestPlaintextGateHandshakeBudget`, `TestUnprotectedScanner`. In `service`
@@ -359,3 +419,17 @@ only (go1.27.4, macOS arm64, `GOFIPS140=v1.26.0 GODEBUG=fips140=on go test
 same way on 2026-11-17, locally only. Not tested: any peer that is not pion
 or the soft client (browsers, phones, other SBCs), Linux outside CI, and a
 soft-client call through the SBC with SIP signalling.
+
+pion/dtls v3.1.16 (2026-11-29). The sidecar and `sidecar/srtp-test-peer` moved
+from v3.1.5 to v3.1.16 (indirect: `pion/transport` v4 to v5). Tests that
+pinned v3.1.5 behaviour were rewritten, and
+`TestPreHandshakeRecordPinningIsBounded` (`prehandshake_test.go`) was added.
+Run in local runs on macOS arm64 only (go1.27.4):
+`GOFIPS140=v1.26.0 GODEBUG=fips140=on go test -race -count=1 ./...` here
+(4 packages pass) and `go test -race -count=1 ./...` in
+`sidecar/srtp-test-peer` (pass); `gofmt` and `go vet` clean in both. With a
+sidecar and test peer built on v3.1.16, the Rust interop suites passed:
+`srtp_audio_end_to_end` (2), `proto-dtls` `interop_pion` (4),
+`client-core` `dtls_interop_pion` (2) and `client-integration-tests`
+`dtls_sbc_sidecar` (1). No CI or Linux run of this change yet. The CI runs
+recorded under NIST POA&M-324 and POA&M-326 (PR #208) were on v3.1.5.
