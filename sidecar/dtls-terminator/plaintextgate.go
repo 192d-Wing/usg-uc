@@ -34,8 +34,10 @@ const (
 	handshakeClassBudget = 32
 	// handshakeClassBytes is how many bytes of such datagrams it accepts.
 	// pion keeps the fragments of a handshake message it cannot yet
-	// reassemble for the life of the connection (fragment_buffer.go), so
-	// this, not the datagram count, is what bounds the memory they can pin.
+	// reassemble for the life of the connection (fragment_buffer.go), and
+	// since v3.1.16 each kept fragment holds on to pion's copy of the whole
+	// record it came in, so this, not the datagram count, is what bounds the
+	// memory they can pin.
 	handshakeClassBytes = 16 << 10
 	// handshakeClassWindow is how long after the handshake they are
 	// accepted at all.
@@ -56,24 +58,35 @@ const (
 //     within handshakeClassWindow of the handshake's end) and is dropped
 //     afterwards.
 //
-// NIST 800-53 Rev5: SC-5 / SC-23. pion accepts epoch-0 records for the life
-// of a connection and does not authenticate them (conn.go:1042-1080: only
-// records of a later epoch are decrypted). Left alone, anyone able to send
-// from the peer's address could, with unprotected records:
+// NIST 800-53 Rev5: SC-5 / SC-23. pion does not authenticate epoch-0 records
+// (only records of a later epoch are decrypted). With pion v3.1.5, which the
+// gate was written against, anyone able to send from the peer's address
+// could, with unprotected records after the handshake:
 //
-//   - end an established association with one alert (conn.go:1174-1183); an
-//     unprotected close_notify also makes pion answer with a close_notify of
-//     its own, which is protected and which the relay forwards to the real
-//     peer;
-//   - do the same with one malformed ChangeCipherSpec: pion fails to parse
-//     it and sends the real peer a protected fatal decode_error alert
-//     (conn.go:1167-1170, :942-947);
-//   - grow this process without bound: pion reassembles epoch-0 handshake
-//     messages for the life of the connection and appends every complete
-//     one to a cache that is never trimmed (handshake_cache.go:37-48), and
-//     as server it resends its final flight to the real peer each time.
+//   - end an established association with one alert; an unprotected
+//     close_notify also made pion answer with a close_notify of its own,
+//     which is protected and which the relay forwards to the real peer;
+//   - do the same with one malformed ChangeCipherSpec: pion failed to parse
+//     it and sent the real peer a protected fatal decode_error alert;
+//   - grow this process without bound: pion reassembled epoch-0 handshake
+//     messages for the life of the connection and appended every complete
+//     one to a cache that was never trimmed, and as server it resent its
+//     final flight to the real peer each time.
 //
-// Now that the association lives for the whole call all three matter. What
+// pion v3.1.16 closes the first two itself: once its handshake has
+// completed it discards epoch-0 records other than handshake (conn.go
+// handleIncomingPacket, "discarded control record from the old plaintext
+// epoch"); and its handshake cache takes no new message after the handshake.
+// It still reassembles epoch-0 handshake records for the life of the
+// connection, a kept fragment pinning pion's copy of its record, and as
+// server it still resends its final flight to the real peer when handshake
+// records arrive (handshaker.go, finished state). So for alerts,
+// application data and malformed ChangeCipherSpec the gate is now a second
+// line, which also counts what it drops (TestPionDiscardsUnprotected-
+// CloseNotifyAfterHandshake shows pion's own behaviour); for handshake-class
+// records it is still what bounds what pion acts on and keeps.
+//
+// Now that the association lives for the whole call this matters. What
 // a genuine peer still sends in epoch 0 after our handshake completed is
 // only a retransmission of its last flight (handshake messages and
 // ChangeCipherSpec, RFC 6347 §4.2.4): our handshake only completes once the
@@ -84,13 +97,14 @@ const (
 //
 // POAM: POA&M-335 -- what is left: (1) within the budget pion still acts on
 // forged handshake records (a resend of our final flight to the peer per
-// datagram, cached messages); (2) an attacker who can send from the peer's
+// datagram; fragments of incomplete messages kept, each holding its record);
+// (2) an attacker who can send from the peer's
 // address can spend the budget, after which a lost final flight of ours is
 // not recovered and the peer's handshake fails at its own timeout (no media,
 // fail closed); (3) during the handshake nothing is dropped here: alerts
-// are unprotected by design then; (4) between pion completing the handshake
-// and Run arming the gate there is a window of a few instructions in which
-// a forged alert would still be honoured; (5) in front of this gate the SBC
+// are unprotected by design then; (4) closed with pion v3.1.16: between pion
+// completing the handshake and Run arming the gate a forged alert was
+// honoured, and pion now discards it itself; (5) in front of this gate the SBC
 // relay limits post-handshake DTLS-class datagrams per leg with a token
 // bucket (burst 8, 4/s, sbc-media-core srtp_relay.rs) that is charged before
 // authentication and shared by forged and genuine datagrams: a sender
@@ -101,7 +115,7 @@ const (
 // that handshake fails at the peer (fail closed, nothing forged accepted).
 //
 // The gate does not look at protected records: pion discards those that fail
-// authentication (conn.go:1104-1109).
+// authentication (conn.go handleIncomingPacket, "decrypt failed").
 type plaintextGate struct {
 	net.PacketConn
 	established atomic.Bool
@@ -191,8 +205,9 @@ func scanUnprotected(d []byte) unprotectedKind {
 			case contentTypeHandshake:
 				kind = unprotectedHandshake
 			case contentTypeChangeCipherSpec:
-				// RFC 5246 §7.1: a single octet of value 1. Anything else
-				// makes pion send the peer a fatal alert.
+				// RFC 5246 §7.1: a single octet of value 1. pion v3.1.5
+				// answered anything else with a fatal alert to the peer;
+				// v3.1.16 discards it after the handshake.
 				if length != 1 || len(body) < 1 || body[0] != 1 {
 					return unprotectedForged
 				}

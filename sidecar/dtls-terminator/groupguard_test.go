@@ -238,10 +238,11 @@ func TestDtlsSpoofedKeyExchangeDoesNotAbortHandshake(t *testing.T) {
 
 		var serverConn, clientConn net.PacketConn = a, b
 		// Record sequence number 0, like the reviewer's probe. A higher one
-		// moves pion's own epoch-0 replay window (64 records, conn.go:37)
-		// past the genuine records: the window is checked before any
-		// authentication (conn.go:1063-1071) and a plaintext handshake
-		// record that parses is marked valid (conn.go:1152). That is pion's
+		// moves pion's own epoch-0 replay window (64 records,
+		// defaultReplayProtectionWindow) past the genuine records: the
+		// window is checked before any authentication and a plaintext
+		// handshake record that parses is marked valid (conn.go
+		// handleIncomingPacket, v3.1.16 as in v3.1.5). That is pion's
 		// exposure (POA&M-335), not the guard's; with 77 the server-role
 		// handshake was seen to time out.
 		inject := &injectConn{forged: forgedP256KeyExchange(0)}
@@ -351,11 +352,22 @@ func (p *schemeRewriter) ReadFrom(b []byte) (int, net.Addr, error) {
 	return n, a, err
 }
 
-// NIST-014 (SC-13 / CNSA 2.0): as DTLS client pion signs CertificateVerify
-// with the first ECDSA scheme of the server's CertificateRequest, whatever
-// Config.SignatureSchemes says. A server that asks for ECDSA/SHA-256 only
-// must be refused by Run, at once, and no CertificateVerify with a hash other
-// than SHA-384 may reach the wire. The peer is told with a fatal alert.
+// alertInsufficientSecurity is the fatal alert pion sends when no signature
+// scheme is left (RFC 5246 §7.2.2).
+const alertInsufficientSecurity = 71
+
+// NIST-014 (SC-13 / CNSA 2.0): a server that asks for ECDSA/SHA-256 only in
+// its CertificateRequest must be refused by Run, at once, and no
+// CertificateVerify with a hash other than SHA-384 may reach the wire. The
+// peer is told with a fatal alert.
+//
+// pion v3.1.5 signed with the first ECDSA scheme of the CertificateRequest
+// whatever Config.SignatureSchemes said, and the guard withheld the
+// signature (handshake_failure). Since v3.1.16 pion filters the request by
+// Config.SignatureSchemes itself and, with nothing left, refuses with a
+// fatal insufficient_security alert (flight5handler.go, flight5Generate), so
+// the guard's write-path check is a second line here; it is covered on its
+// own by TestGuardWritePathWithholdsAlertsAndAborts.
 func TestDtlsCertificateVerifySchemeEnforced(t *testing.T) {
 	serverID, _ := GenerateIdentity()
 	clientID, _ := GenerateIdentity()
@@ -389,7 +401,7 @@ func TestDtlsCertificateVerifySchemeEnforced(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatalf("handshake timed out instead of refusing the scheme: %v", err)
 	}
-	if !errors.Is(err, errSchemeOutsideProfile) {
+	if !strings.Contains(err.Error(), "no SignatureScheme satisfy this Config") {
 		t.Fatalf("refused for another reason: %v", err)
 	}
 	if !wire.rewrote.Load() {
@@ -408,54 +420,176 @@ func TestDtlsCertificateVerifySchemeEnforced(t *testing.T) {
 			t.Fatalf("a CertificateVerify with scheme %v reached the wire", scheme)
 		}
 	}
-	if len(wire.alerts) != 1 || wire.alerts[0] != [2]byte{alertLevelFatal, alertHandshakeFailure} {
-		t.Fatalf("the server saw alerts %v, want one fatal handshake_failure", wire.alerts)
+	if len(wire.alerts) != 1 || wire.alerts[0] != [2]byte{alertLevelFatal, alertInsufficientSecurity} {
+		t.Fatalf("the server saw alerts %v, want one fatal insufficient_security", wire.alerts)
 	}
 	t.Logf("correctly refused: %v", err)
 }
 
-// RFC-013 / SEC-012, user decision 6 (refuse and document): a client that
-// supports secp384r1 but lists another group first is refused by Run as
-// server, because pion builds its ServerKeyExchange on the client's first
-// group (flight0handler.go:79) and the guard withholds it. The client is told
-// with a fatal handshake_failure alert rather than left to time out.
-//
-// POAM: POA&M-336 (SC-13 / interop) -- selecting P-384 from the client's list
-// needs a change in pion; when that lands this test must be turned around.
-func TestDtlsClientListingP384SecondIsRefused(t *testing.T) {
+// RFC-013 / SEC-012 (POA&M-336, closed with pion v3.1.16): a client that
+// supports secp384r1 but lists another group first gets a handshake on
+// secp384r1. pion v3.1.5 built its ServerKeyExchange on the client's first
+// group, the guard withheld it and the client was refused. Since v3.1.16
+// pion as server takes the first group of the client's list that is in
+// Config.EllipticCurves (flight0handler.go selectEllipticCurve), and Run
+// configures secp384r1 only. The guard still inspects the ServerKeyExchange
+// pion builds: the handshake can only complete if it names secp384r1.
+func TestDtlsClientListingP384SecondGetsP384(t *testing.T) {
 	id, _ := GenerateIdentity()
 	runErr, peerErr := outOfProfilePeerBothErrors(t, id.cert, func(c *dtls.Config) {
 		c.EllipticCurves = []elliptic.Curve{elliptic.P256, elliptic.P384}
 	})
+	if runErr != nil {
+		t.Fatalf("a client listing P-256 before P-384 was refused: %v (its handshake: %v)", runErr, peerErr)
+	}
+	if peerErr != nil {
+		t.Fatalf("the client's handshake failed: %v", peerErr)
+	}
+}
+
+// alertRecorder records the epoch-0 alerts a pion peer receives.
+type alertRecorder struct {
+	net.PacketConn
+	mu     sync.Mutex
+	alerts [][2]byte
+}
+
+func (r *alertRecorder) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, a, err := r.PacketConn.ReadFrom(b)
+	if err == nil && n == recordHeaderLen+2 && b[0] == contentTypeAlert && b[3] == 0 && b[4] == 0 {
+		r.mu.Lock()
+		r.alerts = append(r.alerts, [2]byte{b[13], b[14]})
+		r.mu.Unlock()
+	}
+	return n, a, err
+}
+
+// forceGuardTrip makes pion's own, in-profile message look out of profile to
+// the guard by changing the prefix it expects, then runs a handshake between
+// Run in role and a pion peer. Since pion v3.1.16 builds both messages from
+// its Config, this is the only way to drive the guard's write path through
+// Run end to end. Not parallel: it changes package state.
+func forceGuardTrip(t *testing.T, role Role) (runErr, peerErr error, peerAlerts [][2]byte) {
+	t.Helper()
+	if role == RoleServer {
+		saved := ecParamsP384
+		ecParamsP384 = []byte{3, 0, 23} // genuine secp384r1 no longer matches
+		t.Cleanup(func() { ecParamsP384 = saved })
+	} else {
+		saved := schemeP384SHA384
+		schemeP384SHA384 = []byte{4, 3} // genuine ECDSA/SHA-384 no longer matches
+		t.Cleanup(func() { schemeP384SHA384 = saved })
+	}
+	ourID, _ := GenerateIdentity()
+	peerID, _ := GenerateIdentity()
+	a, b := udpConn(t), udpConn(t)
+	defer a.Close()
+	defer b.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	wire := &alertRecorder{PacketConn: a}
+	cfg := &dtls.Config{
+		Certificates:           []tls.Certificate{peerID.cert},
+		CipherSuites:           []dtls.CipherSuiteID{dtls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384},
+		SRTPProtectionProfiles: []dtls.SRTPProtectionProfile{dtls.SRTP_AEAD_AES_256_GCM},
+		SignatureSchemes:       []tls.SignatureScheme{tls.ECDSAWithP384AndSHA384},
+		EllipticCurves:         []elliptic.Curve{elliptic.P384},
+		ExtendedMasterSecret:   dtls.RequireExtendedMasterSecret,
+		InsecureSkipVerify:     true,
+	}
+	var peer *dtls.Conn
+	var err error
+	if role == RoleServer {
+		peer, err = dtls.Client(wire, b.LocalAddr(), cfg)
+	} else {
+		cfg.ClientAuth = dtls.RequireAnyClientCert
+		peer, err = dtls.Server(wire, b.LocalAddr(), cfg)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peerDone := make(chan error, 1)
+	go func() { peerDone <- peer.HandshakeContext(ctx) }()
+
+	res, runErr := Run(ctx, b, a.LocalAddr(), Params{Identity: ourID, Role: role, PeerFingerprint: peerID.Fingerprint()})
 	if runErr == nil {
-		t.Fatal("a client listing P-256 before P-384 completed a handshake: update POA&M-336 and this test")
+		res.Close()
+		t.Fatal("Run completed a handshake although the guard should have tripped")
 	}
-	if !errors.Is(runErr, errGroupOutsideProfile) {
-		t.Fatalf("refused for another reason: %v", runErr)
+	if ctx.Err() != nil {
+		t.Fatalf("Run ended at the deadline instead of on the trip: %v", runErr)
 	}
-	if peerErr == nil || errors.Is(peerErr, errPeerStillHandshaking) || errors.Is(peerErr, context.DeadlineExceeded) {
-		t.Fatalf("the refused client was not told (its handshake: %v)", peerErr)
+	select {
+	case peerErr = <-peerDone:
+	case <-time.After(3 * time.Second):
+		peerErr = errPeerStillHandshaking
 	}
-	t.Logf("refused: %v; the client's handshake ended with: %v", runErr, peerErr)
+	wire.mu.Lock()
+	defer wire.mu.Unlock()
+	return runErr, peerErr, append([][2]byte(nil), wire.alerts...)
+}
+
+// SEC-2 (review of the pion v3.1.16 upgrade): the guard's write-path trip,
+// end to end through Run, in both roles: Run refuses at once with the
+// guard's error, and the peer is told with exactly one fatal
+// handshake_failure, after which its handshake fails.
+func TestGuardTripThroughRun(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		role Role
+		want error
+	}{
+		{"server, ServerKeyExchange", RoleServer, errGroupOutsideProfile},
+		{"client, CertificateVerify", RoleClient, errSchemeOutsideProfile},
+	} {
+		// A subtest each, so that each restores the prefix it changed.
+		t.Run(c.name, func(t *testing.T) {
+			runErr, peerErr, alerts := forceGuardTrip(t, c.role)
+			if !errors.Is(runErr, c.want) {
+				t.Fatalf("Run returned %v, want %v", runErr, c.want)
+			}
+			if peerErr == nil || errors.Is(peerErr, errPeerStillHandshaking) {
+				t.Fatalf("the peer's handshake ended with %v, want a failure", peerErr)
+			}
+			if len(alerts) != 1 || alerts[0] != [2]byte{alertLevelFatal, alertHandshakeFailure} {
+				t.Fatalf("the peer saw alerts %v, want one fatal handshake_failure", alerts)
+			}
+			t.Logf("Run: %v; peer: %v", runErr, peerErr)
+		})
+	}
 }
 
 // pionReviewedVersion is the pion/dtls release whose internals groupGuard was
 // written against.
-const pionReviewedVersion = "v3.1.5"
+const pionReviewedVersion = "v3.1.16"
 
-// SEC-013: groupGuard depends on pion internals that no API promises. This
-// canary fails when pion changes, so that the guard is reviewed again before
-// the upgrade ships:
+// SEC-013: groupGuard, the plaintext gate and the handshake limiter depend on
+// pion internals that no API promises. This canary fails when pion changes,
+// so that they are reviewed again before the upgrade ships. As of v3.1.16:
 //
-//   - fragment_buffer.go: fragments keyed by offset per message_seq, first
-//     one for an offset wins, the message is rebuilt from the offset-0
-//     fragment on and takes its type from that fragment;
-//   - flight0handler.go (namedCurve = the client's first group),
-//     flight3handler.go (client follows the ServerKeyExchange's group),
-//     flight5handler.go + signaturehash (CertificateVerify scheme follows the
-//     CertificateRequest);
+//   - fragment_buffer.go: a message_seq's type and length are fixed by its
+//     first stored fragment and fragments that disagree are dropped; a
+//     fragment that a stored one covers is dropped, one that covers stored
+//     ones replaces them; the header comes from the first offset-0
+//     fragment; fragments inside a record are delimited by fragment_length
+//     and the scan stops at one that overruns the record; a stored fragment
+//     is a slice of a copy of its whole record (prehandshake.go);
+//   - flight0handler.go: as server the group is the first one of the
+//     client's list that is in Config.EllipticCurves (X25519 is removed
+//     from that list under FIPS mode, conn.go, as in v3.1.5);
+//   - flight3handler.go: as client a ServerKeyExchange whose group the
+//     ClientHello did not offer aborts the handshake with a fatal alert,
+//     before anything authenticates it (the guard drops such datagrams
+//     first, so it adds no abort path of its own);
+//   - flight5handler.go: the CertificateVerify scheme is the first one of
+//     the CertificateRequest that is also in Config.SignatureSchemes;
 //   - conn.go: nothing is sent when a handshake is cancelled before it
-//     completes; a plaintext fatal alert ends the handshake (POA&M-335).
+//     completes; during the handshake a plaintext fatal alert ends it and
+//     plaintext handshake records move the epoch-0 replay window
+//     (POA&M-335); once it has completed, epoch-0 records other than
+//     handshake are discarded (plaintextgate.go).
 //
 // After the review, update pionReviewedVersion.
 func TestPionReassemblyAssumptions(t *testing.T) {
@@ -485,9 +619,8 @@ func TestPionReassemblyAssumptions(t *testing.T) {
 	}
 
 	// Behaviour, seen from outside: a pion server answers a ClientHello
-	// (with a HelloVerifyRequest) when it arrives as two fragments of which
-	// only the offset-0 one says ClientHello, and when a second, different
-	// fragment for offset 0 follows the genuine one.
+	// (with a HelloVerifyRequest) only once it has reassembled it, so each
+	// case below shows which fragments it kept.
 	hello := capturedClientHello(t)
 	body := hello[recordHeaderLen+handshakeHeaderLen:]
 	fragment := func(msgType byte, offset int, data []byte) []byte {
@@ -503,20 +636,43 @@ func TestPionReassemblyAssumptions(t *testing.T) {
 		out[11], out[12] = byte(len(fragment)>>8), byte(len(fragment))
 		return append(out, fragment...)
 	}
-	garbage := make([]byte, 10)
+	garbage := make([]byte, 20)
+	junkRest := make([]byte, len(body)-10)
+	for _, junk := range [][]byte{garbage, junkRest} {
+		for i := range junk {
+			junk[i] = 0xa5
+		}
+	}
 	cases := []struct {
 		name      string
 		datagrams [][]byte
+		answered  bool
 	}{
-		{"type from the offset-0 fragment", [][]byte{
+		// A fragment of another type for the same message_seq is dropped: it
+		// carries the genuine rest of the message, so had it been kept the
+		// ClientHello would be complete.
+		{"a fragment of another type is dropped", [][]byte{
 			record(0, fragment(1, 0, body[:10])),
 			record(1, fragment(99, 10, body[10:])),
-		}},
-		{"first fragment for an offset wins", [][]byte{
+		}, false},
+		// ...and the message completes once the rest arrives with its type.
+		// The wrong-type fragment is as long as the rest: had it been kept,
+		// it would cover the genuine one and the ClientHello would be junk.
+		{"the message completes with fragments of its own type", [][]byte{
 			record(0, fragment(1, 0, body[:10])),
-			record(1, fragment(1, 0, garbage)),
+			record(1, fragment(99, 10, junkRest)),
 			record(2, fragment(1, 10, body[10:])),
-		}},
+		}, true},
+		{"a stored fragment wins over an equal one at its offset", [][]byte{
+			record(0, fragment(1, 0, body[:10])),
+			record(1, fragment(1, 0, garbage[:10])),
+			record(2, fragment(1, 10, body[10:])),
+		}, true},
+		{"a longer fragment replaces the ones it covers", [][]byte{
+			record(0, fragment(1, 0, garbage[:10])),
+			record(1, fragment(1, 0, body[:20])),
+			record(2, fragment(1, 20, body[20:])),
+		}, true},
 	}
 	for _, c := range cases {
 		a, b := udpConn(t), udpConn(t)
@@ -536,11 +692,17 @@ func TestPionReassemblyAssumptions(t *testing.T) {
 			}
 		}
 		reply := make([]byte, 2048)
-		_ = b.SetReadDeadline(time.Now().Add(3 * time.Second))
+		wait := 3 * time.Second
+		if !c.answered {
+			wait = time.Second
+		}
+		_ = b.SetReadDeadline(time.Now().Add(wait))
 		n, _, err := b.ReadFrom(reply)
 		// HelloVerifyRequest is handshake type 3.
-		if err != nil || n <= recordHeaderLen || reply[0] != contentTypeHandshake || reply[recordHeaderLen] != 3 {
-			t.Errorf("%s: pion no longer reassembles as groupGuard assumes (n=%d err=%v first bytes %x)", c.name, n, err, reply[:min(n, 14)])
+		answered := err == nil && n > recordHeaderLen && reply[0] == contentTypeHandshake && reply[recordHeaderLen] == 3
+		if answered != c.answered {
+			t.Errorf("%s: answered %v, want %v: pion no longer reassembles as groupGuard assumes (n=%d err=%v first bytes %x)",
+				c.name, answered, c.answered, n, err, reply[:min(n, 14)])
 		}
 		cancel()
 		srv.Close()

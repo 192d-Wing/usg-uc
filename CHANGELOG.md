@@ -9,6 +9,42 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 Planned SBC 0.11.0. The proto-sip hardening below also affects the soft client.
 
+### Security (SBC DTLS sidecar on pion/dtls v3.1.16, POA&M-335, 336, 520; supersedes #223)
+
+Affects only SBCs that terminate DTLS-SRTP (`sbcDaemon.dtlsTerminate.enabled`).
+Rebuild the `dtls-terminator` image. Tested in local runs on macOS arm64
+(2026-11-29): the sidecar's Go tests under FIPS with the race detector, and
+the four DTLS-SRTP interop suites of the `SRTP audio gate` against a sidecar
+and test peer built on v3.1.16. No CI or Linux run yet.
+
+- **pion/dtls v3.1.5 -> v3.1.16** in `sidecar/dtls-terminator` and
+  `sidecar/srtp-test-peer` (indirect: `pion/transport` v4 -> v5). The
+  profile is unchanged: DTLS 1.2, `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`,
+  P-384 only, ECDSA P-384/SHA-384, extended master secret required.
+- **Interop: clients that list secp384r1 after another group now connect
+  (POA&M-336 closed).** pion now picks a group from the client's list that
+  is in its configuration, so such a client gets P-384 instead of being
+  refused.
+- **pion now enforces more of the profile itself:** the CertificateVerify
+  scheme as client, the server's group as client, and, after the handshake,
+  it discards unprotected alerts, ChangeCipherSpec and application data.
+  The sidecar's own checks stay as a second line, now also tested end to
+  end (`TestGuardTripThroughRun`). POA&M-335 is narrowed: the short window
+  before the plaintext gate armed is closed. A forged in-profile
+  `ServerKeyExchange` or plaintext alert can still end a handshake.
+- **pion now verifies the client's Finished as server** (v3.1.5 did only on
+  session resumption, which the sidecar does not use). Client certificates
+  are required, so their CertificateVerify already covered the transcript.
+- **Still bounded by the sidecar, newly so:** in v3.1.16 a handshake
+  fragment pion keeps holds on to pion's copy of its whole record, while
+  pion counts only the fragment's bytes. Without the sidecar's budgets one
+  peer could pin up to about 8 MiB this way; with them, at most about
+  32 KiB per association: 16 KiB before the handshake and 16 KiB after it
+  (POA&M-520).
+- Tests that pinned v3.1.5 behaviour were rewritten for v3.1.16, and
+  `TestPreHandshakeRecordPinningIsBounded` is new. Dependabot PR #223 only
+  bumped `go.mod` and failed those tests and the test peer's build.
+
 ### BREAKING (SBC, VPS rule matching and translated-number screening, SR-28, SR-31, SR-32, POA&M-530..532 closed)
 
 Tested in local runs on macOS (2026-11-27). Operator details: SBC admin

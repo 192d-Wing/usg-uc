@@ -20,8 +20,10 @@ const (
 	// MaxHandshakeFragments is how many handshake fragments one association
 	// delivers to pion over its life: each epoch-0 handshake fragment counts
 	// one, each protected handshake record protectedRecordFragments. pion
-	// keeps every fragment at a distinct offset as a heap object of its own
-	// whatever its length, so bytes alone do not bound what it holds. A
+	// keeps every fragment it stores as an entry of its own whatever its
+	// length (v3.1.5: a heap object each; v3.1.16: a range entry that also
+	// holds on to the record it came in), so bytes alone do not bound what
+	// it holds. A
 	// genuine handshake has one fragment per message, about ten per flight
 	// counting a protected Finished as three.
 	MaxHandshakeFragments = 128
@@ -110,11 +112,15 @@ func (p *HandshakePool) take(n int64) bool {
 // NIST 800-53 Rev5: SC-5 / SC-6. pion keeps every handshake fragment it has
 // not yet reassembled, keyed by message_seq, up to 2,000,000 bytes and 1,000
 // fragments per connection, and never trims that buffer
-// (fragment_buffer.go); it also keeps every reassembled message for the
-// transcript (handshake_cache.go). Fragments of a message_seq the peer never
-// completes therefore stay for the whole call once the handshake has
-// succeeded, and a session's own peer can pin about 2 MB that way. The
-// limiter:
+// (fragment_buffer.go); it also keeps the reassembled messages of the
+// handshake for the transcript (handshake_cache.go). Fragments of a
+// message_seq the peer never completes therefore stay for the whole call
+// once the handshake has succeeded. With pion v3.1.5 a session's own peer
+// could pin about 2 MB that way. pion v3.1.16 counts only the bytes of each
+// fragment against its limit, but a kept fragment is a slice of pion's copy
+// of the whole record it came in, so one kept byte can hold a record of
+// several KiB: up to about 8 MiB per connection at the 1,000-fragment cap
+// (TestPreHandshakeRecordPinningIsBounded). The limiter:
 //
 //   - drops, for the life of the association, every datagram holding an
 //     unprotected (epoch 0) handshake fragment whose message_seq is above
@@ -132,7 +138,8 @@ func (p *HandshakePool) take(n int64) bool {
 //     The pool charge is returned when Run ends (completed, failed or timed
 //     out); what pion keeps of the admitted bytes after a completed
 //     handshake is at most the per-association budgets: about 16 KiB of
-//     data and MaxHandshakeFragments fragment objects.
+//     records (the records its kept fragments came in included) and
+//     MaxHandshakeFragments fragments.
 //
 // Dropping is fail closed: a flood can make a handshake fail at its
 // deadline, it cannot make one complete. The limiter reads only record and

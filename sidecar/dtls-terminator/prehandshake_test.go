@@ -208,14 +208,16 @@ func TestPreHandshakeFragmentFloodIsBounded(t *testing.T) {
 }
 
 // SR-13 review: zero-length fragments of a message_seq inside the peer's
-// range stay far under the byte budget, but pion would keep each as a heap
-// object; the fragment budget bounds them. The victim is the DTLS client,
-// whose peer's range (up to 7) leaves room above the last message it uses.
-// Here the flood fits the budget, so the handshake completes and what it
-// pins is at most MaxHandshakeFragments objects; a larger flood spends the
-// budget and the peer's own handshake fails (TestHandshakeFragmentUnits
-// shows the cap). The second half shows pion keeps a larger flood without
-// the limiter.
+// range stay far under the byte budget, but pion keeps each one it stores;
+// the fragment budget bounds them. The victim is the DTLS client, whose
+// peer's range (up to 7) leaves room above the last message it uses. Here
+// the flood fits the budget, so the handshake completes and what it pins is
+// at most MaxHandshakeFragments fragments; a larger flood spends the budget
+// and the peer's own handshake fails (TestHandshakeFragmentUnits shows the
+// cap). pion v3.1.5 kept each such fragment as a heap object of its own; in
+// v3.1.16 an empty fragment is a small range entry (pion caps them at 1000),
+// so this flood no longer shows much without the limiter. What a stored
+// fragment costs in v3.1.16 is TestPreHandshakeRecordPinningIsBounded.
 func TestPreHandshakeTinyFragmentFloodIsBounded(t *testing.T) {
 	var fits [][]byte
 	for i := 0; i < 3; i++ {
@@ -229,15 +231,58 @@ func TestPreHandshakeTinyFragmentFloodIsBounded(t *testing.T) {
 	if grown > 64<<10 {
 		t.Fatalf("live heap grew by %d bytes under a tiny-fragment flood", grown)
 	}
+}
 
-	var large [][]byte
-	for i := 0; i < 24; i++ {
-		large = append(large, tinyFragments(7, i*41, 41))
+// pinningRecord is one epoch-0 handshake record holding a 1-byte fragment of
+// message_seq seq at offset (a 1 MiB message, never completed) and then pad
+// bytes in a fragment of the same message_seq but another type, which pion
+// drops.
+func pinningRecord(seq uint16, offset, pad int) []byte {
+	fragment := func(typ byte, off, n int) []byte {
+		h := make([]byte, handshakeHeaderLen, handshakeHeaderLen+n)
+		h[0] = typ
+		h[1], h[2], h[3] = 0x10, 0, 0
+		binary.BigEndian.PutUint16(h[4:6], seq)
+		h[6], h[7], h[8] = byte(off>>16), byte(off>>8), byte(off)
+		h[9], h[10], h[11] = byte(n>>16), byte(n>>8), byte(n)
+		return append(h, make([]byte, n)...)
 	}
-	_, grown = floodedHandshakeWith(t, RoleClient, large, true)
+	rec := make([]byte, recordHeaderLen)
+	rec[0] = contentTypeHandshake
+	rec[1], rec[2] = 0xfe, 0xfd
+	rec = append(rec, fragment(11, offset, 1)...)
+	// Type 13 (CertificateRequest): not 11, and not 12, which the guard
+	// would inspect as a ServerKeyExchange.
+	rec = append(rec, fragment(13, 0, pad)...)
+	binary.BigEndian.PutUint16(rec[11:13], uint16(len(rec)-recordHeaderLen))
+	return rec
+}
+
+// SR-13 / POA&M-520, pion v3.1.16: a stored fragment is a slice of pion's
+// copy of the whole record it came in, while pion's own byte accounting
+// counts only the fragment. One kept byte can therefore pin a record of
+// several KiB, up to pion's cap of 1000 fragments: about 8 MiB per
+// association that pion counts as 1000 bytes. Before the handshake ends the
+// limiter's byte budget bounds the records pion sees (first half); without
+// it the flood is kept (second half).
+func TestPreHandshakeRecordPinningIsBounded(t *testing.T) {
+	const pad = 6000
+	var flood [][]byte
+	for i := 0; i < 200; i++ {
+		flood = append(flood, pinningRecord(7, i, pad))
+	}
+	v, grown := floodedHandshakeWith(t, RoleClient, flood, false)
+	t.Logf("live heap grew by %d bytes, %d of %d datagrams dropped over the budget", grown,
+		v.limiter.droppedBudget.Load(), len(flood))
+	if grown > 128<<10 {
+		t.Fatalf("live heap grew by %d bytes under a record-pinning flood", grown)
+	}
+
+	_, grown = floodedHandshakeWith(t, RoleClient, flood, true)
 	t.Logf("without the limiter: live heap grew by %d bytes", grown)
-	if grown < 96<<10 {
-		t.Fatalf("without the limiter the heap grew by only %d bytes; the flood proves nothing", grown)
+	if grown < 512<<10 {
+		t.Fatalf("without the limiter the heap grew by only %d bytes; pion no longer "+
+			"pins the records of the fragments it keeps, so this test proves nothing", grown)
 	}
 }
 

@@ -115,6 +115,8 @@ Library only. `proto-dtls` gained a DTLS 1.2 handshake, `DtlsAssociation`
 (`crates/proto/proto-dtls/src/association.rs`): sans-I/O, both roles, CNSA
 profile only, tested over loopback, real UDP sockets and against pion/dtls
 v3.1.5 in both roles (local runs; `tests/interop_pion.rs` is `#[ignore]`).
+The same 4 interop tests passed again against pion/dtls v3.1.16 on
+2026-11-29 (fix/pion-dtls-3.1.16), in local runs on macOS arm64 only.
 **Nothing in `crates/client/*` changed in Stage 1 and nothing in the client
 used it then.** (Superseded 2026-11-17: Stage 2 wired it into the client, see
 the next section.) At the time, every row of the fix/client-srtp-b2 table
@@ -135,7 +137,7 @@ client, from the Stage 1 reviews:
 | A genuine failure in the plaintext part of the handshake (alert, wrong message, bad certificate or signature) is reported up to one retransmission interval late, and the reported `FailureCause` is the first one remembered, which a spoofed datagram can set. `presented_fingerprint()` is the most recently presented certificate, also unauthenticated before the peer's `Finished`. Logs and audit records must not present either as proof of what the peer sent | 5246 §7.2.2 (deviation) | NIST POA&M-334; AU-2 / AU-3 obligation under POA&M-324 |
 | As DTLS client the handshake completes when the server sends no `CertificateRequest`; the client is then not authenticated to the server (`client_certificate_requested()` tells). The audit record must not claim mutual authentication unconditionally | 5246 §7.4.4 | security review |
 | `sha-256`-only peers stay refused; extended master secret is required; no MKI; no RFC 8844 | 8122 §5; 7627; 5764 §4.1.3; 8844 | deviations in `RFC_COMPLIANCE_GAPS.md`; POA&M-333 |
-| Toward our own SBC: its DTLS endpoint now accepts only this same profile and, as DTLS server, only a client that lists secp384r1 first in `supported_groups`. `DtlsAssociation` offers secp384r1 only. Not yet run end to end | 8422 §5.1.1 | NIST POA&M-336 |
+| Toward our own SBC: its DTLS endpoint now accepts only this same profile and, as DTLS server, only a client that lists secp384r1 first in `supported_groups`. `DtlsAssociation` offers secp384r1 only. Not yet run end to end. (Superseded 2026-11-29: on pion/dtls v3.1.16 the SBC sidecar takes secp384r1 from anywhere in the client's list; the client offers only secp384r1, so it was never affected) | 8422 §5.1.1 | NIST POA&M-336 (closed 2026-11-29) |
 | Still open in the client and not touched: new association on a changed fingerprint or setup (POA&M-327), delayed offer (POA&M-329), STUN handoff and consent freshness (POA&M-325), separate RTCP association (POA&M-326) | 5763 §6.6, §6.4; 7675; 5761 | as listed |
 
 ## feat/client-dtls-wiring, Stage 2 (2026-11-17)
@@ -148,7 +150,10 @@ other outcome ends the call with no audio. Evidence: the client test suites
 and two `#[ignore]` interoperability tests (pion/dtls v3.1.5 in both roles;
 two client media stacks through the SBC relay and its Go DTLS sidecar), in
 local runs on macOS arm64 and in CI on Ubuntu x86_64 on the merged PR head
-(`4dfea0d`, `SRTP audio gate` run 44066084371, 2026-11-17). Not shown: a
+(`4dfea0d`, `SRTP audio gate` run 44066084371, 2026-11-17). Both
+interoperability tests passed again on 2026-11-29 against pion/dtls v3.1.16
+and an SBC sidecar built on it (fix/pion-dtls-3.1.16), in local runs on
+macOS arm64 only; no CI run of that yet. Not shown: a
 call set up by SIP through `sbc-daemon`, the audio pipeline with devices,
 any other peer, Windows (NIST POA&M-339). The RFC reviewer cited RFC 7160
 §4.1 from memory; the section number was not re-checked against the RFC

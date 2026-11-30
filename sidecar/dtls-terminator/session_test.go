@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"errors"
 	"math/big"
 	"net"
@@ -261,11 +262,13 @@ func TestDtlsInProfileRawPeerAccepted(t *testing.T) {
 }
 
 // CNSA 2.0 (SC-12/SC-13): ECDHE is P-384 only. A peer that supports only
-// P-256 for the key exchange must be refused. pion as server follows the
-// client's first group whatever EllipticCurves says, so this is what
-// groupGuard is for. (An X25519-only pion client was observed to send no
-// ClientHello at all under GODEBUG=fips140=on, so X25519 is covered from the
-// server side and in the scanner test below.)
+// P-256 for the key exchange must be refused. pion v3.1.5 as server followed
+// the client's first group whatever EllipticCurves said and groupGuard
+// refused it; since v3.1.16 pion finds no group of its configuration in the
+// client's list and refuses it itself, with groupGuard as a second line.
+// (An X25519-only pion client was observed to send no ClientHello at all
+// under GODEBUG=fips140=on, so X25519 is covered from the server side and in
+// the scanner test below.)
 func TestDtlsP256KeyExchangeRejected(t *testing.T) {
 	id, _ := GenerateIdentity()
 	err := outOfProfilePeer(t, id.cert, func(c *dtls.Config) {
@@ -320,17 +323,25 @@ func TestDtlsP256CertificateRejected(t *testing.T) {
 	}
 }
 
-// The same from the other side: as DTLS client pion accepts whatever group
-// the server's ServerKeyExchange names, offered or not. A server that answers
-// on P-256 or X25519 must never get a handshake with Run as client.
+// The same from the other side: a server that answers on P-256 or X25519
+// must never get a handshake with Run as client. pion v3.1.5 as client
+// accepted whatever group the ServerKeyExchange named; v3.1.16 rejects a
+// group the ClientHello did not offer (flight3handler.go
+// validateServerSelectedCurve), but the guard drops the datagram first.
 //
 // RFC-014 / SEC-011: the inbound ServerKeyExchange is unauthenticated, so the
 // guard drops it instead of aborting. The handshake therefore cannot
 // complete and ends at the caller's deadline; Run's error names the reason.
 func TestDtlsServerChoosingNonP384GroupRejected(t *testing.T) {
-	for name, curve := range map[string]elliptic.Curve{
-		"P-256":  elliptic.P256,
-		"X25519": elliptic.X25519,
+	// pion drops X25519 from its curves under FIPS mode (conn.go; v3.1.5 did
+	// too), and since v3.1.16 a server picks only from its own curves, so a
+	// pion server cannot build a ServerKeyExchange on X25519 here. For that
+	// case the server builds it on P-256 and the wire rewrites the named
+	// curve to X25519 on the way out; the guard drops it before pion would
+	// check anything, so the broken signature never matters.
+	for name, c := range map[string]struct{ build, wire elliptic.Curve }{
+		"P-256":  {elliptic.P256, 0},
+		"X25519": {elliptic.P256, elliptic.X25519},
 	} {
 		serverID, _ := GenerateIdentity()
 		clientID, _ := GenerateIdentity()
@@ -339,7 +350,7 @@ func TestDtlsServerChoosingNonP384GroupRejected(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 		// The server rewrites the client's supported_groups before pion
 		// reads them, so pion builds its ServerKeyExchange on `curve`.
-		srv, err := dtls.Server(&groupRewriter{PacketConn: a, to: uint16(curve)}, b.LocalAddr(), &dtls.Config{
+		srv, err := dtls.Server(&groupRewriter{PacketConn: a, to: uint16(c.build), ske: uint16(c.wire)}, b.LocalAddr(), &dtls.Config{
 			Certificates:            []tls.Certificate{serverID.cert},
 			CipherSuites:            []dtls.CipherSuiteID{dtls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384},
 			SRTPProtectionProfiles:  []dtls.SRTPProtectionProfile{dtls.SRTP_AEAD_AES_256_GCM},
@@ -397,6 +408,33 @@ func TestRunRequiresADeadline(t *testing.T) {
 type groupRewriter struct {
 	net.PacketConn
 	to uint16
+	// ske, when set, replaces the named curve of the ServerKeyExchange the
+	// server sends.
+	ske uint16
+}
+
+func (g *groupRewriter) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if g.ske == 0 {
+		return g.PacketConn.WriteTo(p, addr)
+	}
+	out := append([]byte(nil), p...)
+	for rec := out; len(rec) >= recordHeaderLen; {
+		length := int(binary.BigEndian.Uint16(rec[11:13]))
+		if length > len(rec)-recordHeaderLen {
+			break
+		}
+		body := rec[recordHeaderLen : recordHeaderLen+length]
+		if rec[0] == contentTypeHandshake && rec[3] == 0 && rec[4] == 0 &&
+			len(body) >= handshakeHeaderLen+3 && body[0] == typeServerKeyExchange && uint24(body[6:9]) == 0 {
+			body[handshakeHeaderLen+1] = byte(g.ske >> 8)
+			body[handshakeHeaderLen+2] = byte(g.ske)
+		}
+		rec = rec[recordHeaderLen+length:]
+	}
+	if _, err := g.PacketConn.WriteTo(out, addr); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func (g *groupRewriter) ReadFrom(p []byte) (int, net.Addr, error) {

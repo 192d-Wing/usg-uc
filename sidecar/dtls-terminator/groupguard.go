@@ -28,43 +28,52 @@ var (
 	schemeP384SHA384 = []byte{5, 3}
 )
 
-// groupGuard wraps the PacketConn handed to pion and enforces, on the wire,
-// two parts of the profile that pion/dtls v3.1.5 cannot be configured to
-// enforce: the ECDHE group and the scheme of our own CertificateVerify.
+// groupGuard wraps the PacketConn handed to pion and checks, on the wire,
+// two parts of the profile: the ECDHE group and the scheme of our own
+// CertificateVerify.
 //
 // NIST 800-53 Rev5: SC-12 / SC-13. CNSA 2.0 key establishment is ECDH on
-// P-384. Config.EllipticCurves does not enforce that in pion: as server pion
-// uses the first group of the client's supported_groups whatever its own list
-// says (flight0handler.go:79), and as client it uses whatever group the
-// server's ServerKeyExchange names (flight3handler). The negotiated group is
-// not exposed afterwards either. It is, however, named in exactly one
+// P-384 and signatures are ECDSA P-384 / SHA-384. pion/dtls v3.1.5 could not
+// be configured to enforce either; v3.1.16, the version reviewed now,
+// enforces both from Config: as server it takes the first group of the
+// client's supported_groups that is in Config.EllipticCurves
+// (flight0handler.go selectEllipticCurve), as client it aborts on a
+// ServerKeyExchange whose group the ClientHello did not offer
+// (flight3handler.go validateServerSelectedCurve), and as client it signs
+// CertificateVerify with the first scheme of the server's CertificateRequest
+// that is also in Config.SignatureSchemes (flight5handler.go). The guard
+// stays as a second line for the profile: if a later pion loosens any of
+// this again, the guard still fails closed (TestPionReassemblyAssumptions
+// makes every pion upgrade visible). It is not a protection against a
+// forged datagram ending a handshake: pion treats a forged in-profile
+// plaintext ServerKeyExchange as the peer's and aborts when its signature
+// fails to verify, before and after this upgrade (POA&M-335).
+// pion does not expose the negotiated group; it is named in exactly one
 // handshake message, ServerKeyExchange, which crosses this conn in the clear
-// (epoch 0). Likewise Config.SignatureSchemes does not bind the scheme of the
-// CertificateVerify pion sends as client: pion takes the first scheme of the
-// server's CertificateRequest that fits the key type (flight5handler.go:212;
-// signaturehash isCompatible accepts any ECDSA hash), so a server asking for
-// ECDSA/SHA-256 would get a SHA-256 signature from our P-384 key. The scheme
-// is the first two bytes of CertificateVerify, also in the clear.
+// (epoch 0). The scheme is the first two bytes of CertificateVerify, also in
+// the clear.
 //
 // What the guard does depends on our DTLS role and on the direction:
 //
-//   - Server, outbound ServerKeyExchange (ours, built by pion on the client's
-//     first group): if it names anything but secp384r1 the datagram is
-//     withheld, a fatal handshake_failure alert is sent instead and the
-//     handshake is aborted.
+//   - Server, outbound ServerKeyExchange (ours; pion builds it on a group of
+//     Config.EllipticCurves, which Run sets to secp384r1 only): if it names
+//     anything but secp384r1 the datagram is withheld, a fatal
+//     handshake_failure alert is sent instead and the handshake is aborted.
 //   - Client, outbound CertificateVerify (ours): if its scheme is anything
 //     but ecdsa_secp384r1_sha384 the datagram is withheld, the alert is sent
 //     and the handshake is aborted. The out-of-profile signature never
 //     leaves.
 //   - Client, inbound ServerKeyExchange: a datagram holding one that names
 //     anything but secp384r1 is dropped and counted; it is not delivered to
-//     pion and it does NOT abort. Inbound epoch-0 datagrams are
-//     unauthenticated: aborting on one would let anyone who can spoof the
-//     peer's address end a handshake with a conformant peer using a single
-//     28-byte datagram. Dropping is enough for the profile: a server that
-//     really is on another group never gets its ServerKeyExchange through,
-//     so the handshake cannot complete and ends at the caller's deadline
-//     (Run then reports the drops).
+//     pion and it does NOT abort, so the guard adds no abort path of its
+//     own on unauthenticated epoch-0 input. (pion v3.1.16 would abort on a
+//     complete such message, fatal illegal_parameter; that is no cheaper
+//     for an attacker than the forged in-profile ServerKeyExchange or
+//     plaintext alert of POA&M-335, which end the handshake anyway.)
+//     Dropping is enough for the profile: a server that really is on
+//     another group never gets its
+//     ServerKeyExchange through, so the handshake cannot complete and ends
+//     at the caller's deadline (Run then reports the drops).
 //   - Everything else passes: as server we never act on an inbound
 //     ServerKeyExchange (pion ignores the message in that role), and
 //     inbound CertificateVerify schemes are checked by pion itself against
@@ -79,51 +88,54 @@ var (
 // Known gap (RFC 5246 §7.2.2; tracked with POA&M-335): as client, a server
 // that is refused by dropping its ServerKeyExchange gets no alert. The
 // refusal only becomes final at the caller's deadline, and by the time
-// HandshakeContext returns pion has closed the transport (conn.go:1382-1384,
-// "handshake timeouts - closing underline connection"), so nothing can be
+// HandshakeContext returns pion has closed the transport (conn.go
+// handshake, "handshake timeouts - closing underline connection"), so nothing can be
 // written then. An alert sent earlier would have to guess that the handshake
 // will fail and take a record sequence number that pion may still use for a
 // retransmission, and it would rest on unauthenticated datagrams. The server
 // runs into its own handshake timeout instead.
 //
-// Fragmentation. The check relies on how pion v3.1.5 reassembles
-// (fragment_buffer.go): fragments are kept per message_seq keyed by fragment
-// offset, the first fragment seen for an offset wins, the message is rebuilt
-// by following the chain from the fragment at offset 0, and the message type
-// (the whole header) is taken from that offset-0 fragment. The first bytes of
-// a message pion processes as ServerKeyExchange therefore always come from a
-// fragment of type ServerKeyExchange at offset 0, and every such fragment is
-// checked here. To leave no room, the guard is stricter than that: every
-// fragment of the message type that overlaps the checked prefix must start at
-// offset 0, hold the whole prefix and match it. The scan also assumes that
-// pion delimits the fragments inside one record by fragment_length alone and
-// stops at a fragment_length that overruns the record (fragment_buffer.go
-// push: errBufferTooSmall; the fragments before it stay buffered), which is
-// how outsideProfile walks a record, so both see the same fragments. Known
-// restriction: a peer
+// Fragmentation. The check relies on how pion v3.1.16 reassembles
+// (fragment_buffer.go): per message_seq, the type and length of the message
+// are fixed by the first fragment stored and fragments that disagree are
+// dropped; fragments are byte ranges, a fragment that a stored one covers is
+// dropped and one that covers stored ones replaces them; the message is
+// complete once its ranges cover it from offset 0. The bytes of a message
+// pion processes as ServerKeyExchange therefore all come from fragments of
+// type ServerKeyExchange, and those at the start from one that starts at
+// offset 0, and every such fragment is checked here. To leave no room, the
+// guard is stricter than that: every fragment of the message type that
+// overlaps the checked prefix must start at offset 0, hold the whole prefix
+// and match it, so whichever of them pion keeps, the prefix is the checked
+// one. The scan also assumes that pion delimits the fragments inside one
+// record by fragment_length alone and stops at a fragment_length that
+// overruns the record (fragment_buffer.go push: errBufferTooSmall; the
+// fragments before it stay buffered), which is how outsideProfile walks a
+// record, so both see the same fragments (pion also skips fragments that
+// claim bytes outside their message; the guard checks those too, which only
+// makes it stricter). Known restriction: a peer
 // whose first ServerKeyExchange fragment is shorter than three bytes, or that
 // sends a fragment starting at offset 1 or 2, is refused although RFC 6347
 // §4.2.3 allows such fragments; no known stack fragments that way.
 // TestPionReassemblyAssumptions fails if a pion upgrade changes the version
 // or this behaviour.
 //
-// POAM: POA&M-336 (SC-13 / interop) -- as server the sidecar refuses a client
-// that supports secp384r1 but lists another group first, because pion follows
-// the client's first entry. Selecting P-384 from the client's list needs a
-// change in pion (upstream or patched); until then peers must list secp384r1
-// first.
+// POA&M-336 (a client that lists secp384r1 after another group was refused)
+// is closed with pion v3.1.16, which picks secp384r1 from such a list
+// (TestDtlsClientListingP384SecondGetsP384).
 //
-// POAM: POA&M-335 (SC-5) -- pion itself still ends the handshake on a forged
-// plaintext fatal alert in epoch 0 (conn.go:1174-1183), and treats forged
-// in-profile-looking plaintext handshake fragments as the peer's. The guard
-// only makes sure it does not add a cheaper way to do the same. pion's
-// epoch-0 replay window (64 records, conn.go:37) is likewise moved by
-// unauthenticated records: the check at conn.go:1063-1071 runs before any
+// POAM: POA&M-335 (SC-5) -- during the handshake pion itself still ends it on
+// a forged plaintext fatal alert in epoch 0 (conn.go handleIncomingPacket,
+// alert case), and treats forged in-profile-looking plaintext handshake
+// fragments as the peer's. The guard only makes sure it does not add a
+// cheaper way to do the same. pion's epoch-0 replay window (64 records,
+// defaultReplayProtectionWindow) is likewise moved by unauthenticated
+// records: the replay check in handleIncomingPacket runs before any
 // authentication and a plaintext handshake record that parses is marked
-// valid at conn.go:1152, so one forged epoch-0 record with a high sequence
-// number makes pion discard the peer's genuine records below it as
-// duplicates and the handshake stalls. This is the SBC-side equivalent of
-// POA&M-334 in the soft client's proto-dtls.
+// valid, so one forged epoch-0 record with a high sequence number makes pion
+// discard the peer's genuine records below it as duplicates and the
+// handshake stalls. This is the SBC-side equivalent of POA&M-334 in the soft
+// client's proto-dtls.
 type groupGuard struct {
 	net.PacketConn
 	// client is true when we are the DTLS client.
@@ -161,9 +173,10 @@ func (g *groupGuard) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 // WriteTo withholds our own message when pion built it outside the profile:
-// as server a ServerKeyExchange on another group (the client listed that
-// group first), as client a CertificateVerify with another scheme (the server
-// asked for it). The peer gets a fatal alert and the handshake is aborted.
+// as server a ServerKeyExchange on another group, as client a
+// CertificateVerify with another scheme. Since pion v3.1.16 neither happens
+// unless pion regresses (it picks both from its Config). The peer gets a
+// fatal alert and the handshake is aborted.
 //
 // Once that has happened nothing more is written, armed or not: the fatal
 // alert is the last record the peer gets (RFC 5246 §7.2.2).

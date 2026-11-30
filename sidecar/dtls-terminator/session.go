@@ -139,16 +139,18 @@ func (r *Result) SetReadDeadline(t time.Time) error { return r.conn.SetReadDeadl
 //   - signatures we verify (the peer's ServerKeyExchange or
 //     CertificateVerify): ECDSA P-384/SHA-384 only, pion configuration;
 //   - signatures we make: ServerKeyExchange with ECDSA P-384/SHA-384 by pion
-//     configuration; CertificateVerify (as client) by groupGuard, which
-//     withholds any other scheme and aborts, because pion would follow the
-//     server's CertificateRequest;
-//   - ECDHE group secp384r1: by groupGuard on the ServerKeyExchange. As
-//     server, a client that does not list secp384r1 FIRST in supported_groups
-//     is refused with a handshake_failure alert, even if it supports the
-//     group (POA&M-336). As client, a ServerKeyExchange on another group is
-//     dropped unread, so a server that insists on one makes the handshake
-//     fail at ctx's deadline rather than at once; that server gets no
-//     alert (see the known gap on groupGuard).
+//     configuration; CertificateVerify (as client) by pion configuration
+//     since pion v3.1.16 (a server whose CertificateRequest has no
+//     ECDSA P-384/SHA-384 is refused with insufficient_security), and by
+//     groupGuard as a second line, which withholds any other scheme and
+//     aborts;
+//   - ECDHE group secp384r1: by pion configuration since v3.1.16 (as server
+//     it picks secp384r1 from anywhere in the client's supported_groups and
+//     refuses a client without it) and by groupGuard on the
+//     ServerKeyExchange. As client, a ServerKeyExchange on another group is
+//     dropped unread before pion would abort on it, so a server that
+//     insists on one makes the handshake fail at ctx's deadline rather than
+//     at once; that server gets no alert (see the known gap on groupGuard).
 //
 // ctx must therefore carry a deadline; Run returns an error if it has none.
 //
@@ -189,22 +191,26 @@ func Run(ctx context.Context, conn net.PacketConn, rAddr net.Addr, p Params) (*R
 		// signature_algorithms and CertificateRequest, and accept nothing
 		// else in the peer's ServerKeyExchange / CertificateVerify.
 		//
-		// This list does NOT bind the scheme of our own CertificateVerify:
-		// as DTLS client pion takes the first scheme of the peer's
-		// CertificateRequest that fits an ECDSA key, whatever its hash
-		// (flight5handler.go:212, signaturehash isCompatible), so a server
-		// that asks for ECDSA/SHA-256 first would be answered with a
-		// SHA-256 signature. groupGuard enforces it instead: a
-		// CertificateVerify with any scheme but ECDSA P-384/SHA-384 is
-		// withheld and the handshake aborted. No residual is left on the
-		// wire; the cost is that such a server is refused rather than
-		// answered with a scheme further down its list.
+		// Since pion v3.1.16 this list also binds the scheme of our own
+		// CertificateVerify: as DTLS client pion signs with the first scheme
+		// of the peer's CertificateRequest that is in this list, and with
+		// none left it refuses with a fatal insufficient_security alert
+		// (flight5handler.go). pion v3.1.5 took the first scheme that fit
+		// an ECDSA key whatever its hash; groupGuard still checks the
+		// scheme on the wire as a second line: a CertificateVerify with any
+		// scheme but ECDSA P-384/SHA-384 is withheld and the handshake
+		// aborted. Either way such a server is refused, not answered with a
+		// weaker signature.
 		SignatureSchemes: []tls.SignatureScheme{tls.ECDSAWithP384AndSHA384},
 		// NIST 800-53 Rev5: SC-12 / SC-13. CNSA 2.0 key establishment is
 		// ECDH on P-384 only. pion's default list is X25519, P-256, P-384;
-		// this makes P-384 the only group we offer as client and the group
-		// we would pick ourselves. It does NOT make pion refuse another
-		// group the peer chooses (see groupGuard, which does).
+		// this makes P-384 the only group we offer as client and, since pion
+		// v3.1.16, the only group pion accepts: as server it picks from the
+		// client's list only groups in this list, as client it aborts on a
+		// ServerKeyExchange on a group we did not offer (flight0handler.go,
+		// flight3handler.go). groupGuard still checks the group on the
+		// wire, and drops such an unauthenticated ServerKeyExchange before
+		// pion can abort on it.
 		EllipticCurves: []elliptic.Curve{elliptic.P384},
 		// NIST 800-53 Rev5: SC-23. Require the extended master secret
 		// (RFC 7627): pion's default only requests it and completes without.
@@ -297,9 +303,10 @@ func Run(ctx context.Context, conn net.PacketConn, rAddr net.Addr, p Params) (*R
 var (
 	// errNoDeadline: Run was called with a context that never expires.
 	errNoDeadline = errors.New("DTLS handshake context has no deadline")
-	// errGroupOutsideProfile: as server, the client listed a group other
-	// than secp384r1 first.
-	errGroupOutsideProfile = errors.New("key exchange group outside the profile (CNSA 2.0 requires ECDHE on P-384, listed first by the client)")
+	// errGroupOutsideProfile: as server, pion built a ServerKeyExchange on a
+	// group other than secp384r1 (since pion v3.1.16 only a pion regression
+	// can do that).
+	errGroupOutsideProfile = errors.New("pion built a ServerKeyExchange outside the profile (CNSA 2.0 requires ECDHE on P-384)")
 	// errSchemeOutsideProfile: as client, the server asked for a
 	// CertificateVerify scheme other than ECDSA P-384/SHA-384.
 	errSchemeOutsideProfile = errors.New("CertificateVerify scheme outside the profile (CNSA 2.0 requires ECDSA P-384/SHA-384)")
