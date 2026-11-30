@@ -15,11 +15,20 @@ all-features = true
 # directly; transitive ones (askama -> basic-toml, serde_yaml_ng ->
 # unsafe-libyaml) are reported by cargo-audit as warnings and tracked there.
 unmaintained = "workspace"
-# Keep in step with .cargo/audit.toml; each ignore is justified there.
+# Keep in step with .cargo/audit.toml; each ignore is justified there, except
+# unmaintained-crate advisories, which cargo-audit reports as warnings only
+# and are justified here.
 ignore = [
     "RUSTSEC-2024-0429",
     "RUSTSEC-2024-0370",
     "RUSTSEC-2023-0071",
+    "RUSTSEC-2026-0459",
+    # chrono is unmaintained (no safe upgrade; jiff or time recommended). It
+    # is a direct dependency of about 20 workspace crates, so it fails here
+    # under `unmaintained = "workspace"`. No vulnerability is reported against
+    # it. Accepted for 0.11.0; follow-up: migrate the workspace off chrono and
+    # remove this entry.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]

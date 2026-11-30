@@ -9,7 +9,7 @@ Kubernetes cluster (microk8s + Cilium/BGP + ExternalDNS), see
 [BOOTSTRAP.md](BOOTSTRAP.md) — the greenfield node playbook. The two documents
 compose: BOOTSTRAP gets you a cluster, this guide deploys the SBC onto it.
 
-- Chart: `sbc` v0.8.0 (appVersion 0.8.0), `deploy/helm/sbc`
+- Chart: `sbc` v0.11.0 (appVersion 0.11.0), `deploy/helm/sbc`
 - Release name convention: `sbc-<site-id>` (e.g. `sbc-oopl-001`)
 - Namespace: `sbc-system`
 
@@ -78,7 +78,7 @@ create cluster BGP config and often disables ExternalDNS. See
 ```yaml
 image:
   repository: ghcr.io/192d-wing/sbc-daemon
-  tag: "0.8.0"
+  tag: "0.11.0"
   pullPolicy: IfNotPresent
 bgp:
   install_cluster_config: false      # cluster BGP already exists
@@ -541,6 +541,30 @@ helm uninstall sbc-<site-id> -n sbc-system
 > app.kubernetes.io/instance=sbc-<site-id>`) only when you intend to discard the
 > site's config/registration state. The SBC daemon runs a single replica per
 > site (`ReadWriteOnce`); upgrades are a brief restart, not a rolling handover.
+
+### Upgrading from 0.10.0 to 0.11.0
+
+Work through the "Upgrade checklist (operators)" in the 0.11.0 section of
+[CHANGELOG.md](../../../CHANGELOG.md) first: with 0.10.0 values the chart does
+not render. The release subsections below have the detail for each area.
+
+**Stop sbc-api before the upgrade.** sbc-api's `RollingUpdate` would run old
+and new replicas side by side. Old replicas write SIP digest HA1 rows in
+plaintext; new replicas refuse plaintext rows, and one such row makes
+`/users` fail. Scale it to zero, upgrade, then check the replica count:
+
+```bash
+kubectl -n sbc-system scale deploy/sbc-<site-id>-sbc-api --replicas=0
+kubectl -n sbc-system wait --for=delete pod --timeout=120s \
+  -l app.kubernetes.io/instance=sbc-<site-id>,app.kubernetes.io/component=api
+helm upgrade sbc-<site-id> deploy/helm/sbc -n sbc-system --values deploy/helm/sites/sbc/<site-id>/values.yaml
+# The upgrade sets replicas back to sbcApi.replicas; if it still shows 0:
+kubectl -n sbc-system scale deploy/sbc-<site-id>-sbc-api --replicas=<sbcApi.replicas>
+```
+
+The management API is down from the scale-down until the new replicas are
+Ready; calls are not affected. Upgrade `sbc-config-sync` at or before sbc-api
+(the chart does both in one `helm upgrade`).
 
 ### Upgrading to the announcement server hardening release (SR-41)
 
