@@ -286,7 +286,26 @@ mod audit_filter_tests {
         }
     }
 
+    /// Runs `emit` with a daemon-filtered capture as this thread's default
+    /// and returns what it wrote.
+    ///
+    /// Registers a no-op global default first, once per process, so that
+    /// the capture is never the only registered dispatcher. When it is,
+    /// `tracing-core` takes the cached interest of a callsite reached for
+    /// the first time from the default of the thread that reached it.
+    /// `Runtime::new` tests send audit records through `TracingSink` on
+    /// the audit writer thread, which has no subscriber: had that thread
+    /// reached the `audit` callsite first, it would be cached as "never"
+    /// for the whole process and the record would be missing here.
     fn captured(level: &str, rust_log: Option<&str>, emit: impl FnOnce()) -> String {
+        static GLOBAL_DEFAULT: std::sync::Once = std::sync::Once::new();
+        GLOBAL_DEFAULT.call_once(|| {
+            // An error means a global default is already set, which
+            // serves the same purpose.
+            let _ = tracing::subscriber::set_global_default(
+                tracing::subscriber::NoSubscriber::default(),
+            );
+        });
         let buf = Buf::default();
         let writer = buf.clone();
         let subscriber = tracing_subscriber::fmt()
