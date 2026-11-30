@@ -9229,18 +9229,50 @@ mod tests {
         }
 
         /// SEC-002: the default aggregate accept burst is 16 x the
-        /// per-source burst (800), across the hosts of one /24.
+        /// per-source burst (800), across the hosts of one /24, and the
+        /// aggregate rate is 16 x the per-source rate (320/s).
+        ///
+        /// The bucket refills on the real clock, one token per 3.125 ms, so
+        /// a loop slowed by a loaded runner earns tokens beyond the burst.
+        /// The first 800 accepts must pass at any speed; an accept after
+        /// them must be refill earned within the measured loop time (none
+        /// when the loop takes under 3.125 ms); every refusal is the
+        /// aggregate accept bucket's.
         #[test]
         fn build_conn_limiter_wires_aggregate_accept_burst() {
-            let conns = Arc::new(Server::build_conn_limiter(&SbcConfig::default()));
-            let held: Vec<_> = (0..=255u8)
-                .flat_map(|h| {
-                    let c = Arc::clone(&conns);
-                    (0..4).filter_map(move |_| c.try_acquire(ip(&format!("198.51.100.{h}"))))
-                })
+            use crate::conn_limit::Rejection;
+            // Addresses are built before the clock starts, so the timed
+            // loop only charges the buckets.
+            let hosts: Vec<_> = (0..=255u8)
+                .flat_map(|h| std::iter::repeat_n(ip(&format!("198.51.100.{h}")), 4))
                 .collect();
-            assert_eq!(held.len(), 800);
+            // Started before the limiter exists, so it spans the whole life
+            // of every bucket.
+            let start = std::time::Instant::now();
+            let conns = Arc::new(Server::build_conn_limiter(&SbcConfig::default()));
+            let results: Vec<_> = hosts.iter().map(|&a| conns.try_admit(a)).collect();
+            let elapsed = start.elapsed();
             assert_eq!(conns.aggregate_accept_rate(), 20 * 16);
+
+            let (burst, rest) = results.split_at(800);
+            assert!(
+                burst.iter().all(Result::is_ok),
+                "the 800-token burst admits every accept"
+            );
+            assert!(
+                rest.iter()
+                    .all(|r| matches!(r, Ok(_) | Err(Rejection::AggregateAcceptRate))),
+                "only the aggregate accept bucket refuses"
+            );
+            // floor(320/s x elapsed): the most tokens the bucket can have
+            // refilled while the loop ran.
+            let refill =
+                usize::try_from(elapsed.as_nanos() * 320 / 1_000_000_000).unwrap_or(usize::MAX);
+            let extra = rest.iter().filter(|r| r.is_ok()).count();
+            assert!(
+                extra <= refill,
+                "{extra} accepts past the burst, only {refill} refilled in {elapsed:?}"
+            );
         }
 
         /// SEC-003 / NIST-003: each startup clamp is logged and audited as
