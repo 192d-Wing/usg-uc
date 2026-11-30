@@ -7,7 +7,428 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
-Planned SBC 0.11.0. The proto-sip hardening below also affects the soft client.
+## [0.11.0] — 2026-11-29
+
+SBC release with the BLOCKER and MAJOR fixes of the whole-project security
+review (SR-04 to SR-60) and of the 2026-11-06 code audit (POA&M-100 to 532):
+CNSA 2.0 TLS and HMAC on the aws-lc FIPS module in every SBC and central
+service, ECDSA P-384 peer certificates, ES384-only OIDC tokens, mTLS on the
+daemon gRPC and the announcement pod, default-deny NetworkPolicies and edge
+TLS in the sbc chart, SRTP required on call legs, INVITE admission by
+registered flow, dialog-bound in-dialog and CANCEL matching, rotated audit
+files and CDR retention by age. Also new, all off by default: SIPREC live
+recording, T.38 fax relay, REGISTER digest authentication from an HA1 file
+and CRL checking on TLS paths. The DTLS-SRTP sidecar moves to pion/dtls
+v3.1.16. The CDR schema goes from v2 to v4 (v5 for the new attempts stream).
+Many defaults now fail closed, and the sbc chart no longer renders with its
+default values: work through the checklist below before upgrading. The
+client is not released with this version (there is no `client-v*` tag);
+client crates share the workspace version number only. The proto-sip
+hardening below also affects the soft client.
+
+### Upgrade checklist (operators)
+
+Do these before `helm upgrade`, or before restarting on the new binaries.
+Items 1 to 36, and the volume and retention parts of item 58, stop the chart
+from rendering, `helm upgrade` from applying or a service from starting; the
+rest change behaviour on the wire or in records. The sections below have
+the full text; `deploy/helm/sbc/DEPLOYING.md` §8 has the Helm steps.
+
+#### Helm values: the chart does not render
+
+1. **HA1 key.** Set `sbcApi.ha1Key.existingSecret` (Secret key `ha1-key`,
+   64 hex chars, `openssl rand -hex 32`). `sbcApi.ha1Key.generate: true` is
+   for disposable labs only.
+2. **Daemon gRPC mTLS is on by default.** Set
+   `sbcDaemon.grpcMtls.clusterIssuer` (a dedicated `issuerKind: Issuer`) or
+   `serverSecretName` + `clientSecretName` (+ `trunkAgentClientSecretName`).
+3. **`sbcDaemon.grpcMtls.enabled: false`** renders only with
+   `sbcApi.enabled` and `sbcTrunkAgent.enabled` false. `grpc_listen` now
+   defaults to `""`; a non-loopback value without mTLS fails.
+4. **Outside zone address.** Set `sbcDaemon.config.outside_external_ip` to
+   the public IP, or to `stun:<ip>:<port>` of a STUN server you run.
+5. **Edge TLS.** With `sbcClientConfig.enabled` (default) set
+   `sbcClientConfig.ingressTlsSecretName` (kubernetes.io/tls, P-384 leaf).
+   With neither it nor `gateway.enabled` there is no edge: rendering fails.
+6. **Traefik v3** with the `kubernetescrd` provider is required
+   (`traefik.io/v1alpha1` TLSOption and Middlewares). Set
+   `edge.traefik.entryPoint` / `httpEntryPoint` if not `websecure` / `web`.
+7. **`edge.*` flags must be YAML booleans**: a quoted `"false"` fails
+   (check `--set-string`, Argo CD `forceString`, Flux `valuesFrom`);
+   `edge.traefik.hsts.maxAgeSeconds` must be at least 31536000.
+8. **Client-address trust.** `sbcProvision.allowedSourceCidrs` needs
+   `sbcProvision.trustedProxies`; with `networkPolicy.enabled`,
+   `sbcFrontend.realIpFrom` needs `networkPolicy.edgeFrom`.
+9. **`sbcApi.trustedProxies` / `sbcProvision.trustedProxies`** with
+   `networkPolicy.enabled: false` need
+   `networkPolicy.trustedProxiesWithoutPolicy: true`.
+10. **Announcement pod.** `sbcAnnouncement.enabled` needs
+    `sbcDaemon.grpcMtls.enabled` and the issuer or
+    `sbcAnnouncement.grpcMtls.serverSecretName` + `daemonClientSecretName`.
+11. **Topology hiding.** `sbcDaemon.topologyHiding.enabled: true` needs
+    `mode: signaling_only` or `full`.
+12. **central-config chart: no default password**; `change-me` (the 0.10.0
+    default) is refused. Set `postgres.password` (bundled) or
+    `postgres.cnpg.password` / `existingSecret`; rotate a DB still on it.
+13. **central-config chart (cnpg): DSNs use `sslmode=verify-full`** with the
+    CA from `postgres.cnpg.caSecret` (default `<cluster>-ca`, key `ca.crt`).
+
+#### Images
+
+14. **Pin every image** to `ghcr.io/192d-wing/<image>:0.11.0` or a digest
+    (frontend: `sbc-dashboard`) and set `pullPolicy` (default `Never`; only
+    `sbcClientConfig` defaults to ghcr `0.11.0`). No `latest` tag is pushed.
+15. **Upgrade the chart and the dtls-terminator image together**
+    (`sbcDaemon.dtlsTerminate.enabled`): the chart passes `-max-sessions`,
+    which older sidecars reject. Image: `ghcr.io/192d-wing/dtls-terminator`.
+16. **Rust images run on Debian trixie-slim** with the aws-lc FIPS module
+    and trust the OS CA store (`SSL_CERT_FILE` / `SSL_CERT_DIR` honoured) and
+    the extra-CA variables, not built-in roots. An empty store fails startup.
+
+#### Config file: the daemon refuses to load it
+
+A rejected SIGHUP reload keeps the running config.
+
+17. **Remove `[monitoring]`** (with `[monitoring.snmp]` and
+    `[monitoring.syslog]`) **and `[telemetry.otlp]`**: both are load errors
+    now. `[cdr.syslog]` is unaffected.
+18. **`[topology_hiding]`** with `enabled = true` needs `mode = "full"` or
+    `"signaling_only"`; an invalid `internal_networks` or `internal_domains`
+    entry stops startup.
+19. **`[[zones]] external_ip`**: bare `"stun"` and host-name STUN servers are
+    rejected; use an IP or `"stun:<ip>:<port>"`. A changed STUN answer is not
+    applied unless `transport.stun_accept_external_ip_change = true`.
+20. **`[[vps.rules]] source_ip`** takes an exact IP, a CIDR or `*`; rewrite
+    `a.b.c.*` as `a.b.c.0/24`. Matching is by address now, so CIDR deny
+    rules take effect.
+21. **`[grpc] listen_addr`** defaults to `127.0.0.1:9091` (was
+    `0.0.0.0:9090`). With `enabled = true`, `require_mtls` needs all three TLS
+    paths; off loopback it needs `require_mtls = true` and
+    `allowed_client_names`.
+22. **`[cluster] enabled = true`** (`cluster` builds only) needs
+    `[cluster.auth] key_file` (at least 48 bytes, mode 0600 or 0400) and
+    `key_id` on every node.
+23. **`[storage]`** (`cluster` builds only): Postgres `ssl_mode` defaults to
+    `verify_full`;
+    `disable`, `prefer`, `require` and `redis://` need
+    `allow_insecure_transport = true`. `redis.cluster_mode = true` is rejected.
+24. **CDR retention**: `cdr.retention_files` x `rotate_interval` (and the
+    `attempts_*` pair) must cover `retention_days`. An explicit 168 (the
+    0.10.0 default) at 1 h fails against 90 days; the default is now 2232.
+25. **Other new load errors**: `header_manipulation` rules on `Via`,
+    `Content-Length`, `CSeq` or `Call-ID`; a `require_tls` group (or any group
+    with `security.require_tls_trunks`) that has no `protocol = "tls"` trunk.
+26. **More**: `allow_md5_digest` in a `[[trunk_groups.trunks]]` entry;
+    `stir_shaken.verification.max_fetches_per_source` (default 4) above
+    `max_concurrent_fetches`; `tcp_idle_timeout_secs` outside 30..=3600.
+
+#### Startup refusals outside the config file
+
+27. **File descriptors.** The daemon refuses to start when fewer than 64
+    stream connections fit `RLIMIT_NOFILE` (a hard limit below about 18,250
+    with in-process media). Set systemd `LimitNOFILE=65536` or higher.
+28. **TLS key files** (SIP-TLS, trunk mTLS, REST HTTPS): a regular file, no
+    symlink, mode 0600 or 0400, owned by the SBC user, at most 64 KiB, ECDSA
+    P-384 or P-521 matching `security.curve`. RSA and P-256 keys stop startup.
+29. **Audit sinks fail closed.** sbc-daemon exits 3 when `logging.audit_path`
+    cannot be opened or resumed; sbc-api-server exits 5 (`SBC_API_AUDIT_PATH`)
+    and central-config-api exits 6 when audit init fails.
+30. **sbc-api-server** does not start without `SBC_USER_HA1_KEY_FILE` (64
+    hex chars, mode 0400 or 0600, owned by its uid). With OIDC set, it exits
+    3 when `SBC_OIDC_EXTRA_CA_CERT_FILE` is unreadable or holds no PEM cert.
+31. **API keys.** A non-blank `SBC_API_KEY_SHA256` stops sbc-api-server. Set
+    `SBC_API_KEY_SHA384` to the keys' SHA-384 hex digests, comma-separated
+    (`printf %s "$KEY" | sha384sum | cut -d' ' -f1`); keys do not change.
+32. **Secret formats.** When set, `SBC_AUTH_SIGNING_KEY` (even empty) and
+    `SBC_PROVISION_SECRET` must be hex of at least 32 bytes (raw text fails),
+    `SBC_AUTH_TOKEN_TTL_SECS` 60..=86400, `SBC_PROVISION_HOST` `host[:port]`.
+33. **OIDC settings.** A blank issuer or audience stops central-config-api
+    and sbc-api-server (exit 3) and sbc-client-config-server (exit 2). With
+    `SBC_AUTH_MODE=bearer` the daemon needs a working authorizer to start.
+34. **sbc-media and the announcement pod (non-Helm)**: off loopback they
+    need `SBC_MEDIA_GRPC_TLS_*` / `SBC_ANN_GRPC_TLS_*` and a non-empty
+    `*_ALLOWED_CLIENT_NAMES`, or exit 2. `SBC_MEDIA_GRPC_LISTEN` is loopback.
+35. **Daemon media and announcement clients**: `SBC_MEDIA_CONTROLLER_TLS_*`
+    and `SBC_ANNOUNCEMENT_TLS_{CA,CERT,KEY}_FILE` are all or none and need
+    `https://` URLs; without them only loopback URLs are accepted.
+36. **sbc-trunk-agent (non-Helm)**: `SBC_DAEMON_GRPC_TLS_{CA,CERT,KEY}_FILE`
+    are all or none and need an `https://` `SBC_DAEMON_GRPC_URL`, or exit 2.
+    The announcement pod exits 2 unless `SBC_ANN_DEFAULT_DELAY_MS` (Helm
+    `sbcAnnouncement.defaultDelayMs`) is 0..=2000.
+
+#### Helm defaults that change behaviour
+
+37. **NetworkPolicies are on** (`networkPolicy.enabled: true`): needs an
+    enforcing CNI and Kubernetes 1.25 or later; other in-cluster callers are
+    blocked. See `networkPolicy.daemonGrpcFrom`, `edgeFrom`, `probeFrom`.
+38. **Connection caps are rendered**:
+    `sbcDaemon.config.max_connections_per_listener` 6000 and
+    `max_connections_total` 8000 (0.10.0: one fixed 10,000 cap); raise with
+    memory, and keep the per-listener value at 1024 or more.
+39. **Plain-HTTP provisioning gets a 301** to https.
+    `edge.traefik.allowHttpProvisioning: true` is a cleartext exception;
+    afterwards rotate `SBC_PROVISION_SECRET` and those phones' credentials.
+40. **`services.metrics.enabled`** defaults to `false` (nothing listens on
+    9090); with `mediaSplit.enabled` sbc-media binds `127.0.0.1:9096` and the
+    `media-grpc` container port is gone.
+41. **Announcement refusals are final**: 503 or 480, no in-process fallback.
+    gRPC Health is gone from the pod (probes are `tcpSocket` 9095). Set
+    `sbcAnnouncement.allowedMediaCidrs`; empty admits any unicast address.
+
+#### TLS, certificates and crypto
+
+42. **Peer chains must be ECDSA P-384 / SHA-384 end to end**, no override:
+    SIP-TLS clients under `security.require_mtls`, trunks, the SIPREC
+    recorder, CDR syslog, STIR `x5u` hosts, the IdP / JWKS, central-config-api.
+43. **CNSA suites only**: TLS 1.3 `TLS_AES_256_GCM_SHA384` (TLS 1.2
+    `ECDHE-ECDSA-AES256-GCM-SHA384` where allowed), ML-KEM-1024 or P-384.
+    Check peers with `openssl s_client -tls1_3 -groups secp384r1
+    -ciphersuites TLS_AES_256_GCM_SHA384 -sigalgs ecdsa_secp384r1_sha384`.
+44. **The chart no longer ships a default `sbcClientConfig.extraCaCert`.**
+    The old default (OOPL Internal CA, RSA-4096) could not anchor a chain
+    under item 42; set it to the P-384 CA that issues your IdP chain.
+45. **Edge TLS profile**: TLS 1.3, P-384 only, `sniStrict`. Set the cluster
+    `default` TLSOption the same way; with `gateway.enabled` the Gateway
+    certificate is re-issued as ECDSA P-384.
+46. **The SBC's own certificates**: use P-384 (usg-uc clients refuse P-521).
+    REST HTTPS stays TLS 1.3 but now takes only the item 43 suites and groups.
+    CRL checking (`security.tls_crl_path`, `[security.revocation]`) is new and
+    off by default.
+
+#### Management plane, OIDC and API keys
+
+47. **ES384 tokens only**, with `exp`, `iss` and `aud`. Keycloak signs RS256
+    by default: add an `ecdsa-generated` P-384 key provider and make `ES384`
+    the realm default before upgrading.
+48. **JWKS fetch**: the discovery document and `jwks_uri` must answer 2xx
+    directly (no redirects) within 10 s, at most 64 KiB / 256 KiB; the
+    `jwks_uri` must be `https` or the issuer's own scheme.
+49. **Roles**: sbc-api needs realm role `fleet-admin` with `sites` containing
+    `*` (it grants `/users` and CDRs; scopes grant nothing); central-config-api
+    no longer treats a `config-admin` scope as admin; bind it to `fleet-admin`.
+50. **`SBC_TRUSTED_PROXIES` empty now trusts no proxy.** Set
+    `sbcApi.trustedProxies` and `sbcProvision.trustedProxies` to the frontend
+    pod CIDR, or 5 failed logins from anyone lock the admin login for 15 min.
+51. **Sessions and tokens**: admin tokens are `v2.` (log in again);
+    provisioning `?token=` URLs get 403 until re-minted (`--mint-token`).
+    `SBC_AUTH_MODE` is trimmed: `"bearer "` now enables bearer REGISTER.
+52. **Upgrade order**: `sbc-config-sync` at or before `sbc-api`. Scale
+    `sbc-<site>-sbc-api` to 0 first (`DEPLOYING.md` §8): during its
+    RollingUpdate old replicas write plaintext HA1 rows, which new replicas
+    refuse (`/users` fails).
+53. **API clients**: sbc-api's catch-all answers 405 to writes; central reads
+    return `***REDACTED***` for secrets, and a destination change without the
+    secret gets 422 `secret_reentry_required`; `/users` returns 404, 409, pages.
+54. **Provisioning data**: phone and DN writes with control characters,
+    oversize fields or bad dial strings are rejected; re-check stored data.
+    Cisco MPP / 9800 phones stored as `"TLS"`/`"TCP"` change transport;
+    Polycom VVX / Edge configs render any transport but udp/tcp/tls as UDP.
+55. **`updated_by`** on locally written rows is `local:<actor>`; match
+    `LIKE 'local:%'` too. New `apikey:<id>` audit ids are keyed by
+    `SBC_AUTH_SIGNING_KEY`: set it, or ids differ per replica and restart.
+
+#### CDR, audit and SIEM
+
+56. **CDR schema v2 -> v4**: `media_kinds`, `recording` and
+    `recording_session_id` in JSONL and CSV (48 columns); `recording_failure`
+    in `disposition` / `release_cause`. Update parsers before upgrading.
+57. **Unanswered attempts go to `cdra-{node}-*`** (v5, `"stream":"attempts"`)
+    with `cdr.separate_attempts = true` (default; Helm `separateAttempts`).
+    Billing must read both streams; run `sbc-cli cdrs verify` once per
+    stream (`cdr-*`, then `cdra-*`): a mixed `*.jsonl` run fails.
+58. **Helm CDR volume**: `sbcDaemon.cdr.persistence.size` 1Gi -> 8Gi
+    (`helm upgrade` fails without volume expansion), `rotateInterval` 6h,
+    `retentionFiles` 372. Without expansion keep the size and set
+    `rotateSizeMb` and `attemptsRotateSizeMb` to 1; `retentionFiles` and
+    `attemptsRetentionFiles` must stay >= 360 or the daemon refuses the config.
+59. **Audit files rotate**: `logging.audit_max_file_mb` (64),
+    `audit_max_files` (16), `audit_on_full` (`overwrite_oldest` deletes the
+    oldest file: ship them off-box); `SBC_API_AUDIT_*`, `CENTRAL_API_AUDIT_*`.
+60. **New audit event types**: `audit_records_dropped`,
+    `audit_file_rotated`, `audit_file_deleted`, `cdr_file_deleted`,
+    `account_management`, `media_switchover`, four `recording_*` and two
+    `tls_*` (CRL) events.
+61. **Changed values**: actor ids (`oidc:<sub>@<iss>`) in `identity`;
+    `per_ip_block:/<len>:<secs>s`, `per_user_rps:auth:<aor>` /
+    `per_user_rps:unauth:<net>` (match prefixes); aggregated `;count=`
+    records; new `limit_name`, `AuthMethod`, `in-dialog:*` and
+    `media_security:*` values.
+62. **Alerts and logs**: `sbc_audit_records_dropped` also counts sink
+    failures; sbc-media logs `"gRPC call refused"`; the shipped RTP range
+    logs `config.media_capacity_warning` at startup.
+
+#### Media, SRTP and DTLS
+
+63. **`media.srtp.required` (default `true`) is enforced on call legs**:
+    `RTP/AVP` and delayed offers get 488, no route gets 480 instead of the
+    announcement. `required = false` (Helm `srtp_required`) keeps RTP.
+64. **Keying, no setting**: only `sha-384` / `sha-512` fingerprints cross;
+    SDES crosses only between two TLS hops and only as `AEAD_AES_256_GCM`;
+    MIKEY is stripped from offers (a MIKEY-only stream gets 488) and refused
+    in answers. A refused answer ends the call.
+65. **Terminate mode**: the sidecar takes only ECDHE P-384, ECDSA
+    P-384/SHA-384 and extended master secret (stock pion peers fail); no
+    DTLS identity means 488; non-muxed RTCP is no longer relayed.
+66. **Sidecar sizing**: `sbcDaemon.dtlsTerminate.resources` limit 1Gi (was
+    256Mi), `goMemLimit` 920MiB, `maxSessions`; review overrides and quotas.
+    A sidecar restart ends every terminated call's association: drain first.
+67. **Anchored SDP drops ICE attributes and `a=rtcp:`**: ICE-only peers
+    (WebRTC browsers) cannot use anchored media. A relayed INVITE whose media
+    session cannot be created gets 503 with `Retry-After`.
+68. **T.38**: `m=image` offers get 488 until `[media.t38] enabled = true`
+    (with `allow_cleartext = true` under `media.srtp.required`), and always on
+    DTLS-terminated calls. Upgrade
+    remote sbc-media nodes before sbc-daemon, or T.38 switches fail closed.
+
+#### SIP behaviour
+
+69. **INVITEs are admitted only from the registered flow** (IP, port,
+    transport and connection of the REGISTER; 403 otherwise, NAT rebinding
+    included). Register UAs over TCP or TLS.
+70. **Trunks match on a transport floor**: set each trunk's `protocol` to
+    the weakest transport it sends on (`tls` for `trust_domain` peers). API
+    trunks with `"transport": "tls"` use TLS and need `trunk_tls_ca_path`.
+71. **`trust_domain` defaults to `false`**: set it `true` on each trusted
+    `[[trunk_groups]]` entry, or inbound PAI is stripped (signing falls back
+    to From) and `Privacy: id` drops PAI toward it. API groups: untrusted.
+72. **In-dialog matching**: requests must match Call-ID and both tags and
+    come from the leg's peer (481 / 403); a BYE after the answer needs the To
+    tag; a CANCEL must match its INVITE (481).
+73. **Trunk REGISTER refuses MD5** unless the stored or API trunk sets
+    `"allow_md5_digest": true`.
+74. **Routing**: blocked patterns get 403, no fallback. Default trunk group
+    and dial-plan entries without `direction` (so all API dial plans) are
+    outbound-only; `source_trunk` and `domain_pattern` are enforced.
+75. **Translated numbers are screened again**: after a transform,
+    route-pattern blocks and VPS deny rules run on the new number (403 or the
+    rule's status); emergency calls are not re-screened.
+76. **Strict SIP parsing**: bare CR or LF line ends, a duplicate
+    Content-Length, Call-ID, To, From, CSeq or Max-Forwards and a CSeq method
+    mismatch are rejected; lower-case methods get 405; non-SIP Request-URI 416.
+77. **Stream limits** per source (IPv4 address, IPv6 /64): 128 connections
+    (`transport.max_connections_per_source`), 20 accepts/s, burst 50
+    (`accept_rate_per_source`, `accept_burst_per_source`); 1024 connections
+    per IPv6 /48 and IPv4 /24; `max_header_bytes` 16384.
+78. **WebSocket**: upgrades must offer the `sip` subprotocol
+    (`transport.ws_require_sip_subprotocol`); clients behind a proxy share its
+    per-source caps unless it is in `transport.ws_trusted_proxies` and
+    `ws_client_address` is not `peer`.
+79. **Rate limits**: over-rate UDP sources are rejected, not blocked, unless
+    `rate_limit.udp_auto_block = true`; trunks get `rate_limit.trunk_rps`;
+    past 65,536 server INVITE or non-INVITE transactions: 503 `Retry-After: 5`.
+80. **STIR/SHAKEN**: attestation A is tied to the REGISTER's TCP/TLS
+    connection; with `stir_shaken.verification.require_identity = true` an
+    INVITE with only non-SHAKEN Identity gets 428.
+81. **Mixed-version clusters**: older nodes ignore `require_tls`,
+    `allow_md5_digest` and `[digest_auth]` and trust an unset
+    `trust_domain`: upgrade every node before relying on them.
+
+#### Further changes found on review
+
+82. **Announcement pod gRPC is CNSA-only** (TLS 1.3, ECDSA P-384 / SHA-384):
+    certificates you supply in `sbcAnnouncement.grpcMtls.serverSecretName` /
+    `daemonClientSecretName` must be P-384 chains.
+83. **Local admin logins**: 10 failures from all sources within 15 min lock
+    every local admin login; with 4 password checks in flight, logins get 429
+    with `Retry-After`.
+84. **Bearer tokens**: the body `typ` must be `Bearer` (ID and refresh tokens
+    are refused); a `crit` header or a header `typ` other than `JWT` /
+    `at+jwt` is refused; `nbf` is enforced.
+85. **Media capacity**: the chart's RTP range 16384-32768 holds about 4,096
+    relayed calls, below Helm `max_calls` 5000; past it INVITEs get 503 with
+    `Retry-After`.
+86. **Terminate mode** strips every `a=crypto` (SDES-only peers get 488), and
+    the sidecar needs a `sha-384` fingerprint (a `sha-512`-only peer fails).
+87. **`sips:` Request-URIs** route only to TLS trunks; with none the call gets
+    503 with `Reason: Q.850;cause=79`.
+88. **IPv6 sources are keyed by /64** (`rate_limit.ipv6_prefix_len`): hosts in
+    one /64 share `per_ip_rps`, blocks and the 128-connection cap.
+89. **Request-URI users** that are empty, over 256 bytes or 32 digits, or
+    cannot be canonicalised get the no-route answer; `;phone-context` is
+    dropped.
+
+**Soft client.** Not released with 0.11.0. Its BREAKING sections below
+(TLS-only builds, DTLS-SRTP on TLS accounts, OS-keystore credentials,
+card-backed signer, service-domain-bound provisioning) apply when a
+`client-v*` release is cut. Builds from source that stored credentials in
+`credentials.enc`: rotate those SIP passwords and revoke those refresh tokens.
+
+### Library API changes (BREAKING, Rust crates only)
+
+No operator action; details are in the sections below.
+
+- **uc-crypto:** `Aes256GcmKey::seal` and `aead::seal_with_random_nonce`
+  are removed; seal with `aead::RandomNonceKey`.
+- **uc-codecs / uc-media-engine:** `AudioCodec::decode_fec(next_packet,
+  output)`, new `CodecError` variants, `StreamStats` loss fields removed.
+- **proto-dtls:** `DtlsSession`, `Handshake` and the verifiers are
+  deprecated for `DtlsAssociation`; `DtlsSession::new` takes fingerprints;
+  `UseSrtpExtension::decode` rejects an MKI; `activate_cipher` changed.
+- **Others:** proto-jwt `Validator::new` returns `Result`; proto-ice check
+  APIs take the raw datagram; proto-sip `preprocess_route_information` and
+  `SipError`; uc-transport `TransportError::AcceptFailed`; uc-routing
+  `SbcRouteOutcome`; sbc-media-core `MediaPipelineConfig.recording`; the
+  dormant uc-webrtc, uc-aaa, uc-storage and uc-cluster APIs.
+
+### Changed (release)
+
+- Workspace version 0.10.0 → 0.11.0 (70 crates; `uc-dns`, `uc-t38` and
+  `client-gui-tauri` keep their own 0.1.0). `Cargo.lock` changes only those
+  entries and the rustix bump below.
+- Helm `sbc` chart version and appVersion 0.10.0 → 0.11.0.
+- Helm `central-config` chart 0.2.0 → 0.3.0, because its template changes
+  since 0.10.0 are breaking (no default database password, cnpg DSNs with
+  `sslmode=verify-full`); appVersion 0.8.0 → 0.11.0, the version of the
+  `central-config-api` image that the `sbc-v0.11.0` tag publishes.
+- rustix 1.1.5 → 1.1.6 (lock only), fixing RUSTSEC-2026-0486 (xattr
+  functions mark unwritten bytes initialised; unsound, informational). No
+  SBC binary links rustix; it reaches client and test crates via tempfile.
+- Helm `sbcClientConfig.image.tag` `"0.7.0"` → `"0.11.0"` (it was not bumped
+  since 0.7.0). `sbcClientConfig.extraCaCert` defaults to empty: the old
+  default, an RSA-4096 CA, could not anchor a chain under the P-384-only
+  verifier (checklist item 44).
+- `release-sbc.yml` sets `flavor: latest=false`: `docker/metadata-action`
+  added `latest` to every `sbc-v*` push, although the release-signing entry
+  below says `latest` is no longer updated.
+- `deny.toml` ignores RUSTSEC-2026-0459 (justified in `.cargo/audit.toml`)
+  and RUSTSEC-2026-0543 (chrono unmaintained, no safe upgrade; migration to
+  `jiff` or `time` is a follow-up), so `cargo deny check` passes again.
+- `deploy/helm/sbc/DEPLOYING.md`: chart version references 0.8.0 → 0.11.0,
+  and a "from 0.10.0 to 0.11.0" step that scales sbc-api to zero first.
+- proto-dtls deprecations carry `since = "0.11.0"`, the first release that
+  ships them (they said 0.10.0).
+
+### Security (SBC, changes their PRs did not record)
+
+- **Terminate mode: one SRTP context per key and direction, no RTP+1
+  relay** (POA&M-343, #215). Non-muxed RTCP is no longer relayed in
+  terminate mode and no RTP+1 socket is bound (RFC 5761 / RFC 5764 §4.1
+  deviation).
+- **Media relay latching** (POA&M-344..346, #217): SRTP and DTLS legs latch
+  only on packets that authenticate or come from the signalled address;
+  opaque legs latch on the exact source with a bounded grace fallback; RTP
+  port pairs come from a randomised free list.
+- **BYE is checked against the dialog** (#132): the From tag, the To tag and
+  the source IP must be the leg's (481 or 403). Before, the Call-ID alone
+  ended a call.
+- **IPv4-mapped peers are canonicalised on stream transports** (#213): TCP,
+  TLS and WebSocket listeners on `[::]` report IPv4 peers as plain IPv4, as
+  UDP does, for the source blocklist, trunk classification, VPS and CDR
+  `from_trunk`.
+- **Dependencies:** kube 3.1 → 5.2 and k8s-openapi 0.27 → 0.29
+  (RUSTSEC-2026-0600, #264; only behind `uc-discovery`'s `kubernetes`
+  feature, which no shipped binary enables; rustls on aws-lc-rs, not ring);
+  url 2.5.8 → 2.5.9 and cookie 0.18.2 → 0.18.3 (RUSTSEC-2026-0592,
+  RUSTSEC-2026-0594, #245).
+- uc-cdr: the CDR writer closes its queue and clears `writer_alive` before
+  it acknowledges shutdown (#183).
+
+### Added (SBC, not recorded by its PR)
+
+- `[cluster.admission]` `split = "per_node"` (default) or `"divide"` with
+  `expected_nodes` (POA&M-1, #168): with `divide` each node enforces
+  floor(cap / N) of `general.max_calls`, `max_registrations` and trunk
+  `max_calls`. Cluster builds only.
 
 ### Security (SBC DTLS sidecar on pion/dtls v3.1.16, POA&M-335, 336, 520; supersedes #223)
 
@@ -15,7 +436,11 @@ Affects only SBCs that terminate DTLS-SRTP (`sbcDaemon.dtlsTerminate.enabled`).
 Rebuild the `dtls-terminator` image. Tested in local runs on macOS arm64
 (2026-11-29): the sidecar's Go tests under FIPS with the race detector, and
 the four DTLS-SRTP interop suites of the `SRTP audio gate` against a sidecar
-and test peer built on v3.1.16. No CI or Linux run yet.
+and test peer built on v3.1.16. In CI on Linux, `Sidecar DTLS (Go/FIPS)`
+([run](https://github.com/192d-Wing/usg-uc/actions/runs/46327159877)) and
+`SRTP audio gate`
+([run](https://github.com/192d-Wing/usg-uc/actions/runs/46327159864)) passed
+on the merge commit d876fa93 (#272).
 
 - **pion/dtls v3.1.5 -> v3.1.16** in `sidecar/dtls-terminator` and
   `sidecar/srtp-test-peer` (indirect: `pion/transport` v4 -> v5). The
@@ -540,8 +965,8 @@ The bundled Postgres `sslmode: disable` is unchanged (POA&M-384).
 
 ### BREAKING (SBC, API-key digests are SHA-384 only, POA&M-211)
 
-SBC only (sbc-api, sbc-daemon REST). Affects every deployment that uses API
-keys.
+SBC only (sbc-api-server; the daemon does not read API keys). Affects every
+deployment that uses API keys.
 
 - **`SBC_API_KEY_SHA256` is replaced by `SBC_API_KEY_SHA384`.** (IA-5,
   SC-13, CNSA 2.0) API keys are matched by their SHA-384 hex digest. A
@@ -754,7 +1179,8 @@ API trunk-group endpoints. Tested locally against Postgres 16 (2026-11-23).
   not compiled-in webpki roots. Images need `ca-certificates`;
   `SSL_CERT_FILE` / `SSL_CERT_DIR` are honoured. An empty store fails at
   startup. An unreadable or bad sbc-api-server OIDC extra CA now disables
-  operator OIDC instead of being ignored. sbc-config-sync exits 4 if its
+  operator OIDC instead of being ignored (since SR-37 it stops sbc-api-server
+  with exit 3 when OIDC is configured). sbc-config-sync exits 4 if its
   HTTP client cannot be built.
 - **HMAC moves into the FIPS module.** uc-auth tokens and provisioning
   device tokens use `uc_crypto::hash`; output is unchanged, existing tokens
@@ -1367,7 +1793,8 @@ release") and `deploy/keycloak/central-config-clients.md`.
   3.24.4. The dashboard moves from nginx-unprivileged 1.27 to 1.30.6
   (Alpine 3.24). The `sbc-daemon` image stays on Debian trixie-slim, now
   pinned by digest. Ports, users and nginx paths are unchanged. Builder
-  stages still use tags.
+  stages still use tags. (Since superseded for the Rust images, which now
+  all run on Debian trixie-slim; `dtls-terminator` stays on Alpine 3.24.4.)
 - **Dependabot now watches every Dockerfile, the Go modules of both
   sidecars and the dashboard's npm tree.** GitHub Actions updates are
   grouped into one weekly PR.
@@ -1817,8 +2244,8 @@ merged head.
   not know the flag and exits at start, so the SBC pod does not start. A
   new image under the old chart runs with the 256Mi limit, which holds
   only about 1,600 calls now that sessions last for the call.
-  `release-sbc.yml` still does not build `usg-dtls-terminator`; build it
-  from `sidecar/dtls-terminator/Dockerfile` as for the entry below.
+  (Since superseded: `release-sbc.yml` now publishes
+  `ghcr.io/192d-wing/dtls-terminator` from the `sbc-v*` tag.)
 - **Order of upgrade.** The media relay (`sbc-daemon` image) and the
   sidecar of this change work with the other one from before this change,
   in either order: a new relay with an old sidecar logs
@@ -2002,7 +2429,8 @@ New records for any collector that parses client logs:
 ### Changed (client and proto-dtls, dependencies and deprecations)
 
 - **proto-dtls: the five deprecations of the entry below now carry
-  `since = "0.10.0"`** and their notes name POA&M-337 instead of 324.
+  `since = "0.11.0"`** (the first release that ships them) and their notes
+  name POA&M-337 instead of 324.
   `DtlsConnection` and `DtlsConnectionManager` are still not deprecated:
   the SBC crates use them (POA&M-337).
 - **Dependencies.** (SR-3) No new package or version in `Cargo.lock`; 13
@@ -2063,14 +2491,12 @@ third-party peer was tested.
   peer without the extended master secret, and a server that asks for a
   CertificateVerify scheme other than ECDSA P-384/SHA-384 first in its
   CertificateRequest.
-- **Peers must list secp384r1 first in `supported_groups`.** (POA&M-336,
-  open) When the SBC is the DTLS server, a client that supports P-384 but
-  lists another group first is refused as well. pion/dtls takes the
-  client's first group and cannot be configured otherwise; the sidecar
-  checks the resulting ServerKeyExchange on the wire and withholds it.
-  Browsers and many WebRTC stacks typically list X25519 or P-256 first;
-  such a peer fails against a terminating SBC until POA&M-336 is closed.
-  Check each peer's group order before upgrading.
+- **Peers had to list secp384r1 first in `supported_groups`.** (POA&M-336,
+  closed in this release by the pion/dtls v3.1.16 entry above.) On pion
+  v3.1.5, when the SBC was the DTLS server, a client that supports P-384
+  but lists another group first was refused as well. Since v3.1.16 pion
+  picks secp384r1 wherever the client lists it, so such a peer now
+  completes.
 - **How a refusal looks.** The sidecar returns an error to the media relay
   instead of keys, so the leg has no media. When the SBC is the DTLS
   server, the peer gets a fatal `handshake_failure` (40) alert at once.
@@ -2090,10 +2516,11 @@ third-party peer was tested.
   a test fails if the pion version changes.
 - **Go API: `dtlssession.Run` requires a context with a deadline** and
   returns an error without one. Both in-tree callers already pass one.
-- **Rebuild and redeploy the sidecar image.** `release-sbc.yml` does not
-  build `usg-dtls-terminator`; an `sbc-v*` tag alone does not ship this
-  change. Build it from `sidecar/dtls-terminator/Dockerfile` (Go 1.26,
-  `GOFIPS140=v1.26.0`) and roll it out with the SBC images. The Helm
+- **Rebuild and redeploy the sidecar image.** Roll it out with the SBC
+  images. (When this entry was written `release-sbc.yml` did not build the
+  sidecar; it now publishes `ghcr.io/192d-wing/dtls-terminator` from the
+  `sbc-v*` tag, built from `sidecar/dtls-terminator/Dockerfile` with Go 1.26
+  and `GOFIPS140=v1.26.0`.) The Helm
   values, `deploy/config/config.toml` and the Ansible roles hold no DTLS
   signature, group or extended-master-secret setting and do not change.
 - **Order of upgrade for the soft client.** The Stage 2 soft client will
@@ -2109,7 +2536,8 @@ Known limits of the SBC DTLS endpoint recorded by this change: during the
 handshake, forged plaintext alerts or fragments sent from the peer's
 address can make pion abort or stall the handshake, and a server refused in
 the client role gets no alert (POA&M-335, SC-5); proper server-side
-selection of secp384r1 needs a pion change (POA&M-336, SC-13).
+selection of secp384r1 needs a pion change (POA&M-336, SC-13; closed by the
+pion/dtls v3.1.16 entry above).
 
 ### Added (proto-dtls and uc-crypto, DTLS 1.2 handshake library, POA&M-324 stage 1)
 
@@ -3483,8 +3911,10 @@ Effects for SBC operators:
   fallback (behaviour change).** `SipResolver::new` and the client call agent
   now build a hickory resolver from the host config (`/etc/resolv.conf` or the
   OS equivalent). The resolver no longer falls back to public resolvers. All
-  `SipResolver::new` callers are affected, including the SBC: hosts with no
-  usable system DNS config get a resolver-init error. `DnsConfig::default()`
+  `SipResolver::new` callers are affected; in this tree that is the soft
+  client only (SBC services resolve through getaddrinfo, unchanged). Hosts
+  with no usable system DNS config get a warning and no DNS backend, so
+  only IP literals resolve. `DnsConfig::default()`
   now has an empty `servers` list, which means "use system config". Set
   `servers` explicitly if you relied on the old defaults. (CM-7; POA&M-172 and
   POA&M-174 track the residual items)

@@ -254,6 +254,11 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ matrix.image }}
+          # No `latest` tag (deploy by version or digest). Without this,
+          # metadata-action's default `latest=auto` adds `latest` for every
+          # `type=match` tag below, pre-releases included.
+          flavor: |
+            latest=false
           # `type=match` instead of `type=semver` because the tag carries the
           # `sbc-` prefix. Group 1 strips it: sbc-v1.2.3 -> 1.2.3 and 1.2;
           # pre-releases (sbc-v1.2.3-rc.1) get only the full version tag.

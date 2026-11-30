@@ -47,7 +47,7 @@ const SRTP_KEYING_MATERIAL_LEN: usize = 88;
 /// It performs no handshake and applies no record protection (see the
 /// module documentation); it makes no CNSA 2.0 claim of its own.
 #[deprecated(
-    since = "0.10.0",
+    since = "0.11.0",
     note = "use association::DtlsAssociation; the legacy surface is removed under POA&M-337"
 )]
 pub struct DtlsSession {

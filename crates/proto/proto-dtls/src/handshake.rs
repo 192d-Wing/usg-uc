@@ -195,7 +195,7 @@ impl HandshakeHeader {
 
 /// DTLS handshake context.
 #[deprecated(
-    since = "0.10.0",
+    since = "0.11.0",
     note = "use association::DtlsAssociation; the legacy surface is removed under POA&M-337"
 )]
 pub struct Handshake {

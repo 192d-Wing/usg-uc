@@ -44,7 +44,7 @@ pub enum CertificateValidationResult {
 /// Per RFC 6347 §4.2.4, the server MUST validate the client's certificate
 /// if client authentication is requested.
 #[deprecated(
-    since = "0.10.0",
+    since = "0.11.0",
     note = "use association::DtlsAssociation; the legacy surface is removed under POA&M-337"
 )]
 pub struct CertificateValidator {
@@ -242,7 +242,7 @@ impl Default for CertificateValidator {
 /// - `finished_label` is "client finished" or "server finished"
 /// - `Hash` is SHA-384 for `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`
 #[deprecated(
-    since = "0.10.0",
+    since = "0.11.0",
     note = "use association::DtlsAssociation; the legacy surface is removed under POA&M-337"
 )]
 pub struct FinishedVerifier;
@@ -331,7 +331,7 @@ impl FinishedVerifier {
 /// signed_params = SHA384(client_random + server_random + ServerECDHParams)
 /// ```
 #[deprecated(
-    since = "0.10.0",
+    since = "0.11.0",
     note = "use association::DtlsAssociation; the legacy surface is removed under POA&M-337"
 )]
 pub struct ServerKeyExchangeVerifier;
