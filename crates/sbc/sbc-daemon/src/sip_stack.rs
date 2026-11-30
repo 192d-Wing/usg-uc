@@ -22853,8 +22853,8 @@ pub mod tests {
         // One pair: a relayed call needs two, so create_session fails.
         let media = Arc::new(sbc_media_core::media_pipeline::MediaPipeline::new(
             sbc_media_core::media_pipeline::MediaPipelineConfig {
-                rtp_port_min: 41_200,
-                rtp_port_max: 41_201,
+                rtp_port_min: 10_500,
+                rtp_port_max: 10_501,
                 ..Default::default()
             },
         ));
@@ -22908,8 +22908,8 @@ pub mod tests {
         // Two pairs.
         let media = Arc::new(sbc_media_core::media_pipeline::MediaPipeline::new(
             sbc_media_core::media_pipeline::MediaPipelineConfig {
-                rtp_port_min: 41_300,
-                rtp_port_max: 41_303,
+                rtp_port_min: 10_600,
+                rtp_port_max: 10_603,
                 ..Default::default()
             },
         ));

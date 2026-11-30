@@ -105,6 +105,11 @@ struct RecordedCall {
 }
 
 /// An answered two-party audio call with a prepared (not yet active) fork.
+///
+/// Each test passes its own `rtp_port_min`, in 12_000..=13_498. Fixed test
+/// ranges stay below 16384 (the default RTP range other tests allocate from)
+/// and so below the OS ephemeral range, where a parallel test's
+/// `bind(":0")` can take the port first ("Address already in use").
 async fn recorded_call(call_id: &str, rtp_port_min: u16) -> RecordedCall {
     let pipeline = MediaPipeline::new(MediaPipelineConfig {
         srtp_required: false,
@@ -182,7 +187,7 @@ impl RecordedCall {
 
 #[tokio::test]
 async fn both_legs_are_forked_as_srtp_between_activate_and_stop() {
-    let call = recorded_call("rec-1", 42_000).await;
+    let call = recorded_call("rec-1", 12_000).await;
     let alice_ssrc = 0x1111_0001;
     let bob_ssrc = 0x2222_0002;
 
@@ -278,7 +283,7 @@ async fn both_legs_are_forked_as_srtp_between_activate_and_stop() {
 /// are send-only, and nothing is sent after stop.
 #[tokio::test]
 async fn fork_skips_rtcp_is_send_only_and_stops() {
-    let call = recorded_call("rec-4", 42_800).await;
+    let call = recorded_call("rec-4", 12_800).await;
     call.activate("rec-4").await;
     let alice_ssrc = 0x1111_0001;
     let first = rtp(0, 1, 160, alice_ssrc, &[0x21; 160]);
@@ -335,7 +340,7 @@ async fn fork_skips_rtcp_is_send_only_and_stops() {
 /// replay check.
 #[tokio::test]
 async fn hostile_endpoint_cannot_force_a_repeated_ssrc_and_index() {
-    let call = recorded_call("rec-2", 42_200).await;
+    let call = recorded_call("rec-2", 12_200).await;
     call.activate("rec-2").await;
     let recorder = call.alice_key.recorder();
 
@@ -392,7 +397,7 @@ async fn hostile_endpoint_cannot_force_a_repeated_ssrc_and_index() {
 /// no fork to give.
 #[tokio::test]
 async fn fork_ends_with_the_call_and_is_absent_when_disabled() {
-    let call = recorded_call("rec-3", 42_400).await;
+    let call = recorded_call("rec-3", 12_400).await;
     call.activate("rec-3").await;
     let pkt = rtp(0, 1, 160, 1, &[0x42; 160]);
     call.alice.send_to(&pkt, call.sbc_a).await.unwrap();
@@ -423,8 +428,8 @@ async fn fork_ends_with_the_call_and_is_absent_when_disabled() {
 
     let disabled = MediaPipeline::new(MediaPipelineConfig {
         srtp_required: false,
-        rtp_port_min: 42_600,
-        rtp_port_max: 42_698,
+        rtp_port_min: 12_600,
+        rtp_port_max: 12_698,
         ..MediaPipelineConfig::default()
     });
     disabled.create_session("plain", None).await.unwrap();
@@ -506,7 +511,7 @@ async fn qa_fork_to_an_ipv6_recorder() {
         return;
     }
     let (pipeline, alice, bob, sbc_a, alice_key, _bob_key, fork_ports) =
-        call_with_fork_on("rec-v6", 43_000, LOOPBACK6).await;
+        call_with_fork_on("rec-v6", 13_000, LOOPBACK6).await;
     let srs_caller = UdpSocket::bind((LOOPBACK6, 0)).await.unwrap();
     let idle_stream = UdpSocket::bind((LOOPBACK6, 0)).await.unwrap();
     let controller: &dyn MediaController = &pipeline;
@@ -555,7 +560,7 @@ async fn qa_fork_to_an_ipv6_recorder() {
 #[tokio::test]
 async fn qa_address_family_mismatch_fails_activation_and_frees_the_fork() {
     let (pipeline, alice, bob, sbc_a, _ak, _bk, fork_ports) =
-        call_with_fork_on("rec-af", 43_200, LOOPBACK).await;
+        call_with_fork_on("rec-af", 13_200, LOOPBACK).await;
     let controller: &dyn MediaController = &pipeline;
     let v6: SocketAddr = "[2001:db8::7]:40000".parse().unwrap();
     let v6b: SocketAddr = "[2001:db8::7]:40002".parse().unwrap();
@@ -606,7 +611,7 @@ async fn qa_address_family_mismatch_fails_activation_and_frees_the_fork() {
 async fn qa_recorder_outage_drops_copies_counts_them_and_recovers() {
     /// Packets sent while the recorder is down.
     const LOST: u16 = 40;
-    let call = recorded_call("rec-out", 43_400).await;
+    let call = recorded_call("rec-out", 13_400).await;
     call.activate("rec-out").await;
     let recorder = call.alice_key.recorder();
     let ssrc = 0x1111_0001;
