@@ -6,7 +6,7 @@ This directory contains the custom Docker image used for GitLab CI/CD pipelines.
 
 The image includes:
 
-- **Rust 1.93** (Debian Bookworm base)
+- **Rust 1.100** (Debian Trixie base)
 - **Go 1.25.7** (required for FIPS)
 - **cmake** (required for building)
 - **Pre-installed tools:**
