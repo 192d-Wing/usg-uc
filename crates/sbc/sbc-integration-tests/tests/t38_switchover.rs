@@ -49,8 +49,8 @@ async fn bound() -> UdpSocket {
 #[tokio::test]
 async fn audio_to_t38_and_back_relays_opaque_udptl_from_new_ports() {
     let pipeline = MediaPipeline::new(MediaPipelineConfig {
-        rtp_port_min: 41_000,
-        rtp_port_max: 41_998,
+        rtp_port_min: 11_000,
+        rtp_port_max: 11_998,
         ..MediaPipelineConfig::default()
     });
     let ports = pipeline.create_session("fax", None).await.unwrap();

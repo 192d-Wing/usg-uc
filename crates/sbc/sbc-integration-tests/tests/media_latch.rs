@@ -131,7 +131,7 @@ async fn sprayer_on_callee_ip_never_captures_the_initial_latch() {
     let a_peer = bound().await;
     let b_peer = Arc::new(bound().await);
     let attacker = Arc::new(bound().await);
-    let (pipeline, sbc_a, sbc_b) = call("latch-spray", 45_000, &a_peer, &b_peer).await;
+    let (pipeline, sbc_a, sbc_b) = call("latch-spray", 14_000, &a_peer, &b_peer).await;
 
     // The callee speaks from its signalled port: it latches at once.
     let stop_callee = Arc::new(AtomicBool::new(false));
@@ -191,7 +191,7 @@ async fn callee_sending_from_its_sdp_port_takes_the_latch_back() {
     let a_peer = bound().await;
     let b_peer = Arc::new(bound().await);
     let attacker = Arc::new(bound().await);
-    let (pipeline, sbc_a, sbc_b) = call("latch-back", 45_400, &a_peer, &b_peer).await;
+    let (pipeline, sbc_a, sbc_b) = call("latch-back", 14_400, &a_peer, &b_peer).await;
 
     let stop = Arc::new(AtomicBool::new(false));
     spray(Arc::clone(&attacker), sbc_b.clone(), Arc::clone(&stop));

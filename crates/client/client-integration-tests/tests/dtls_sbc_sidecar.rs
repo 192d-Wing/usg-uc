@@ -528,7 +528,7 @@ async fn call_through_the_sbc_stays_up_and_ends_with_close_notify() {
 
     // The SBC media path in terminate mode.
     let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let port_base = 34_000_u16 + (u16::try_from(std::process::id() % 2_000).unwrap() & !1);
+    let port_base = 18_000_u16 + (u16::try_from(std::process::id() % 2_000).unwrap() & !1);
     let pipeline = MediaPipeline::new(MediaPipelineConfig {
         srtp_required: false,
         terminate_dtls: true,

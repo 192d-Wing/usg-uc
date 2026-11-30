@@ -349,9 +349,11 @@ mod tests {
     /// `advertised_media_ip` is `ip`, so a session created on it is identifiable
     /// by the `media_ip` it returns. Returns a client connected to it.
     async fn spawn_node(ip: &str) -> GrpcMediaController {
-        // A random high port range per node so start_relay's socket binds don't
-        // collide with parallel tests that use the default 16384-32768 range.
-        let base = 40_000u16.wrapping_add((rand::random::<u16>() % 20_000) & !1);
+        // A random port range per node below the default 16384-32768 range, so
+        // start_relay's socket binds don't collide with parallel tests that use
+        // the default, and below the OS ephemeral range (Linux 32768-60999,
+        // macOS 49152-65535), where any test's `bind(":0")` can land first.
+        let base = 15_000u16.wrapping_add((rand::random::<u16>() % 900) & !1);
         let pipeline = Arc::new(MediaPipeline::new(MediaPipelineConfig {
             advertised_media_ip: Some(ip.parse().unwrap()),
             rtp_port_min: base,

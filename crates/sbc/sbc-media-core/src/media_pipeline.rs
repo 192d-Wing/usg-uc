@@ -3497,8 +3497,8 @@ mod tests {
         // would fight over the same 127.0.0.1 ports.
         let pipeline = MediaPipeline::new(MediaPipelineConfig {
             srtp_required: false,
-            rtp_port_min: 40_000,
-            rtp_port_max: 40_200,
+            rtp_port_min: 10_000,
+            rtp_port_max: 10_200,
             ..Default::default()
         });
         let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
@@ -4896,8 +4896,8 @@ mod tests {
     #[tokio::test]
     async fn controller_standalone_pairs_are_released() {
         let pipeline = MediaPipeline::new(MediaPipelineConfig {
-            rtp_port_min: 41_000,
-            rtp_port_max: 41_003,
+            rtp_port_min: 10_300,
+            rtp_port_max: 10_303,
             ..MediaPipelineConfig::default()
         });
         let ctl: &dyn MediaController = &pipeline;
@@ -5145,7 +5145,7 @@ mod recording_fork_tests {
 
     fn pipeline(recording_enabled: bool) -> MediaPipeline {
         // Unique range per test so parallel tests do not collide on bind.
-        let port_base = 33_000_u16 + (rand::random::<u16>() % 14_000) * 2;
+        let port_base = 16_400_u16 + (rand::random::<u16>() % 3_000) * 2;
         MediaPipeline::new(MediaPipelineConfig {
             srtp_required: false,
             rtp_port_min: port_base,
@@ -5403,8 +5403,8 @@ mod recording_fork_tests {
         let pipeline = MediaPipeline::new(MediaPipelineConfig {
             srtp_required: false,
             // Exactly three pairs: two for the legs, one left for the fork.
-            rtp_port_min: 61_000,
-            rtp_port_max: 61_006,
+            rtp_port_min: 10_400,
+            rtp_port_max: 10_406,
             recording: RecordingMode::Enabled,
             ..Default::default()
         });
@@ -5807,7 +5807,7 @@ mod terminate_srtp_context_tests {
         });
 
         let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-        let port_base = 32_000_u16.wrapping_add((rand::random::<u16>() % 8_000) & !1);
+        let port_base = 22_400_u16.wrapping_add((rand::random::<u16>() % 1_400) & !1);
         let pipeline = MediaPipeline::new(MediaPipelineConfig {
             srtp_required: false,
             terminate_dtls: true,
