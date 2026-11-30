@@ -6852,8 +6852,24 @@ a=rtpmap:0 PCMU/8000\r\n";
     }
 
     impl QaCapture {
+        /// Makes a new capture the test thread's default subscriber.
+        ///
+        /// Registers a no-op global default first, once per process, so
+        /// that the capture is never the only registered dispatcher: when
+        /// it is, `tracing-core` caches the interest of a callsite first
+        /// reached on another test's thread from that thread's default (no
+        /// subscriber), as "never", and the record is lost here. See
+        /// `Capture::install` in `tests/dtls_call_qa.rs`.
         fn install() -> (Self, tracing::subscriber::DefaultGuard) {
             use tracing_subscriber::layer::SubscriberExt;
+            static GLOBAL_DEFAULT: std::sync::Once = std::sync::Once::new();
+            GLOBAL_DEFAULT.call_once(|| {
+                // An error means a global default is already set, which
+                // serves the same purpose.
+                let _ = tracing::subscriber::set_global_default(
+                    tracing::subscriber::NoSubscriber::default(),
+                );
+            });
             let capture = Self::default();
             let subscriber = tracing_subscriber::registry().with(capture.clone());
             (capture, tracing::subscriber::set_default(subscriber))

@@ -505,6 +505,32 @@ impl Visit for FieldText {
 struct Capture(Arc<Mutex<Vec<Record>>>);
 
 impl Capture {
+    /// Makes this capture the test thread's default subscriber.
+    ///
+    /// Registers a no-op global default first, once per process. Without
+    /// it, the capture can be the only registered dispatcher while other
+    /// tests run on other threads, and `tracing-core` then computes the
+    /// cached interest of a callsite reached for the first time from the
+    /// default of the thread that reached it, not from every registered
+    /// dispatcher. A callsite first reached by a test with no subscriber
+    /// (the call manager's media-security warning, say) is then cached as
+    /// "never" for the whole process, and its records are never delivered
+    /// here. With the global default registered there are always at least
+    /// two dispatchers, and every one is asked. Whether this happened
+    /// depended on how many tests ran at once (four test threads lost the
+    /// record every time; ten did not).
+    fn install(&self) -> tracing::subscriber::DefaultGuard {
+        static GLOBAL_DEFAULT: std::sync::Once = std::sync::Once::new();
+        GLOBAL_DEFAULT.call_once(|| {
+            // An error means a global default is already set, which
+            // serves the same purpose.
+            let _ = tracing::subscriber::set_global_default(
+                tracing::subscriber::NoSubscriber::default(),
+            );
+        });
+        tracing::subscriber::set_default(self.clone())
+    }
+
     fn push(&self, metadata: &tracing::Metadata<'_>, fields: FieldText) {
         self.0.lock().unwrap().push(Record {
             target: metadata.target().to_string(),
@@ -634,7 +660,7 @@ fn assert_no_secrets(capture: &Capture, peer: &Peer) {
 /// call-level media-security warning; no secret in any record.
 async fn successful_call_records(our_role: DtlsRole) {
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = capture.install();
     let (mut call, mut peer) = connected_outbound(our_role).await;
     call.manager.hangup_call(&call.call_id).await.unwrap();
     let media = call.media;
@@ -677,7 +703,7 @@ async fn successful_call_writes_one_outcome_record_and_no_secret_as_server() {
 #[tokio::test]
 async fn failed_call_writes_one_failure_record_labelled_unauthenticated() {
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = capture.install();
     let mut call = place().await;
     let mut peer = Peer::new().await;
     peer.start(DtlsRole::Server, call.fingerprint.clone());
