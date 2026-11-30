@@ -85,7 +85,23 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
 
 impl Capture {
     /// Installs the layer for this thread until the guard is dropped.
+    ///
+    /// Registers a no-op global default first, once per process, so that
+    /// a capture is never the only registered dispatcher. When it is,
+    /// `tracing-core` takes the cached interest of a callsite reached for
+    /// the first time from the default of the thread that reached it, not
+    /// from every registered dispatcher: a callsite first reached on a
+    /// thread with no subscriber is cached as "never" for the whole
+    /// process, and its records are never delivered here.
     fn install() -> (Self, tracing::subscriber::DefaultGuard) {
+        static GLOBAL_DEFAULT: std::sync::Once = std::sync::Once::new();
+        GLOBAL_DEFAULT.call_once(|| {
+            // An error means a global default is already set, which
+            // serves the same purpose.
+            let _ = tracing::subscriber::set_global_default(
+                tracing::subscriber::NoSubscriber::default(),
+            );
+        });
         let capture = Self::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
         let guard = tracing::subscriber::set_default(subscriber);

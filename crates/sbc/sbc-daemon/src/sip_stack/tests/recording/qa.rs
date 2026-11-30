@@ -1477,7 +1477,11 @@ fn marker_key() -> String {
 // `tracing` caches per-callsite interest process-wide, so a thread-scoped
 // subscriber misses events whose callsite another test thread registered
 // first. The test therefore re-runs itself alone in a child process (same
-// test binary, `--exact`, one thread) and does the work there.
+// test binary, `--exact`, one thread) and does the work there. In the
+// child it also registers a no-op global default before its subscriber:
+// while the subscriber is the only registered dispatcher, a callsite first
+// reached on another thread of the child (the blocking pool, say) would
+// be cached as "never", and this thread's events there would be missed.
 #[tokio::test]
 async fn qa_recording_keys_never_reach_the_log() {
     const CHILD: &str = "SBC_QA_LOG_HYGIENE_CHILD";
@@ -1505,6 +1509,9 @@ async fn qa_recording_keys_never_reach_the_log() {
         );
         return;
     }
+    // An error means a global default is already set, which serves the
+    // same purpose.
+    let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default());
     let buf = LogBuf::default();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
