@@ -15,7 +15,7 @@
     "@cloudscape-design/global-styles": "^1.0.60",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
-    "react-router-dom": "^7.18.5"
+    "react-router-dom": "^7.18.7"
   },
   "devDependencies": {
     "@types/react": "^19.2.17",
