@@ -9,7 +9,8 @@ claim; check that the code backs it.
 
 ## Input
 
-Run directory and base ref. Reference: `docs/NIST-800-53-CONTROLS.md`,
+Run directory, base ref and `POLICY` (the absolute path of the workflow's
+`references/` directory). Reference: `docs/NIST-800-53-CONTROLS.md`,
 `docs/CNSA-2-COMPLIANCE.md`, `crates/client/CNSA_COMPLIANCE.md`, `stigs/`.
 
 ## Checks
@@ -23,11 +24,19 @@ Run directory and base ref. Reference: `docs/NIST-800-53-CONTROLS.md`,
    input validation; SI-11 errors do not leak internals; CM-6/7 secure defaults
    and accepted config keys actually enforced; CP-10 failover to a known state.
 3. **Annotations accurate** — `NIST 800-53 Rev5:` on code that does not
-   implement the control is a MAJOR finding (false ATO evidence).
-4. **CNSA 2.0 / STIG** drift.
-5. **POA&M** — open gaps marked `// POAM:` honestly.
+   implement the control is a MAJOR finding (false ATO evidence). So is "Wired" for code
+   that no shipped binary calls.
+4. **STIG** drift. CNSA 2.0 belongs to the `crypto-reviewer`; check only that the control
+   rows agree with `docs/CNSA-2-COMPLIANCE.md`.
+5. **POA&M** — open gaps marked `// POAM:` honestly, with a number that exists in the
+   register, and closed items backed by a test.
 
 ## Output
 
-`<run>/findings-nist.md`, prefix `NIST`. End with **NIST-800-53-CONTROLS.md
-drift**. Do not edit source. Return the verdict and counts.
+`<run>/findings-nist.md`, prefix `NIST`. Before the `STATUS:` line add
+**NIST-800-53-CONTROLS.md drift**. Do not edit source. Return the verdict and counts.
+
+End the file with the `STATUS:` line. In re-verify rounds, check only the IDs you are
+given plus regressions in the changed hunks, rule on disputed ones, and rewrite that
+line. Findings about an unfixed weakness that the diff did not introduce go into the
+findings file only: the repository is public.

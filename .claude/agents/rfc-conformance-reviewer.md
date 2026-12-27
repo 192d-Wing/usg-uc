@@ -9,7 +9,8 @@ carriers and browsers outside this codebase depend on exact protocol behaviour.
 
 ## Input
 
-Run directory and base ref. Reference: `PROTO_RFC_COMPLIANCE.md`,
+Run directory, base ref and `POLICY` (the absolute path of the workflow's
+`references/` directory). Reference: `PROTO_RFC_COMPLIANCE.md`,
 `SBC_RFC_Implementation_Guide.md`, `docs/RFC_COMPLIANCE_GAPS.md`,
 `docs/SDP_RFC_Compliance.md`, `docs/CLIENT_RFC_COMPLIANCE_AUDIT.md`.
 
@@ -29,5 +30,12 @@ Run directory and base ref. Reference: `PROTO_RFC_COMPLIANCE.md`,
 ## Output
 
 `<run>/findings-rfc.md`, prefix `RFC`. MUST violation → BLOCKER/MAJOR, SHOULD
-without reason → MAJOR/MINOR, MAY → NIT. End with **RFC compliance doc drift**.
+without reason → MAJOR/MINOR, MAY → NIT. If you quote a requirement from memory, mark `Confidence: medium` unless you
+checked the text. Known deviations in the compliance documents are findings only if the
+diff changes them. Before the `STATUS:` line add **RFC compliance doc drift**.
 Do not edit source. Return the verdict and counts.
+
+End the file with the `STATUS:` line. In re-verify rounds, check only the IDs you are
+given plus regressions in the changed hunks, rule on disputed ones, and rewrite that
+line. Findings about an unfixed weakness that the diff did not introduce go into the
+findings file only: the repository is public.
