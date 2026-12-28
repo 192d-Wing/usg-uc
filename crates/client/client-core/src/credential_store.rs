@@ -30,6 +30,32 @@ use zeroize::Zeroizing;
 ))]
 const SERVICE_NAME: &str = "usg-sip-client";
 
+#[cfg(all(any(feature = "digest-auth", feature = "oidc"), target_os = "macos"))]
+use apple_native_keyring_store::keychain::Store as PlatformStore;
+#[cfg(all(any(feature = "digest-auth", feature = "oidc"), target_os = "linux"))]
+use dbus_secret_service_keyring_store::Store as PlatformStore;
+#[cfg(all(any(feature = "digest-auth", feature = "oidc"), windows))]
+use windows_native_keyring_store::Store as PlatformStore;
+
+/// Opens the platform keyring entry of `account_id`.
+///
+/// The stores' default settings address the entries that earlier releases
+/// wrote through the `keyring` 3 crate: service and account in the login
+/// keychain (macOS), target `<account>.<service>` (Windows), and the `service`
+/// and `username` attributes (Linux). Changing them orphans saved secrets.
+///
+/// Each call opens the store anew, as `keyring` 3 did, so a restarted Secret
+/// Service is picked up.
+// NIST 800-53 Rev5: IA-5(6)
+#[cfg(all(
+    any(feature = "digest-auth", feature = "oidc"),
+    any(windows, target_os = "macos", target_os = "linux")
+))]
+fn keyring_entry(account_id: &str) -> keyring_core::Result<keyring_core::Entry> {
+    let store: std::sync::Arc<keyring_core::CredentialStore> = PlatformStore::new()?;
+    keyring_core::Entry::new_in_store(&store, SERVICE_NAME, account_id)
+}
+
 /// Files left by the removed encrypted-file backend (SR-47). Their key is
 /// derivable from public values, so they are deleted, never decrypted.
 const LEGACY_CREDENTIAL_FILES: [&str; 2] = ["credentials.enc", "credentials.enc.tmp"];
@@ -136,11 +162,11 @@ impl CredentialStore {
         ))]
         {
             // Test if keyring is accessible by trying to create an entry
-            match keyring::Entry::new(SERVICE_NAME, "__probe__") {
+            match keyring_entry("__probe__") {
                 Ok(entry) => {
                     // Try to access it (will fail with NoEntry, but that's OK)
                     match entry.get_password() {
-                        Ok(_) | Err(keyring::Error::NoEntry) => {
+                        Ok(_) | Err(keyring_core::Error::NoEntry) => {
                             debug!("Platform keyring is available");
                             return StorageBackend::Keyring;
                         }
@@ -216,7 +242,7 @@ impl CredentialStore {
     ))]
     #[allow(clippy::unused_self)]
     fn store_keyring(&self, account_id: &str, password: &str) -> AppResult<()> {
-        let entry = keyring::Entry::new(SERVICE_NAME, account_id)
+        let entry = keyring_entry(account_id)
             .map_err(|e| AppError::Settings(format!("Failed to create keyring entry: {e}")))?;
 
         entry
@@ -244,7 +270,7 @@ impl CredentialStore {
     ))]
     #[allow(clippy::unused_self)]
     fn get_keyring(&self, account_id: &str) -> AppResult<Option<Zeroizing<String>>> {
-        let entry = keyring::Entry::new(SERVICE_NAME, account_id)
+        let entry = keyring_entry(account_id)
             .map_err(|e| AppError::Settings(format!("Failed to create keyring entry: {e}")))?;
 
         match entry.get_password() {
@@ -252,7 +278,7 @@ impl CredentialStore {
                 debug!(account_id = %account_id, "Password retrieved from keyring");
                 Ok(Some(Zeroizing::new(password)))
             }
-            Err(keyring::Error::NoEntry) => {
+            Err(keyring_core::Error::NoEntry) => {
                 debug!(account_id = %account_id, "No password found in keyring");
                 Ok(None)
             }
@@ -308,7 +334,7 @@ impl CredentialStore {
     any(windows, target_os = "macos", target_os = "linux")
 ))]
 pub(crate) fn delete_keyring_entry(account_id: &str) -> AppResult<()> {
-    let entry = keyring::Entry::new(SERVICE_NAME, account_id)
+    let entry = keyring_entry(account_id)
         .map_err(|e| AppError::Settings(format!("Failed to create keyring entry: {e}")))?;
 
     match entry.delete_credential() {
@@ -316,7 +342,7 @@ pub(crate) fn delete_keyring_entry(account_id: &str) -> AppResult<()> {
             debug!(account_id = %account_id, "Password deleted from keyring");
             Ok(())
         }
-        Err(keyring::Error::NoEntry) => {
+        Err(keyring_core::Error::NoEntry) => {
             debug!(account_id = %account_id, "No password to delete in keyring");
             Ok(())
         }
@@ -456,6 +482,66 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = CredentialStore::without_keyring(dir.path().to_path_buf());
         assert_eq!(store.backend().to_string(), "Unavailable");
+    }
+}
+
+/// Entries must stay where releases using the `keyring` 3 crate wrote them,
+/// or saved secrets are orphaned.
+// NIST 800-53 Rev5: IA-5(6)
+#[cfg(test)]
+#[cfg(all(
+    any(feature = "digest-auth", feature = "oidc"),
+    any(windows, target_os = "macos", target_os = "linux")
+))]
+mod keyring_entry_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// `keyring` 3 on macOS: login keychain, service and account verbatim.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn entry_is_the_one_keyring_3_wrote() {
+        use apple_native_keyring_store::keychain::{Cred, MacKeychainDomain};
+
+        let entry = keyring_entry("acct").unwrap();
+        let cred = entry.as_any().downcast_ref::<Cred>().unwrap();
+        assert_eq!(cred.domain, MacKeychainDomain::User);
+        assert_eq!(cred.service, "usg-sip-client");
+        assert_eq!(cred.account, "acct");
+    }
+
+    /// `keyring` 3 on Windows: generic credential `<account>.<service>`.
+    #[cfg(windows)]
+    #[test]
+    fn entry_is_the_one_keyring_3_wrote() {
+        let entry = keyring_entry("acct").unwrap();
+        let shown = format!("{entry:?}");
+        assert!(
+            shown.contains("\"acct.usg-sip-client\""),
+            "unexpected target: {shown}"
+        );
+    }
+
+    /// Writes, replaces, reads and deletes a random secret in the real
+    /// platform keyring.
+    #[test]
+    #[ignore = "writes a temporary entry to the user's platform keyring"]
+    fn round_trip_in_platform_keyring() {
+        let dir = tempdir().unwrap();
+        let mut store = CredentialStore::new(dir.path().to_path_buf()).unwrap();
+        assert_eq!(store.backend(), StorageBackend::Keyring);
+        let account = format!("__test-{}__", legacy_fixture::test_secret());
+
+        for _ in 0..2 {
+            let secret = legacy_fixture::test_secret();
+            store.store_password(&account, &secret).unwrap();
+            let got = store.get_password(&account).unwrap();
+            assert_eq!(got.as_deref(), Some(&secret));
+        }
+
+        store.delete_password(&account).unwrap();
+        assert!(store.get_password(&account).unwrap().is_none());
+        store.delete_password(&account).unwrap();
     }
 }
 

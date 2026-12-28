@@ -19,13 +19,22 @@ digest-auth = [
     "client-types/digest-auth",
     "client-sip-ua/digest-auth",
     "insecure-transports",
-    "keyring",
+    "os-keyring",
 ]
 # OIDC sign-in support: refresh-token API backed by the OS keychain
 # (CredentialStore; no caller persists tokens today) without pulling in
 # the digest-auth code paths.
 oidc = [
-    "keyring",
+    "os-keyring",
+]
+# Platform credential store, implied by `digest-auth` and `oidc`. The stores
+# are used directly, not through the `keyring` crate: that one lists every
+# backend, which puts an unused `zbus` in the lock file (RUSTSEC-2026-0724).
+os-keyring = [
+    "dep:keyring-core",
+    "dep:apple-native-keyring-store",
+    "dep:dbus-secret-service-keyring-store",
+    "dep:windows-native-keyring-store",
 ]
 
 # Test seams (`CallManager::set_audio_devices_enabled`). Enabled only by
@@ -71,17 +80,20 @@ directories.workspace = true
 # Windows smart card/PKI support + keyring with native backend
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
-keyring = { version = "3", features = ["windows-native"], optional = true }
+keyring-core = { version = "1.1", optional = true }
+windows-native-keyring-store = { version = "1.1", default-features = false, optional = true }
 
 # macOS keychain/security support + keyring with native backend
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
-keyring = { version = "3", features = ["apple-native"], optional = true }
+keyring-core = { version = "1.1", optional = true }
+apple-native-keyring-store = { version = "1.0", features = ["keychain"], optional = true }
 
 # Linux keyring with native backend (using Secret Service)
 [target.'cfg(target_os = "linux")'.dependencies]
 # POAM: POA&M-373
-keyring = { version = "3", features = ["linux-native-sync-persistent", "crypto-rust"], optional = true }
+keyring-core = { version = "1.1", optional = true }
+dbus-secret-service-keyring-store = { version = "1.1", features = ["crypto-rust"], optional = true }
 
 # PKCS#11 for cross-platform smart card support (YubiKey, etc.)
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]

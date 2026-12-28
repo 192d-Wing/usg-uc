@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Security
+
+- serde_json 1.0.152 → 1.0.157 (lock only), fixing RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+- zbus 4.4.0 leaves the lock file (RUSTSEC-2026-0724). It was an optional
+  dependency of `keyring` 3 that no build compiled.
+
+### Changed
+
+- The soft client stores digest passwords and refresh tokens through
+  `keyring-core` and one store crate per platform in place of `keyring` 3.
+  The entries are the same, so saved secrets stay readable.
+
 ## [0.11.0] — 2026-11-29
 
 SBC release with the BLOCKER and MAJOR fixes of the whole-project security
