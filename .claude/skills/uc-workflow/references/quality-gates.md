@@ -45,7 +45,7 @@ Measured on macOS arm64 with Rust 1.100. QA compares with this and the scribe up
 | Tests, all features (`cargo test`, no doc tests) | 7005 passed, 0 failed, 84 ignored |
 | Helm lint for both charts, `helm_render` tests | PASS (44) |
 | `cargo deny` bans, licences, sources; crypto dependency and Dockerfile checks | PASS |
-| `cargo audit` | **FAIL**: RUSTSEC-2026-0649, -0650 and -0659 in `serde_json` 1.0.152 (fixed in 1.0.157), RUSTSEC-2026-0724 in `zbus` 4.4.0 (fixed in 6.9.0). The audit job is part of `CI OK`, so every pull request is red until this is fixed |
+| `cargo audit` | **FAIL**: RUSTSEC-2026-0724 in `zbus` 4.4.0 (fixed in 6.9.0). It is in the lock file through an optional dependency of `keyring` 3 that no feature enables, so nothing compiles it. The audit job is part of `CI OK`, so every pull request is red until this is resolved |
 | Doc tests, client tests with default features, daemon without cluster, benches, fuzzing, sidecar, dashboard, SIPp and DTLS-SRTP runs | Not measured |
 
 ## Rules
