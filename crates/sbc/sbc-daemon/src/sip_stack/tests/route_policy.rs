@@ -642,7 +642,7 @@ async fn the_configured_emergency_numbers_decide_which_registers_are_refused() {
 /// The refusal comes after authentication: no credentials, a challenge.
 #[tokio::test]
 async fn an_unauthenticated_register_for_an_emergency_number_is_challenged() {
-    let pw = test_secret("em");
+    let pw = random_secret();
     let stack = SipStack::new(SipStackConfig {
         require_auth: true,
         auth_realm: "example.com".to_string(),
