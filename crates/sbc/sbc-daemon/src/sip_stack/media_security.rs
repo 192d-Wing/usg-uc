@@ -57,8 +57,8 @@
 use super::{
     B_LEG_INVITE_CSEQ, CallAddresses, PendingReinvite, PendingRelay, ProcessResult, ReleasedCalls,
     SipStack, audit, audit_call_terminated, build_a_leg_response, build_b_leg_cancel,
-    create_response_from_request, ext_header_value, extract_param, is_sip_token, lists_option,
-    lock_leaf, parse_rseq, relayable_header_value, with_tag,
+    create_response_from_request, ext_header_value, is_sip_token, lists_option, lock_leaf,
+    parse_rseq, relayable_header_value, with_tag,
 };
 use crate::flow::Flow;
 use proto_b2bua::CallId;
@@ -855,7 +855,7 @@ impl SipStack {
         if let Some(tag) = resp
             .headers
             .get_value(&HeaderName::To)
-            .and_then(|t| extract_param(t, "tag"))
+            .and_then(proto_sip::header_tag)
         {
             lock_leaf(&self.released_invites).note_byed(&addrs.b_leg_sip_call_id, tag);
         }

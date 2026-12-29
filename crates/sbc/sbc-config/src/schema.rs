@@ -902,6 +902,61 @@ pub const fn cluster_share(cap: u32, divisor: u32) -> u32 {
 }
 
 impl SbcConfig {
+    /// Whether the file sets up no trunk routing of its own: no trunk group,
+    /// no dial plan, and no `[routing]` section beyond the keys that only
+    /// refine it ([`RoutingConfig::supplement_only`]). The trunks of such a
+    /// site are only those saved in the database.
+    ///
+    /// ## NIST 800-53 Rev5: CM-6, AC-4
+    #[must_use]
+    pub fn saved_trunks_only(&self) -> bool {
+        self.trunk_groups.is_empty()
+            && self.dial_plans.is_empty()
+            && self.routing.as_ref().is_none_or(|r| r.supplement_only)
+    }
+
+    /// Whether the file sets up no trunks for the calls of its phones: an
+    /// emergency trunk group and unknown `[routing]` keys do not count, all
+    /// else does ([`RoutingConfig::sets_up_routing`]). At such a site phones
+    /// that need no authentication may not call out through trunks, see
+    /// [`RoutingConfig::allow_unauthenticated_trunk_calls`]. A group that is
+    /// also the default trunk group carries normal calls, so it counts.
+    ///
+    /// Wider than [`Self::saved_trunks_only`]. The default trunk group follows
+    /// a rule between the two, see [`Self::effective_routing`].
+    ///
+    /// ## NIST 800-53 Rev5: AC-3, CM-6
+    #[must_use]
+    pub fn trunk_calls_need_auth(&self) -> bool {
+        let routing = self.routing.as_ref();
+        let emergency_only = |group: &TrunkGroupConfig| {
+            routing.is_some_and(|r| {
+                r.emergency_trunk_group.as_deref() == Some(group.id.as_str())
+                    && r.default_trunk_group != group.id
+            })
+        };
+        routing.is_none_or(|r| !r.sets_up_routing)
+            && self.dial_plans.is_empty()
+            && self.trunk_groups.iter().all(emergency_only)
+    }
+
+    /// The `[routing]` section, or the defaults without one. A site whose
+    /// file has no trunks, or only an emergency trunk, gets no default trunk
+    /// group (an empty id) unless the file names one: a saved group whose id
+    /// happens to be the default name was not chosen for it. A section that
+    /// is empty, or has unknown keys and no trunks, keeps the default name.
+    ///
+    /// ## NIST 800-53 Rev5: CM-6, AC-4
+    #[must_use]
+    pub fn effective_routing(&self) -> RoutingConfig {
+        let mut routing = self.routing.clone().unwrap_or_default();
+        let emergency_trunk_only = !self.trunk_groups.is_empty() && self.trunk_calls_need_auth();
+        if self.saved_trunks_only() || emergency_trunk_only {
+            routing.default_trunk_group.clear();
+        }
+        routing
+    }
+
     /// Divisor this node applies to cluster-divided caps
     /// (`cluster.admission`): `expected_nodes` under `split = "divide"`,
     /// otherwise 1.
@@ -2322,7 +2377,7 @@ impl Default for GrpcConfig {
 
 /// Call routing configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "RoutingSection")]
 pub struct RoutingConfig {
     /// Enable dial plan-based routing.
     pub use_dial_plan: bool,
@@ -2343,6 +2398,92 @@ pub struct RoutingConfig {
     /// ## 47 CFR 9.16; NIST 800-53 Rev5: CP-8 (Telecommunications Services)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub emergency_trunk_group: Option<String>,
+    /// Calling search space used by calls to trunks that have none
+    /// (registered phones, trunk groups without `css_id`): its blocked
+    /// patterns and its routes apply to them. When unset, a blocked route
+    /// pattern in any partition refuses such a call and no route pattern
+    /// routes it. The same holds while the named CSS does not exist (it is
+    /// a database row, so it cannot be checked when the file is loaded);
+    /// that is logged, audited and shown by a gauge. Read at startup only.
+    ///
+    /// ## NIST 800-53 Rev5: AC-3 (Access Enforcement), CM-6
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_css: Option<String>,
+    /// Lets registered phones call out through trunks although REGISTER
+    /// needs no authentication, at a site whose file sets up no trunks for
+    /// them ([`SbcConfig::trunk_calls_need_auth`]). Without it such calls
+    /// are refused there, emergency calls excepted. It has no effect at
+    /// other sites, where a warning says so. Read at startup only.
+    ///
+    /// ## NIST 800-53 Rev5: AC-3 (Access Enforcement), IA-2, CM-6
+    pub allow_unauthenticated_trunk_calls: bool,
+    /// Whether the `[routing]` section of the file holds nothing but
+    /// `default_css` and `allow_unauthenticated_trunk_calls`. Such a section
+    /// does not set up trunk routing. Never read from or written to a file.
+    #[serde(skip)]
+    pub supplement_only: bool,
+    /// Whether the `[routing]` section of the file sets up routing for
+    /// normal calls: it has a key other than those two and
+    /// `emergency_trunk_group`, or it is empty. Never read from or written
+    /// to a file.
+    #[serde(skip)]
+    pub sets_up_routing: bool,
+    /// Names of keys in the `[routing]` section that do not exist, for a
+    /// warning ([`crate::validate::routing_warnings`]). Never read from or
+    /// written to a file.
+    #[serde(skip)]
+    pub unknown_keys: Vec<String>,
+}
+
+/// `[routing]` as written in the file: which keys are there decides
+/// [`RoutingConfig::supplement_only`] and [`RoutingConfig::sets_up_routing`].
+#[derive(Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+struct RoutingSection {
+    use_dial_plan: Option<bool>,
+    max_failover_attempts: Option<u32>,
+    default_trunk_group: Option<String>,
+    emergency_trunk_group: Option<String>,
+    default_css: Option<String>,
+    allow_unauthenticated_trunk_calls: Option<bool>,
+    /// Every other key. The values are not kept.
+    #[serde(flatten)]
+    #[expect(
+        clippy::zero_sized_map_values,
+        reason = "serde fills a flattened field only from a map; its values are dropped unread"
+    )]
+    unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+impl From<RoutingSection> for RoutingConfig {
+    fn from(file: RoutingSection) -> Self {
+        let normal_calls = file.use_dial_plan.is_some()
+            || file.max_failover_attempts.is_some()
+            || file.default_trunk_group.is_some();
+        let emergency = file.emergency_trunk_group.is_some();
+        let supplements =
+            file.default_css.is_some() || file.allow_unauthenticated_trunk_calls.is_some();
+        let empty = !normal_calls && !emergency && !supplements && file.unknown.is_empty();
+        let default = Self::default();
+        Self {
+            use_dial_plan: file.use_dial_plan.unwrap_or(default.use_dial_plan),
+            max_failover_attempts: file
+                .max_failover_attempts
+                .unwrap_or(default.max_failover_attempts),
+            default_trunk_group: file
+                .default_trunk_group
+                .unwrap_or(default.default_trunk_group),
+            emergency_trunk_group: file.emergency_trunk_group,
+            default_css: file.default_css,
+            allow_unauthenticated_trunk_calls: file
+                .allow_unauthenticated_trunk_calls
+                .unwrap_or_default(),
+            supplement_only: supplements && !normal_calls && !emergency,
+            sets_up_routing: normal_calls || empty,
+            unknown_keys: file.unknown.into_keys().collect(),
+        }
+    }
 }
 
 impl Default for RoutingConfig {
@@ -2352,6 +2493,11 @@ impl Default for RoutingConfig {
             max_failover_attempts: 3,
             default_trunk_group: "default".to_string(),
             emergency_trunk_group: None,
+            default_css: None,
+            allow_unauthenticated_trunk_calls: false,
+            supplement_only: false,
+            sets_up_routing: true,
+            unknown_keys: Vec::new(),
         }
     }
 }

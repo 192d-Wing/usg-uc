@@ -20,11 +20,14 @@
 pub mod dial_plans;
 pub mod directory;
 pub mod error;
+#[cfg(feature = "test-support")]
+pub mod memory;
 pub mod migration;
 pub mod model;
 pub mod origin;
 pub mod phones;
 pub mod redact;
+pub mod route_policy;
 pub mod sbc;
 pub mod schema;
 pub mod trunk_groups;
@@ -40,11 +43,12 @@ pub use migration::{
 };
 pub use model::DirectoryNumber;
 pub use phones::PostgresPhoneStore;
+pub use route_policy::{RoutePolicyError, RoutePolicyKind};
 pub use sbc::{
     PostgresCallingSearchSpaceStore, PostgresPartitionStore, PostgresRouteListStore,
     PostgresRoutePatternStore,
 };
-pub use schema::ensure_schema;
+pub use schema::{ensure_schema, open_pool};
 pub use trunk_groups::PostgresTrunkGroupStore;
 pub use trunk_policy::{
     TrunkPolicyError, TrunkTransport, trunk_allow_md5_digest, trunk_allow_md5_digest_or_refuse,

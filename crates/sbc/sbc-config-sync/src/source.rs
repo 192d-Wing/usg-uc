@@ -194,6 +194,18 @@ impl CentralClient {
 #[derive(serde::Deserialize)]
 struct EpochResp {
     epoch: i64,
+    /// Uploaded rows central stored although the SBC refuses them. Absent
+    /// from older versions of central.
+    #[serde(default)]
+    invalid: Vec<InvalidRow>,
+}
+
+/// One uploaded row that central reports as invalid.
+#[derive(Debug, serde::Deserialize)]
+struct InvalidRow {
+    table: String,
+    id: String,
+    error: String,
 }
 
 impl ConfigSource for CentralClient {
@@ -232,6 +244,9 @@ impl ConfigSource for CentralClient {
             return Err(SyncError::Central(format!("{status} from {url}: {body}")));
         }
         let r: EpochResp = resp.json().await?;
+        for row in &r.invalid {
+            tracing::warn!(table = %row.table, id = %row.id, error = %row.error, "Central stored a row the SBC refuses; correct it");
+        }
         Ok(r.epoch)
     }
 }

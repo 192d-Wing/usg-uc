@@ -33,61 +33,6 @@ use uc_telemetry::TelemetryProvider;
 /// sent to the recorder before counting the rest as dropped.
 const RS_WIND_DOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Retry a Postgres-store constructor with bounded backoff.
-///
-/// The four `Postgres*Store::new(&dsn)` calls during daemon startup
-/// race against the Postgres pod's bring-up: in a fresh `helm install`
-/// the daemon can come up 5–30s before Postgres accepts connections,
-/// causing "Name or service not known" or "Connection refused" on the
-/// first attempt. Without retry the daemon permanently leaves all four
-/// config stores as `None`, falls back to the JSON `MemStore` path, and
-/// stays there until manually restarted — exactly the bug the PR1-6
-/// dev-cluster deploy hit.
-///
-/// Total wait budget: 12 × 5s = 60s. Postgres bring-up empirically
-/// finishes in ~30s on microk8s hostpath storage; 60s leaves headroom
-/// for slower storage backends without making the daemon's failure
-/// mode invisibly slow.
-async fn connect_with_retry<T, F, Fut>(
-    label: &str,
-    mut connect: F,
-) -> Result<T, sbc_config_store::ConfigStoreError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, sbc_config_store::ConfigStoreError>>,
-{
-    const ATTEMPTS: u32 = 12;
-    const BACKOFF: Duration = Duration::from_secs(5);
-    let mut last_err: Option<sbc_config_store::ConfigStoreError> = None;
-    for attempt in 1..=ATTEMPTS {
-        match connect().await {
-            Ok(v) => {
-                if attempt > 1 {
-                    info!(label, attempt, "Postgres store init succeeded after retry");
-                }
-                return Ok(v);
-            }
-            Err(e) => {
-                if attempt < ATTEMPTS {
-                    warn!(
-                        label,
-                        attempt,
-                        attempts = ATTEMPTS,
-                        backoff_secs = BACKOFF.as_secs(),
-                        error = %e,
-                        "Postgres store init failed; retrying"
-                    );
-                    tokio::time::sleep(BACKOFF).await;
-                }
-                last_err = Some(e);
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| {
-        sbc_config_store::ConfigStoreError::Storage("retry helper saw no attempts".to_string())
-    }))
-}
-
 /// SBC daemon runtime.
 pub struct Runtime {
     /// Command-line arguments.
@@ -112,6 +57,9 @@ pub struct Runtime {
     ///
     /// ## NIST 800-53 Rev5: CM-6
     file_stream_caps: StreamCaps,
+    /// Configuration stores used in place of a database.
+    #[cfg(test)]
+    pub(crate) test_config_stores: Option<crate::config_stores::ConfigStores>,
     /// Cluster manager (when cluster feature is enabled).
     #[cfg(feature = "cluster")]
     cluster: Option<Arc<ClusterManager>>,
@@ -211,6 +159,8 @@ impl Runtime {
             telemetry,
             digest_credentials,
             file_stream_caps,
+            #[cfg(test)]
+            test_config_stores: None,
             #[cfg(feature = "cluster")]
             cluster,
         })
@@ -578,6 +528,11 @@ impl Runtime {
         if old.media.srtp != new.media.srtp {
             keys.push("media.srtp".to_string());
         }
+        // NIST 800-53 Rev5: CM-6, AC-3 - `[routing]` (default and emergency
+        // trunk group, `default_css`) is read when the router is built.
+        if old.routing != new.routing {
+            keys.push("routing".to_string());
+        }
         // NIST 800-53 Rev5: CM-6 - `[recording]` is read at startup only
         // (POA&M-302).
         if old.recording != new.recording {
@@ -708,6 +663,9 @@ impl Runtime {
         }
         if old.digest_auth != new.digest_auth {
             changes.push("digest_auth".to_string());
+        }
+        if old.routing != new.routing {
+            changes.push("routing".to_string());
         }
 
         changes
@@ -966,11 +924,6 @@ impl Runtime {
             );
         }
 
-        // Initialize SBC router for partition/CSS/route pattern management
-        app_state.sbc_router = Some(Arc::new(tokio::sync::RwLock::new(
-            uc_routing::SbcRouter::new(),
-        )));
-
         // Initialize the trunk health monitor and trunk registrar —
         // unless trunk services run externally in the sbc-trunk-agent
         // pod (SBC_TRUNK_SERVICES=external). With both handles left
@@ -1001,487 +954,15 @@ impl Runtime {
         // SBC_USER_HA1_KEY_FILE and read through EncryptedUserStore
         // (digest_ha1 is AES-256-GCM ciphertext at rest).
 
-        // Initialize Postgres-backed config stores when a DSN is
-        // configured. Same `SBC_POSTGRES_URL` env var the user store
-        // reads, so one Secret drives every Postgres consumer; matches
-        // the Helm chart's single-secret convention. When the env var is
-        // unset, every config-entity handler falls back to the legacy
-        // JSON-on-disk MemStore path — single-pod deploys behave
-        // identically to pre-split. Each store opens its own pool today;
-        // pool consolidation lands when the connection count starts to
-        // matter (planned PR4-ish).
-        //
-        // Each `connect_with_retry` call hides a backoff loop: when
-        // Postgres takes a few seconds to come up (typical pattern in
-        // a fresh `helm install` — Postgres pod scheduling + PVC bind +
-        // initdb + accept-connections is ~30s), the daemon waits it out
-        // instead of permanently falling back to None.
-        if let Ok(pg_url) = std::env::var("SBC_POSTGRES_URL") {
-            // Connect all Postgres stores in parallel so worst-case
-            // startup is ~60s (one retry budget) instead of ~8x60s
-            // when every store retries sequentially.
-            let (dir_res, phone_res, trunk_res, dial_res, part_res, css_res, rp_res, rl_res) = tokio::join!(
-                connect_with_retry("directory", || {
-                    sbc_config_store::PostgresDirectoryNumberStore::new(&pg_url)
-                }),
-                connect_with_retry("phones", || {
-                    sbc_config_store::PostgresPhoneStore::new(&pg_url)
-                }),
-                connect_with_retry("trunk_groups", || {
-                    sbc_config_store::PostgresTrunkGroupStore::new(&pg_url)
-                }),
-                connect_with_retry("dial_plans", || {
-                    sbc_config_store::PostgresDialPlanStore::new(&pg_url)
-                }),
-                connect_with_retry("partitions", || {
-                    sbc_config_store::PostgresPartitionStore::new(&pg_url)
-                }),
-                connect_with_retry("calling_search_spaces", || {
-                    sbc_config_store::PostgresCallingSearchSpaceStore::new(&pg_url)
-                }),
-                connect_with_retry("route_patterns", || {
-                    sbc_config_store::PostgresRoutePatternStore::new(&pg_url)
-                }),
-                connect_with_retry("route_lists", || {
-                    sbc_config_store::PostgresRouteListStore::new(&pg_url)
-                }),
-            );
-
-            // Handle results and run migrations for stores that have
-            // JSON predecessors.
-            match dir_res {
-                Ok(store) => {
-                    let store_arc = Arc::new(store);
-                    let json_path = std::path::Path::new("/var/lib/sbc/directory_numbers.json");
-                    match sbc_config_store::migrate_directory_json_to_postgres(
-                        json_path, &store_arc,
-                    )
-                    .await
-                    {
-                        Ok(0) => debug!("Directory JSON migration: nothing to do"),
-                        Ok(n) => info!(imported = n, "Migrated directory_numbers.json to Postgres"),
-                        Err(e) => warn!(error = %e, "Directory JSON migration failed; continuing"),
-                    }
-                    app_state.directory_store = Some(store_arc);
-                    info!("Directory store initialized (PostgreSQL)");
-                }
-                Err(e) => {
-                    warn!(error = %e,
-                        "PostgresDirectoryNumberStore init exhausted retries; DID handlers will use JSON MemStore fallback");
-                }
-            }
-
-            match phone_res {
-                Ok(store) => {
-                    let store_arc = Arc::new(store);
-                    let json_path = std::path::Path::new("/var/lib/sbc/phones.json");
-                    match sbc_config_store::migrate_phones_json_to_postgres(json_path, &store_arc)
-                        .await
-                    {
-                        Ok(0) => debug!("Phones JSON migration: nothing to do"),
-                        Ok(n) => info!(imported = n, "Migrated phones.json to Postgres"),
-                        Err(e) => warn!(error = %e, "Phones JSON migration failed; continuing"),
-                    }
-                    app_state.phone_store = Some(store_arc);
-                    info!("Phone store initialized (PostgreSQL)");
-                }
-                Err(e) => {
-                    warn!(error = %e,
-                        "PostgresPhoneStore init exhausted retries; phone handlers + serve_phone_config will use JSON MemStore fallback");
-                }
-            }
-
-            match trunk_res {
-                Ok(store) => {
-                    let store_arc = Arc::new(store);
-                    let json_path = std::path::Path::new("/var/lib/sbc/trunk_groups.json");
-                    match sbc_config_store::migrate_trunk_groups_json_to_postgres(
-                        json_path, &store_arc,
-                    )
-                    .await
-                    {
-                        Ok(0) => debug!("Trunk-groups JSON migration: nothing to do"),
-                        Ok(n) => info!(imported = n, "Migrated trunk_groups.json to Postgres"),
-                        Err(e) => {
-                            warn!(error = %e, "Trunk-groups JSON migration failed; continuing");
-                        }
-                    }
-                    app_state.trunk_group_store = Some(store_arc);
-                    info!("Trunk-group store initialized (PostgreSQL)");
-                }
-                Err(e) => {
-                    warn!(error = %e,
-                        "PostgresTrunkGroupStore init exhausted retries; trunk-group handlers will use JSON MemStore fallback");
-                }
-            }
-
-            // Dial plans had no JSON predecessor — they lived only in the
-            // SbcRouter and were lost on every restart. No migration step
-            // needed; just stand up the store and let the post-Arc replay
-            // block re-sync any persisted plans into the router.
-            match dial_res {
-                Ok(store) => {
-                    app_state.dial_plan_store = Some(Arc::new(store));
-                    info!("Dial-plan store initialized (PostgreSQL)");
-                }
-                Err(e) => {
-                    warn!(error = %e,
-                        "PostgresDialPlanStore init exhausted retries; dial-plan writes will be ephemeral");
-                }
-            }
-
-            // SBC routing stores (PR11). Same shape as dial_plans: no
-            // JSON predecessor (these lived in-memory only), so just
-            // stand up the four stores and let the replay block below
-            // re-sync them into the SbcRouter.
-            match part_res {
-                Ok(s) => {
-                    app_state.partition_store = Some(Arc::new(s));
-                    info!("Partition store initialized (PostgreSQL)");
-                }
-                Err(e) => warn!(error = %e, "PostgresPartitionStore init exhausted retries"),
-            }
-            match css_res {
-                Ok(s) => {
-                    app_state.css_store = Some(Arc::new(s));
-                    info!("CSS store initialized (PostgreSQL)");
-                }
-                Err(e) => {
-                    warn!(error = %e, "PostgresCallingSearchSpaceStore init exhausted retries");
-                }
-            }
-            match rp_res {
-                Ok(s) => {
-                    app_state.route_pattern_store = Some(Arc::new(s));
-                    info!("Route-pattern store initialized (PostgreSQL)");
-                }
-                Err(e) => warn!(error = %e, "PostgresRoutePatternStore init exhausted retries"),
-            }
-            match rl_res {
-                Ok(s) => {
-                    app_state.route_list_store = Some(Arc::new(s));
-                    info!("Route-list store initialized (PostgreSQL)");
-                }
-                Err(e) => warn!(error = %e, "PostgresRouteListStore init exhausted retries"),
-            }
+        #[cfg(test)]
+        if let Some(stores) = self.test_config_stores.take() {
+            app_state.set_config_stores(stores);
         }
-
-        // Load seed config (from ConfigMap) then persisted trunk groups (from hostPath).
-        // Seed provides baseline config; persisted data overrides/supplements it.
-        {
-            let mut store = app_state.mem_store.write().await;
-
-            // Load seed config first (if present)
-            let seed_path = std::env::var("SBC_SEED_CONFIG")
-                .unwrap_or_else(|_| "/etc/sbc/seed.json".to_string());
-            if let Ok(seed_data) = std::fs::read_to_string(&seed_path)
-                && let Ok(seed) = serde_json::from_str::<serde_json::Value>(&seed_data)
-            {
-                info!(path = %seed_path, "Loading seed configuration");
-
-                // Seed trunk groups
-                if let Some(groups) = seed.get("trunk_groups").and_then(|v| v.as_array()) {
-                    for g in groups {
-                        if let Some(id) = g.get("id").and_then(|v| v.as_str()) {
-                            store.trunk_groups.insert(id.to_string(), g.clone());
-                        }
-                    }
-                    info!(count = groups.len(), "Seeded trunk groups");
-                }
-
-                // Seed directory numbers. With Postgres configured, also
-                // upsert each seeded DID to the directory store so the
-                // handlers (which read from Postgres) and the SIP-stack
-                // replay loop see them. Without this, seeded DIDs on a
-                // Postgres deploy would be invisible to the dashboard.
-                if let Some(dns) = seed.get("directory_numbers").and_then(|v| v.as_array()) {
-                    for dn in dns {
-                        if let Some(did) = dn.get("did").and_then(|v| v.as_str()) {
-                            store.directory_numbers.insert(did.to_string(), dn.clone());
-                            if let Some(ref ds) = app_state.directory_store {
-                                match sbc_config_store::DirectoryNumber::from_json(dn.clone()) {
-                                    Ok(typed) => {
-                                        if let Err(e) = ds.upsert(&typed, "system:seed").await {
-                                            warn!(did = %did, error = %e, "Failed to seed DID into Postgres");
-                                        }
-                                    }
-                                    Err(e) => warn!(did = %did, error = %e,
-                                            "Malformed seed DID, skipping Postgres upsert"),
-                                }
-                            }
-                        }
-                    }
-                    info!(count = dns.len(), "Seeded directory numbers");
-                }
-
-                // Seed partitions, CSS, route patterns, route lists into SBC router
-                if let Some(ref sbc) = app_state.sbc_router {
-                    let mut sbc_w = sbc.write().await;
-                    if let Some(parts) = seed.get("partitions").and_then(|v| v.as_array()) {
-                        for p in parts {
-                            let id = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-                            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-                            sbc_w.add_partition(uc_routing::Partition::new(id, name));
-                        }
-                        info!(count = parts.len(), "Seeded partitions");
-                    }
-                    if let Some(csses) =
-                        seed.get("calling_search_spaces").and_then(|v| v.as_array())
-                    {
-                        for c in csses {
-                            let id = c.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-                            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-                            let parts: Vec<String> = c
-                                .get("partitions")
-                                .and_then(|v| v.as_array())
-                                .map(|a| {
-                                    a.iter()
-                                        .filter_map(|v| v.as_str().map(String::from))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let mut css = uc_routing::CallingSearchSpace::new(id, name);
-                            for p in &parts {
-                                css.add_partition(p);
-                            }
-                            sbc_w.add_css(css);
-                        }
-                        info!(count = csses.len(), "Seeded calling search spaces");
-                    }
-                    if let Some(rps) = seed.get("route_patterns").and_then(|v| v.as_array()) {
-                        let mut installed = 0usize;
-                        for rp in rps {
-                            match seed_route_pattern(rp) {
-                                Ok(route_pattern) => {
-                                    sbc_w.add_route_pattern(route_pattern);
-                                    installed += 1;
-                                }
-                                Err(e) => {
-                                    // NIST 800-53 Rev5: CM-6, SI-10 — a mistyped
-                                    // (possibly blocking) pattern is reported, not
-                                    // silently turned into a prefix route.
-                                    crate::sip_stack::ROUTE_PATTERN_REJECTED
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    tracing::error!(
-                                        id = rp.get("id").and_then(|v| v.as_str()).unwrap_or_default(),
-                                        error = %e,
-                                        "Seed route pattern rejected; not installed"
-                                    );
-                                }
-                            }
-                        }
-                        info!(
-                            count = installed,
-                            rejected = rps.len() - installed,
-                            "Seeded route patterns"
-                        );
-                    }
-                }
-            }
-
-            // Load persisted entities — trunk_groups (overrides seed if same
-            // IDs), phones, directory_numbers. Each entity type is its own
-            // file under /var/lib/sbc/ so a corrupt one doesn't take the
-            // others down.
-            // JSON trunk_groups load only runs without Postgres; with the
-            // store configured, the migration above moved trunk_groups.json
-            // into the table and handlers read from Postgres directly.
-            if app_state.trunk_group_store.is_none() {
-                let persisted_trunks = crate::api_server::MemStore::load_trunk_groups();
-                for (id, g) in persisted_trunks {
-                    store.trunk_groups.insert(id, g);
-                }
-            }
-            // JSON phones load only runs without Postgres. With Postgres,
-            // the migration above moved phones.json into the table and
-            // handlers read directly from Postgres — keeping a stale
-            // duplicate in MemStore would just risk drift.
-            if app_state.phone_store.is_none() {
-                let persisted_phones = crate::api_server::MemStore::load_phones();
-                for (id, p) in persisted_phones {
-                    store.phones.insert(id, p);
-                }
-            }
-            // JSON DID load + replay only runs in legacy (no-Postgres)
-            // mode. With Postgres configured, the migration above moved
-            // any JSON file's contents into the table; we replay from
-            // Postgres after the Arc::new(app_state) cut-over below.
-            if app_state.directory_store.is_none() {
-                let persisted_dids = crate::api_server::MemStore::load_directory_numbers();
-                // Replay DID→user mappings into the SIP stack so call routing
-                // works without the dashboard having to be hit first.
-                for (did, body) in &persisted_dids {
-                    if let Some(user) = body.get("user").and_then(|v| v.as_str())
-                        && let Some(ref sip_stack) = app_state.sip_stack
-                    {
-                        sip_stack.add_did_mapping(did, user).await;
-                    }
-                }
-                for (did, b) in persisted_dids {
-                    store.directory_numbers.insert(did, b);
-                }
-            }
-            drop(store);
-        }
-
         let app_state = Arc::new(app_state);
-
-        // 47 CFR 9.16; NIST 800-53 Rev5: CP-8, CM-6 — warn loudly when an
-        // emergency number would not route.
-        if let Some(ref sip_stack) = app_state.sip_stack {
-            sip_stack.check_emergency_routability().await;
-        }
-
-        // Postgres path: replay DIDs from the directory store. Done here
-        // (after the Arc::new cut-over) for symmetry with the JSON path's
-        // second-pass replay below, and so the sip_stack registrations
-        // happen with the same Arc<AppState> the API server will see.
-        if let Some(ref ds) = app_state.directory_store {
-            match ds.list().await {
-                Ok(dns) => {
-                    let mut count = 0usize;
-                    for dn in &dns {
-                        if let (Some(user), Some(sip_stack)) =
-                            (dn.user.as_deref(), app_state.sip_stack.as_ref())
-                        {
-                            sip_stack.add_did_mapping(&dn.did, user).await;
-                            count += 1;
-                        }
-                    }
-                    if count > 0 {
-                        info!(count, "Replayed DID mappings from Postgres");
-                    }
-                }
-                Err(e) => warn!(error = %e, "Failed to load DIDs from Postgres for replay"),
-            }
-        }
-
-        // Postgres path: replay trunk groups (sync to SIP router + start
-        // per-trunk OPTIONS monitoring/registration). With the store
-        // configured the JSON replay block below short-circuits so we
-        // don't double-register.
-        if let Some(ref ts) = app_state.trunk_group_store {
-            match ts.list().await {
-                Ok(groups) => {
-                    for group_json in &groups {
-                        if let Err(e) =
-                            crate::api_server::sync_trunk_group_to_router(&app_state, group_json)
-                                .await
-                        {
-                            // NIST 800-53 Rev5: SC-5 — rejected, not installed.
-                            warn!(error = %e, "Trunk group rejected during replay");
-                            continue;
-                        }
-                        if let Some(trunks) = group_json.get("trunks").and_then(|v| v.as_array()) {
-                            for trunk in trunks {
-                                crate::api_server::start_trunk_services(&app_state, trunk);
-                            }
-                        }
-                    }
-                    if !groups.is_empty() {
-                        info!(count = groups.len(), "Replayed trunk groups from Postgres");
-                    }
-                }
-                Err(e) => warn!(error = %e, "Failed to load trunk groups from Postgres"),
-            }
-        }
-
-        // Postgres path: replay dial plans into SbcRouter. This is genuinely
-        // new functionality — dial plans were ephemeral pre-PR3 (lived only
-        // in the router, lost on every restart). With the store configured,
-        // plans survive restarts and downtime no longer requires the
-        // operator to re-POST every dial plan.
-        if let Some(ref dps) = app_state.dial_plan_store {
-            match dps.list().await {
-                Ok(plans) => {
-                    let mut count = 0usize;
-                    for doc in &plans {
-                        let plan_id = doc.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-                        let entries: Vec<serde_json::Value> = doc
-                            .get("entries")
-                            .and_then(|v| v.as_array())
-                            .cloned()
-                            .unwrap_or_default();
-                        if !plan_id.is_empty() && !entries.is_empty() {
-                            crate::api_server::sync_dial_plan_to_router(
-                                &app_state, plan_id, &entries,
-                            )
-                            .await;
-                            count += 1;
-                        }
-                    }
-                    if count > 0 {
-                        info!(count, "Replayed dial plans from Postgres");
-                    }
-                }
-                Err(e) => warn!(error = %e, "Failed to load dial plans from Postgres"),
-            }
-        }
-
-        // Postgres path: replay SBC routing (partitions → CSS → route
-        // patterns → route lists) into SbcRouter. Order matters because
-        // CSSes reference partitions and route patterns reference both
-        // partitions and route lists/groups; replaying out of order
-        // would temporarily leave dangling references and could mis-
-        // route the first inbound calls after a restart.
-        if let Some(ref s) = app_state.partition_store {
-            match s.list().await {
-                Ok(rows) => {
-                    for body in &rows {
-                        crate::api_server::apply_partition_to_router(&app_state, body).await;
-                    }
-                    if !rows.is_empty() {
-                        info!(count = rows.len(), "Replayed partitions from Postgres");
-                    }
-                }
-                Err(e) => warn!(error = %e, "Failed to load partitions from Postgres"),
-            }
-        }
-        if let Some(ref s) = app_state.css_store {
-            match s.list().await {
-                Ok(rows) => {
-                    for body in &rows {
-                        crate::api_server::apply_css_to_router(&app_state, body).await;
-                    }
-                    if !rows.is_empty() {
-                        info!(count = rows.len(), "Replayed CSSes from Postgres");
-                    }
-                }
-                Err(e) => warn!(error = %e, "Failed to load CSSes from Postgres"),
-            }
-        }
-        if let Some(ref s) = app_state.route_list_store {
-            match s.list().await {
-                Ok(rows) => {
-                    for body in &rows {
-                        crate::api_server::apply_route_list_to_router(&app_state, body).await;
-                    }
-                    if !rows.is_empty() {
-                        info!(count = rows.len(), "Replayed route lists from Postgres");
-                    }
-                }
-                Err(e) => warn!(error = %e, "Failed to load route lists from Postgres"),
-            }
-        }
-        if let Some(ref s) = app_state.route_pattern_store {
-            match s.list().await {
-                Ok(rows) => {
-                    for body in &rows {
-                        crate::api_server::apply_route_pattern_to_router(&app_state, body).await;
-                    }
-                    if !rows.is_empty() {
-                        info!(count = rows.len(), "Replayed route patterns from Postgres");
-                    }
-                }
-                Err(e) => warn!(error = %e, "Failed to load route patterns from Postgres"),
-            }
-        }
 
         // OPTIONS health → trunk selection: a trunk that stops answering is
         // skipped by routing and failover until it answers again. Subscribe
-        // before starting the config-file monitors so no first result is
-        // missed; trunks already started above are reconciled from the
-        // health snapshot when the task starts.
+        // before any monitor starts so no first result is missed.
         if let (Some(monitor), Some(stack)) =
             (app_state.trunk_monitor.clone(), app_state.sip_stack.clone())
         {
@@ -1489,49 +970,20 @@ impl Runtime {
             start_config_trunk_monitors(&monitor, &config_trunk_groups, zone_registry.as_deref());
         }
 
-        // Replay trunk groups and DID mappings: sync to router and start services
-        {
-            let store = app_state.mem_store.read().await;
-            let groups: Vec<_> = store.trunk_groups.values().cloned().collect();
-            let dns: Vec<_> = store.directory_numbers.values().cloned().collect();
-            drop(store);
-
-            for group_json in &groups {
-                if let Err(e) =
-                    crate::api_server::sync_trunk_group_to_router(&app_state, group_json).await
-                {
-                    // NIST 800-53 Rev5: SC-5 — rejected, not installed.
-                    warn!(error = %e, "Trunk group rejected during replay");
-                    continue;
-                }
-                if let Some(trunks) = group_json.get("trunks").and_then(|v| v.as_array()) {
-                    for trunk in trunks {
-                        crate::api_server::start_trunk_services(&app_state, trunk);
-                    }
-                }
-            }
-            if !groups.is_empty() {
-                info!(count = groups.len(), "Replayed trunk groups");
-            }
-
-            // Sync DID mappings to SIP stack — JSON path only (the Postgres
-            // path replayed via directory_store above).
-            if app_state.directory_store.is_none() {
-                for dn in &dns {
-                    let did = dn.get("did").and_then(|v| v.as_str()).unwrap_or_default();
-                    let user = dn.get("user").and_then(|v| v.as_str()).unwrap_or_default();
-                    if !did.is_empty()
-                        && !user.is_empty()
-                        && let Some(ref sip_stack) = app_state.sip_stack
-                    {
-                        sip_stack.add_did_mapping(did, user).await;
-                    }
-                }
-                if !dns.is_empty() {
-                    info!(count = dns.len(), "Replayed DID mappings");
-                }
-            }
-        }
+        // The saved configuration: seed file, JSON files, database. The
+        // `server.start()` above only bound the sockets: the receive and
+        // accept loops start in `server.run()`, and the API and gRPC servers
+        // below, so no call is routed and no sync applied before this has
+        // run. Keep it that way.
+        //
+        // ## NIST 800-53 Rev5: AC-3, SC-24
+        let database =
+            crate::config_stores::Database::from_env(std::env::var_os("SBC_POSTGRES_URL"));
+        let seed =
+            std::env::var_os("SBC_SEED_CONFIG").unwrap_or_else(|| "/etc/sbc/seed.json".into());
+        let policy_retry =
+            crate::saved_config::load_at_start(&app_state, database, Path::new(&seed), &signal)
+                .await;
 
         let api_server = ApiServer::new(api_config, app_state.clone(), signal.clone());
 
@@ -1597,6 +1049,9 @@ impl Runtime {
 
         // Stop reload monitor
         reload_handle.abort();
+        if let Some(retry) = policy_retry {
+            retry.abort();
+        }
 
         // Stop API server
         api_handle.abort();
@@ -1782,6 +1237,12 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    /// The signal that stops [`Self::run`].
+    #[cfg(test)]
+    pub(crate) fn shutdown_signal(&self) -> ShutdownSignal {
+        self.shutdown.signal().clone()
     }
 
     /// Requests shutdown.
@@ -2007,6 +1468,37 @@ fn spawn_trunk_health_feed(
             }
         }
     });
+}
+
+/// Maps the `ClusterManager::new` result to the runtime's cluster handle.
+///
+/// An enabled cluster that fails to initialise (e.g. unreadable peer key)
+/// aborts startup: running standalone would silently drop the configured
+/// peer authentication. A disabled cluster section falls back to standalone.
+///
+/// ## NIST 800-53 Rev5: CM-6 (Configuration Settings), SI-17 (Fail-Safe Procedures)
+#[cfg(feature = "cluster")]
+fn resolve_cluster_init<T>(
+    enabled: bool,
+    result: Result<T, crate::cluster::ClusterError>,
+) -> Result<Option<T>, RuntimeError> {
+    match result {
+        Ok(mgr) => {
+            info!("Cluster manager initialized successfully");
+            Ok(Some(mgr))
+        }
+        Err(e) if enabled => {
+            error!(event = "cluster.init_failed", error = %e, "Cluster initialization failed");
+            Err(RuntimeError::InitFailed {
+                component: "cluster".to_string(),
+                reason: e.to_string(),
+            })
+        }
+        Err(e) => {
+            warn!(error = %e, "Cluster disabled and initialization failed, running in standalone mode");
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2291,6 +1783,19 @@ mod tests {
             Runtime::detect_restart_required(&old, &new),
             vec!["media.t38".to_string()]
         );
+    }
+
+    #[test]
+    fn reload_reports_routing_as_restart_required() {
+        let old = SbcConfig::default();
+        let mut new = old.clone();
+        new.routing = Some(sbc_config::RoutingConfig {
+            default_css: Some("css".to_string()),
+            ..sbc_config::RoutingConfig::default()
+        });
+        let changed = vec!["routing".to_string()];
+        assert_eq!(Runtime::detect_restart_required(&old, &new), changed);
+        assert_eq!(Runtime::detect_config_changes(&old, &new), changed);
     }
 
     #[test]
@@ -3265,102 +2770,5 @@ mod tests {
 
         assert!(result.success);
         assert_eq!(result.changes.len(), 2);
-    }
-}
-
-/// Builds a route pattern from a seed-file JSON row. Honours `blocked` and
-/// `priority` like the API sync path.
-///
-/// ## NIST 800-53 Rev5: SI-10, CM-6
-///
-/// # Errors
-/// An unknown `pattern_type` (`uc_routing::DialPattern::from_kind`).
-fn seed_route_pattern(
-    rp: &serde_json::Value,
-) -> uc_routing::RoutingResult<uc_routing::RoutePattern> {
-    let id = rp.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-    let partition = rp
-        .get("partition_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    let pattern_value = rp.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-    let pattern_type = rp
-        .get("pattern_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("prefix");
-    let pattern = uc_routing::DialPattern::from_kind(pattern_type, pattern_value)?;
-    let mut route_pattern = uc_routing::RoutePattern::new(id, pattern, partition);
-    if let Some(desc) = rp.get("description").and_then(|v| v.as_str()) {
-        route_pattern = route_pattern.with_description(desc);
-    }
-    if let Some(rg) = rp.get("route_group_id").and_then(|v| v.as_str())
-        && !rg.is_empty()
-    {
-        route_pattern = route_pattern.with_route_group(rg);
-    }
-    if let Some(rl) = rp.get("route_list_id").and_then(|v| v.as_str())
-        && !rl.is_empty()
-    {
-        route_pattern = route_pattern.with_route_list(rl);
-    }
-    if let Some(p) = rp
-        .get("priority")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|p| u32::try_from(p).ok())
-    {
-        route_pattern = route_pattern.with_priority(p);
-    }
-    if rp
-        .get("blocked")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        route_pattern = route_pattern.with_block(true);
-    }
-    Ok(route_pattern)
-}
-
-#[cfg(test)]
-mod seed_route_pattern_tests {
-    use super::seed_route_pattern;
-    use serde_json::json;
-
-    #[test]
-    fn unknown_pattern_type_is_rejected_not_prefix() {
-        let rp = json!({"id": "b", "partition_id": "p", "pattern": "1900",
-                        "pattern_type": "regex", "blocked": true});
-        assert!(seed_route_pattern(&rp).is_err());
-        let rp = json!({"id": "b", "partition_id": "p", "pattern": "1900", "blocked": true});
-        assert!(matches!(seed_route_pattern(&rp), Ok(ref p) if p.is_blocked()));
-    }
-}
-/// Maps the `ClusterManager::new` result to the runtime's cluster handle.
-///
-/// An enabled cluster that fails to initialise (e.g. unreadable peer key)
-/// aborts startup: running standalone would silently drop the configured
-/// peer authentication. A disabled cluster section falls back to standalone.
-///
-/// ## NIST 800-53 Rev5: CM-6 (Configuration Settings), SI-17 (Fail-Safe Procedures)
-#[cfg(feature = "cluster")]
-fn resolve_cluster_init<T>(
-    enabled: bool,
-    result: Result<T, crate::cluster::ClusterError>,
-) -> Result<Option<T>, RuntimeError> {
-    match result {
-        Ok(mgr) => {
-            info!("Cluster manager initialized successfully");
-            Ok(Some(mgr))
-        }
-        Err(e) if enabled => {
-            error!(event = "cluster.init_failed", error = %e, "Cluster initialization failed");
-            Err(RuntimeError::InitFailed {
-                component: "cluster".to_string(),
-                reason: e.to_string(),
-            })
-        }
-        Err(e) => {
-            warn!(error = %e, "Cluster disabled and initialization failed, running in standalone mode");
-            Ok(None)
-        }
     }
 }

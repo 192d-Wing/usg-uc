@@ -399,7 +399,7 @@ fn write_routes(n: &str) -> Vec<W> {
         v.push(w(
             "POST",
             format!("/api/v1/{path}"),
-            Some(json!({"id": id, "pattern": "9", "description": "qa"})),
+            Some(json!({"id": id, "pattern": "9", "partition_id": "pt", "description": "qa"})),
             entity,
             "create",
             s(&id),
@@ -407,7 +407,7 @@ fn write_routes(n: &str) -> Vec<W> {
         v.push(w(
             "PUT",
             format!("/api/v1/{path}/{id}"),
-            Some(json!({"id": id, "pattern": "9", "description": "qa2"})),
+            Some(json!({"id": id, "pattern": "9", "partition_id": "pt", "description": "qa2"})),
             entity,
             "update",
             s(&id),
@@ -738,4 +738,62 @@ async fn absent_delete_and_non_object_body_are_audited_failed() {
         assert_eq!(c.len(), 1, "{method} {uri}: {c:?}");
         assert_eq!(kv(&c[0].description, "reason"), ["invalid"]);
     }
+}
+
+/// A routing document the daemon would refuse is a 400 on create and on
+/// update, is audited as failed, and leaves the stored version alone. A valid
+/// one that the (unreachable) daemon did not get says `applied: false`.
+#[tokio::test]
+async fn malformed_routing_documents_are_refused_on_create_and_update() {
+    use serde_json::json;
+    let Some(pg) = pg().await else { return };
+    let n = nonce();
+    for (path, good, bad) in [
+        ("partitions", json!({"name": "a"}), json!({"id": 5})),
+        (
+            "css",
+            json!({"partitions": ["pt"]}),
+            json!({"partitions": "pt"}),
+        ),
+        (
+            "routepatterns",
+            json!({"partition_id": "pt", "pattern": "1900", "blocked": true}),
+            json!({"partition_id": "pt", "pattern": "1900", "blocked": "true"}),
+        ),
+        (
+            "routelists",
+            json!({"members": [{"route_group_id": "g"}]}),
+            json!({"members": {}}),
+        ),
+    ] {
+        let id = format!("bad-{path}-{n}");
+        let named = |mut doc: serde_json::Value| {
+            if doc.get("id").is_none() {
+                doc["id"] = json!(id);
+            }
+            doc
+        };
+        let (collection, item) = (format!("/api/v1/{path}"), format!("/api/v1/{path}/{id}"));
+        let cap = uc_audit::capture::start();
+        let (status, body) = send(&pg, "POST", &collection, Some(&named(bad.clone())), PEER).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "POST {path}: {body}");
+        let c = changes(&cap.events());
+        assert_eq!(c.len(), 1, "{path}: {c:?}");
+        assert_eq!(kv(&c[0].description, "outcome"), ["failed"], "{path}");
+
+        let (status, body) = send(&pg, "POST", &collection, Some(&named(good)), PEER).await;
+        assert_eq!(status, StatusCode::CREATED, "POST {path}: {body}");
+        if path == "routepatterns" {
+            assert_eq!(body["applied"], false, "{body}");
+        }
+        // The id of an update is the one in the path, so a partition has no
+        // other field that can be wrong.
+        if path != "partitions" {
+            let (status, body) = send(&pg, "PUT", &item, Some(&bad), PEER).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "PUT {path}: {body}");
+        }
+        send(&pg, "DELETE", &item, None, PEER).await;
+    }
+    let id = format!("bad-routepatterns-{n}");
+    assert!(pg.state.route_patterns.get(&id).await.is_err());
 }

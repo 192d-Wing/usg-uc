@@ -6,7 +6,7 @@
 //!
 //! The whole point of this service is to keep sbc-api out of the
 //! daemon's process — there's nothing here the daemon couldn't do
-//! itself. When `trunk_group_store` is unset (legacy single-pod /
+//! itself. When there are no stores (legacy single-pod /
 //! JSON-only deploys), every method returns `FailedPrecondition`: the
 //! sync contract doesn't make sense without a shared Postgres.
 
@@ -51,14 +51,16 @@ impl TrunkSyncService for TrunkSyncServiceImpl {
         let group_id = req.group_id;
         info!(group_id, "gRPC SyncTrunkGroup");
 
-        let store = self.state.trunk_group_store.as_ref().ok_or_else(|| {
+        let store = self.state.config_stores().ok_or_else(|| {
             Status::failed_precondition(
-                "TrunkSyncService requires Postgres (SBC_POSTGRES_URL unset)",
+                "TrunkSyncService requires Postgres (SBC_POSTGRES_URL unset or not reachable yet)",
             )
         })?;
 
-        match store.get(&group_id).await {
+        match store.trunk_groups.get(&group_id).await {
             Ok(group_json) => {
+                let group_json =
+                    crate::routing_policy::with_row_id("trunk_group", &group_id, group_json);
                 // NIST 800-53 Rev5: SC-5, CM-6 — invalid trunk caps are
                 // rejected (gRPC INVALID_ARGUMENT, HTTP 400 equivalent).
                 if let Err(e) =
@@ -97,7 +99,7 @@ impl TrunkSyncService for TrunkSyncServiceImpl {
         // Also clear from the SbcRouter for symmetry with the REST
         // delete handler — keeps both internal routers in step even
         // when only the SIP-stack sync was requested.
-        let in_sbc_router = if let Some(ref sbc) = self.state.sbc_router {
+        let in_sbc_router = if let Some(sbc) = self.state.sbc_router() {
             sbc.write().await.remove_route_group(&group_id);
             true
         } else {

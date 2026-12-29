@@ -9,6 +9,8 @@ use sqlx::Row;
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 
 use crate::error::{ConfigStoreError, ConfigStoreResult};
+#[cfg(feature = "test-support")]
+use crate::memory::{MemoryTable, MemoryTables};
 use crate::model::DirectoryNumber;
 use crate::schema;
 
@@ -16,6 +18,9 @@ use crate::schema;
 #[derive(Clone)]
 pub struct PostgresDirectoryNumberStore {
     pool: PgPool,
+    /// Rows of an in-memory store, used instead of `pool`.
+    #[cfg(feature = "test-support")]
+    memory: Option<MemoryTable>,
 }
 
 impl PostgresDirectoryNumberStore {
@@ -33,7 +38,7 @@ impl PostgresDirectoryNumberStore {
             .connect(database_url)
             .await?;
         schema::ensure_schema(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self::over(pool))
     }
 
     /// Construct from a pre-existing pool (lets multiple stores share one
@@ -43,7 +48,26 @@ impl PostgresDirectoryNumberStore {
     /// Returns `ConfigStoreError::Storage` if schema bootstrap fails.
     pub async fn from_pool(pool: PgPool) -> ConfigStoreResult<Self> {
         schema::ensure_schema(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self::over(pool))
+    }
+
+    const fn over(pool: PgPool) -> Self {
+        Self {
+            pool,
+            #[cfg(feature = "test-support")]
+            memory: None,
+        }
+    }
+
+    /// A store over `tables`, for tests. Its pool never connects.
+    ///
+    /// # Errors
+    /// Never in practice: the placeholder URL is constant.
+    #[cfg(feature = "test-support")]
+    pub fn in_memory(tables: &MemoryTables) -> ConfigStoreResult<Self> {
+        let mut store = Self::over(crate::memory::unused_pool()?);
+        store.memory = Some(MemoryTable::new(tables, "directory_numbers"));
+        Ok(store)
     }
 
     /// Expose the underlying pool so future stores in this crate (phones,
@@ -68,6 +92,10 @@ impl PostgresDirectoryNumberStore {
     pub async fn upsert(&self, dn: &DirectoryNumber, actor: &str) -> ConfigStoreResult<()> {
         // NIST 800-53 Rev5: SI-10 -- reject malformed fields before any write.
         crate::validate::validate_directory_number(dn)?;
+        #[cfg(feature = "test-support")]
+        if let Some(memory) = &self.memory {
+            return memory.upsert(&dn.did, dn.to_json()?);
+        }
         let extra_json = serde_json::to_value(&dn.extra)?;
         sqlx::query(
             "INSERT INTO directory_numbers (did, sip_user, partition, description, extra, updated_by)
@@ -103,6 +131,10 @@ impl PostgresDirectoryNumberStore {
     /// `actor` is the writer's principal; the row's `updated_by` becomes
     /// `local:<actor>` ([`crate::origin::local_updated_by`]).
     pub async fn delete(&self, did: &str, actor: &str) -> ConfigStoreResult<()> {
+        #[cfg(feature = "test-support")]
+        if let Some(memory) = &self.memory {
+            return memory.delete(did);
+        }
         let result = sqlx::query(
             "UPDATE directory_numbers
              SET deleted = TRUE, revision = 0, updated_by = $2, updated_at = NOW()
@@ -124,6 +156,10 @@ impl PostgresDirectoryNumberStore {
     /// Returns `ConfigStoreError::Storage` for DB errors or
     /// `ConfigStoreError::NotFound` if the DID isn't present.
     pub async fn get(&self, did: &str) -> ConfigStoreResult<DirectoryNumber> {
+        #[cfg(feature = "test-support")]
+        if let Some(memory) = &self.memory {
+            return Ok(DirectoryNumber::from_json(memory.get(did)?)?);
+        }
         let row = sqlx::query(
             "SELECT did, sip_user, partition, description, extra
              FROM directory_numbers WHERE did = $1 AND NOT deleted",
@@ -141,6 +177,14 @@ impl PostgresDirectoryNumberStore {
     /// # Errors
     /// Returns `ConfigStoreError::Storage` for DB errors.
     pub async fn list(&self) -> ConfigStoreResult<Vec<DirectoryNumber>> {
+        #[cfg(feature = "test-support")]
+        if let Some(memory) = &self.memory {
+            return memory
+                .list()?
+                .into_iter()
+                .map(|(_, data)| Ok(DirectoryNumber::from_json(data)?))
+                .collect();
+        }
         let rows = sqlx::query(
             "SELECT did, sip_user, partition, description, extra
              FROM directory_numbers WHERE NOT deleted ORDER BY did",

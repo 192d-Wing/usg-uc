@@ -397,6 +397,59 @@ async fn sync_upload_audits_each_change_as_site_actor() {
     assert!(changes(&cap.events()).is_empty());
 }
 
+/// A routing row the SBC would refuse is stored, audited as failed and
+/// named in the answer; the changes after it go on.
+#[tokio::test]
+async fn sync_upload_stores_and_reports_a_bad_routing_row() {
+    let Ok(admin) = std::env::var("CENTRAL_STORE_TEST_DSN") else {
+        return;
+    };
+    let app = app(&admin, "cca_upload_bad_route").await;
+    let row = |id: &str, blocked: Value| {
+        json!({"table": "sbc_route_patterns", "id": id, "op": "upsert", "payload":
+            {"id": id, "partition_id": "pt", "pattern": "1900", "blocked": blocked}})
+    };
+    let upload = json!({"changes": [row("bad", json!("true")), row("good", json!(true))]});
+    let cap = uc_audit::capture::start();
+    let (status, body) = send_from(
+        &app,
+        "POST",
+        "/v1/sync/MUHJ/upload",
+        Some(&good_token("MUHJ")),
+        Some(upload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"], 2);
+    assert_eq!(body["invalid"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["invalid"][0]["id"], "bad");
+    let c = changes(&cap.events());
+    let outcomes: Vec<_> = c.iter().map(|r| kv(&r.description, "outcome")).collect();
+    assert_eq!(outcomes, [["failed"], ["ok"]]);
+}
+
+/// The operator route refuses such a row before it reaches the database.
+#[tokio::test]
+async fn a_bad_routing_row_is_refused_before_it_is_stored() {
+    let store = CentralConfigStore::unavailable().await.expect("store");
+    let app = app_with(store);
+    for (blocked, expected) in [
+        (json!("true"), StatusCode::BAD_REQUEST),
+        // A good one gets as far as the missing database.
+        (json!(true), StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
+        let (status, body) = send_from(
+            &app,
+            "POST",
+            "/v1/sites/MUHJ/routing/route_patterns",
+            Some(&admin_token()),
+            Some(json!({"id": "p", "partition_id": "pt", "pattern": "1900", "blocked": blocked})),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+    }
+}
+
 /// SR-40 (decision): a secret re-entry refusal (422) after authorization is
 /// audited as a failed change with actor, site and entity id, and no
 /// secret or body value reaches the record.

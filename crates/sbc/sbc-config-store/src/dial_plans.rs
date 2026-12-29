@@ -17,12 +17,17 @@ use sqlx::Row;
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 
 use crate::error::{ConfigStoreError, ConfigStoreResult};
+#[cfg(feature = "test-support")]
+use crate::memory::{MemoryTable, MemoryTables};
 use crate::schema;
 
 /// Pooled Postgres backend for dial plans.
 #[derive(Clone)]
 pub struct PostgresDialPlanStore {
     pool: PgPool,
+    /// Rows of an in-memory store, used instead of `pool`.
+    #[cfg(feature = "test-support")]
+    memory: Option<MemoryTable>,
 }
 
 impl PostgresDialPlanStore {
@@ -36,7 +41,7 @@ impl PostgresDialPlanStore {
             .connect(database_url)
             .await?;
         schema::ensure_schema(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self::over(pool))
     }
 
     /// Construct from an existing pool.
@@ -45,7 +50,26 @@ impl PostgresDialPlanStore {
     /// Returns `ConfigStoreError::Storage` on schema bootstrap failure.
     pub async fn from_pool(pool: PgPool) -> ConfigStoreResult<Self> {
         schema::ensure_schema(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self::over(pool))
+    }
+
+    const fn over(pool: PgPool) -> Self {
+        Self {
+            pool,
+            #[cfg(feature = "test-support")]
+            memory: None,
+        }
+    }
+
+    /// A store over `tables`, for tests. Its pool never connects.
+    ///
+    /// # Errors
+    /// Never in practice: the placeholder URL is constant.
+    #[cfg(feature = "test-support")]
+    pub fn in_memory(tables: &MemoryTables) -> ConfigStoreResult<Self> {
+        let mut store = Self::over(crate::memory::unused_pool()?);
+        store.memory = Some(MemoryTable::new(tables, "dial_plans"));
+        Ok(store)
     }
 
     /// Expose the underlying pool for cross-store reuse.
@@ -66,6 +90,10 @@ impl PostgresDialPlanStore {
         data: &serde_json::Value,
         actor: &str,
     ) -> ConfigStoreResult<()> {
+        #[cfg(feature = "test-support")]
+        if let Some(memory) = &self.memory {
+            return memory.upsert(id, data.clone());
+        }
         sqlx::query(
             "INSERT INTO dial_plans (id, data, updated_by)
              VALUES ($1, $2, $3)
@@ -94,6 +122,10 @@ impl PostgresDialPlanStore {
     /// `actor` is the writer's principal; the row's `updated_by` becomes
     /// `local:<actor>` ([`crate::origin::local_updated_by`]).
     pub async fn delete(&self, id: &str, actor: &str) -> ConfigStoreResult<()> {
+        #[cfg(feature = "test-support")]
+        if let Some(memory) = &self.memory {
+            return memory.delete(id);
+        }
         let result = sqlx::query(
             "UPDATE dial_plans
              SET deleted = TRUE, revision = 0, updated_by = $2, updated_at = NOW()
@@ -114,6 +146,10 @@ impl PostgresDialPlanStore {
     /// # Errors
     /// Returns `ConfigStoreError::NotFound` if absent.
     pub async fn get(&self, id: &str) -> ConfigStoreResult<serde_json::Value> {
+        #[cfg(feature = "test-support")]
+        if let Some(memory) = &self.memory {
+            return memory.get(id);
+        }
         let row = sqlx::query("SELECT data FROM dial_plans WHERE id = $1 AND NOT deleted")
             .bind(id)
             .fetch_optional(&self.pool)
@@ -129,12 +165,26 @@ impl PostgresDialPlanStore {
     /// # Errors
     /// Returns `ConfigStoreError::Storage` for DB errors.
     pub async fn list(&self) -> ConfigStoreResult<Vec<serde_json::Value>> {
-        let rows = sqlx::query("SELECT data FROM dial_plans WHERE NOT deleted ORDER BY id")
+        let rows = self.list_rows().await?;
+        Ok(rows.into_iter().map(|(_, data)| data).collect())
+    }
+
+    /// List every dial plan as `(id, body)`, ordered by ID. The id is the
+    /// row's key, which a malformed body may lack.
+    ///
+    /// # Errors
+    /// Returns `ConfigStoreError::Storage` for DB errors.
+    pub async fn list_rows(&self) -> ConfigStoreResult<Vec<(String, serde_json::Value)>> {
+        #[cfg(feature = "test-support")]
+        if let Some(memory) = &self.memory {
+            return memory.list();
+        }
+        let rows = sqlx::query("SELECT id, data FROM dial_plans WHERE NOT deleted ORDER BY id")
             .fetch_all(&self.pool)
             .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            out.push(Self::row_to_data(row)?);
+            out.push((row.try_get("id")?, Self::row_to_data(row)?));
         }
         Ok(out)
     }

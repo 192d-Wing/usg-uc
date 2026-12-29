@@ -222,8 +222,10 @@ GET /v1/sync/{site_code}/snapshot
 
 POST /v1/sync/{site_code}/upload          # DDIL reconcile (local → central)
     body: { "changes": [ {table, id, op, payload?}… ] }
-    → { "epoch": 4015, "applied": 3 }
-        adopts edits the site made while partitioned; local wins
+    → { "epoch": 4015, "applied": 3, "invalid": [ {table, id, error}… ] }
+        adopts edits the site made while partitioned; local wins.
+        `invalid` lists routing rows that were stored although the SBC
+        refuses them, or whose document names another id (POA&M-537)
 ```
 
 The three reads return HTTP 200; the delta outcomes carry a `kind`-tagged
@@ -349,9 +351,10 @@ epoch), which the journal handles naturally and lets you do staged rollout
 - Validation moved central: trunk-group and dial-plan payloads are parsed
   against the typed `sbc-config` schemas (`TrunkGroupConfig`,
   `DialPlanConfig`) before commit — the JSONB pass-through finally gets
-  enforcement at one choke point. (The four SBC routing entities are JSON
-  pass-through with no typed schema — same as the per-site api-server — so
-  their routes require only an `id`.)
+  enforcement at one choke point. The four SBC routing entities are checked
+  with the validator the daemon uses (`sbc_config_store::route_policy`):
+  400, and nothing is stored, for a document the SBC would refuse. Only the
+  site upload (§5.1) stores such a row and reports it.
 - **Done:** the `usg-sbc-dashboard` SPA now manages config through the
   central API (site-scoped, with a site selector); runtime views
   (registrations, CDRs, system, users) stay on the per-site `sbc-api`. The

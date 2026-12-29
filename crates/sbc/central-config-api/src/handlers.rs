@@ -208,6 +208,12 @@ async fn sync_snapshot(
 /// them in order — local wins — and they become central-origin, flowing
 /// back to the site (now converged) and onward to the fleet. Returns the
 /// resulting epoch.
+///
+/// A routing row the SBC would refuse is stored all the same, since it is
+/// what the site has, and refusing it would hold up every change after it.
+/// It is audited as failed and listed under `invalid` in the answer
+/// (NIST 800-53 Rev5: SI-10, SI-11).
+// POAM: POA&M-537 (SI-10) routing rows the SBC refuses are stored; accepted risk.
 async fn sync_upload(
     State(state): State<Arc<AppState>>,
     Path(site_code): Path<String>,
@@ -227,7 +233,9 @@ async fn sync_upload(
         source_ip: Some(crate::auth::peer_ip()),
     };
     let mut last_epoch = None;
+    let mut invalid = Vec::new();
     for change in &batch.changes {
+        let problem = upload_problem(change);
         let result = state
             .store
             .apply_change(
@@ -239,9 +247,16 @@ async fn sync_upload(
                 &actor,
             )
             .await;
-        audit_upload_change(&audit_actor, &site_code, change, &result);
+        audit_upload_change(&audit_actor, &site_code, change, &result, problem.is_some());
         match result {
-            Ok(epoch) => last_epoch = Some(epoch),
+            Ok(epoch) => {
+                last_epoch = Some(epoch);
+                invalid.extend(
+                    problem.map(
+                        |e| json!({"table": change.table.name(), "id": change.id, "error": e}),
+                    ),
+                );
+            }
             // A delete of an already-absent row is fine during reconcile
             // (idempotent re-upload); keep going.
             Err(CentralError::NotFound) => {}
@@ -255,11 +270,33 @@ async fn sync_upload(
             Err(e) => return store_error(&site_code, "upload", &e),
         },
     };
-    Json(json!({ "epoch": epoch, "applied": batch.changes.len() })).into_response()
+    Json(json!({ "epoch": epoch, "applied": batch.changes.len(), "invalid": invalid }))
+        .into_response()
+}
+
+/// What is wrong with the routing row of an uploaded change: why the SBC
+/// would refuse it, or `id differs`, when its document names another id. The
+/// SBC then uses the id of the row and logs a warning. `None` for a usable row,
+/// a delete, or a table without such a check.
+///
+/// ## NIST 800-53 Rev5: SI-10 (Information Input Validation), CM-6
+fn upload_problem(change: &central_config_store::UploadChange) -> Option<String> {
+    if change.op == central_config_store::ChangeOp::Delete {
+        return None;
+    }
+    // Without a payload the store itself refuses the change.
+    let body = change.payload.as_ref()?;
+    let kind = routing_kind(change.table)?;
+    if let Err(e) = sbc_config_store::route_policy::validate(kind, body) {
+        return Some(e.to_string());
+    }
+    let same_id = body.get("id").and_then(Value::as_str) == Some(change.id.as_str());
+    (!same_id).then(|| "id differs from the id of the row".to_string())
 }
 
 /// One `ConfigurationChange` per uploaded change, attributed to the site's
-/// service account.
+/// service account. A row that was stored although it is `invalid` is
+/// recorded as failed.
 ///
 /// ## NIST 800-53 Rev5: AU-2, AU-3, AU-12, CM-3
 fn audit_upload_change(
@@ -267,6 +304,7 @@ fn audit_upload_change(
     site: &str,
     change: &central_config_store::UploadChange,
     result: &Result<i64, CentralError>,
+    invalid: bool,
 ) {
     use sbc_http_util::mgmt_audit::{Op, Outcome, config_change_detail};
     let op = match change.op {
@@ -274,6 +312,7 @@ fn audit_upload_change(
         central_config_store::ChangeOp::Delete => Op::Delete,
     };
     let outcome = match result {
+        Ok(_) if invalid => Outcome::Failed("invalid"),
         Ok(_) => Outcome::Ok,
         Err(e) => Outcome::Failed(central_reason(e)),
     };
@@ -1063,6 +1102,34 @@ fn routing_table(kind: &str) -> Option<ConfigTable> {
     }
 }
 
+/// The kind of routing document a table holds, if any.
+const fn routing_kind(
+    table: ConfigTable,
+) -> Option<sbc_config_store::route_policy::RoutePolicyKind> {
+    use sbc_config_store::route_policy::RoutePolicyKind;
+    match table {
+        ConfigTable::SbcPartitions => Some(RoutePolicyKind::Partition),
+        ConfigTable::SbcCallingSearchSpaces => Some(RoutePolicyKind::CallingSearchSpace),
+        ConfigTable::SbcRoutePatterns => Some(RoutePolicyKind::RoutePattern),
+        ConfigTable::SbcRouteLists => Some(RoutePolicyKind::RouteList),
+        ConfigTable::Phones
+        | ConfigTable::DirectoryNumbers
+        | ConfigTable::TrunkGroups
+        | ConfigTable::DialPlans
+        | ConfigTable::SiteTelephonyConfig => None,
+    }
+}
+
+/// 400 for a routing document the SBC daemon would refuse. Same rules as the
+/// daemon and the site API ([`sbc_config_store::route_policy`]).
+///
+/// ## NIST 800-53 Rev5: SI-10 (Information Input Validation), CM-6
+fn routing_rejection(table: ConfigTable, body: &Value) -> Option<Response> {
+    sbc_config_store::route_policy::validate(routing_kind(table)?, body)
+        .err()
+        .map(|e| bad_request(e.to_string()))
+}
+
 /// `POST /v1/sites/{site}/routing/{kind}` — upsert an SBC routing entity
 /// (body is the entity JSON; must carry an `id`).
 async fn upsert_routing(
@@ -1086,6 +1153,9 @@ async fn upsert_routing(
         return bad_request("routing entity id is required");
     };
     crate::write_audit::target(id);
+    if let Some(refused) = routing_rejection(table, &body) {
+        return refused;
+    }
     match state
         .store
         .upsert_json(table, &site, id, &body, &actor)
@@ -1438,6 +1508,11 @@ mod tests {
             )
             .await
             .expect("seed phone");
+        app_with(store)
+    }
+
+    /// The router over `store`.
+    fn app_with(store: CentralConfigStore) -> Router {
         let jwks = Arc::new(JwksCache::with_static(test_key().jwks.clone()));
         let validator_for = |scope: &'static str| {
             Arc::new(
@@ -1761,6 +1836,17 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+        // A pattern the daemon would refuse is not stored.
+        let (s, b) = send_req(
+            &app,
+            "POST",
+            "/v1/sites/MUHJ/routing/route_patterns",
+            Some(&admin_tok),
+            Some(json!({"id": "p", "partition_id": "internal", "pattern": "9", "blocked": "true"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(b["detail"], "blocked must be true or false");
         let (s, _) = send_req(
             &app,
             "DELETE",
@@ -2390,5 +2476,79 @@ mod trunk_policy_tests {
             changes[0].description,
             "site=SITE trunk_group=g require_tls=true->false trunk_protocols=[t:tls->-] outcome=success"
         );
+    }
+}
+#[cfg(test)]
+mod routing_rejection_tests {
+    use super::*;
+
+    /// The rules are tested in `sbc_config_store::route_policy`; this is
+    /// the mapping of tables to them, without a database.
+    #[test]
+    fn routing_documents_are_checked_by_their_table() {
+        for (table, bad) in [
+            (ConfigTable::SbcPartitions, json!({"id": ""})),
+            (
+                ConfigTable::SbcCallingSearchSpaces,
+                json!({"id": "c", "partitions": "pt"}),
+            ),
+            (
+                ConfigTable::SbcRoutePatterns,
+                json!({"id": "p", "partition_id": "pt", "pattern": ""}),
+            ),
+            (
+                ConfigTable::SbcRouteLists,
+                json!({"id": "l", "members": {}}),
+            ),
+        ] {
+            let refused = routing_rejection(table, &bad).map(|r| r.status());
+            assert_eq!(refused, Some(StatusCode::BAD_REQUEST), "{}", table.name());
+            // Other tables have their own checks.
+            assert!(routing_rejection(ConfigTable::TrunkGroups, &bad).is_none());
+        }
+        let good = json!({"id": "p", "partition_id": "pt", "pattern": "9", "blocked": true});
+        assert!(routing_rejection(ConfigTable::SbcRoutePatterns, &good).is_none());
+    }
+
+    fn upload(
+        id: &str,
+        op: central_config_store::ChangeOp,
+        body: Value,
+    ) -> central_config_store::UploadChange {
+        central_config_store::UploadChange {
+            table: ConfigTable::SbcRoutePatterns,
+            id: id.to_string(),
+            op,
+            payload: Some(body),
+            origin_actor: None,
+        }
+    }
+
+    /// An uploaded row the SBC would refuse, or one stored under another id
+    /// than its own, is named and audited as failed although it is stored.
+    #[test]
+    fn a_bad_uploaded_routing_row_is_found_and_audited_as_failed() {
+        use central_config_store::ChangeOp::{Delete, Upsert};
+        let row = |id: &str, blocked: Value| json!({"id": id, "partition_id": "pt", "pattern": "1900", "blocked": blocked});
+        let actor = sbc_http_util::mgmt_audit::Actor {
+            id: "site:test".to_string(),
+            issuer: None,
+            display: None,
+            source_ip: None,
+        };
+        for (change, bad) in [
+            (upload("p", Upsert, row("p", json!(true))), false),
+            (upload("p", Upsert, row("p", json!("true"))), true),
+            (upload("p", Upsert, row("q", json!(true))), true),
+            (upload("p", Delete, row("p", json!("true"))), false),
+        ] {
+            let problem = upload_problem(&change);
+            assert_eq!(problem.is_some(), bad, "{change:?}");
+            let capture = uc_audit::capture::start();
+            audit_upload_change(&actor, "SITE", &change, &Ok(1), bad);
+            let record = format!("{:?}", capture.events());
+            assert_eq!(record.contains("outcome=failed"), bad, "{record}");
+            assert_eq!(record.contains("reason=invalid"), bad, "{record}");
+        }
     }
 }

@@ -87,7 +87,7 @@ async fn qa_source_admission_flood_is_aggregated() {
 
 /// A bearer-only stack (RFC 8898). No token is ever validated in this
 /// test, so the JWKS URL is never fetched.
-fn bearer_stack() -> SipStack {
+pub fn bearer_stack() -> SipStack {
     let issuer = "https://idp.example.test";
     // reqwest has no default crypto provider (SR-16): CNSA preconfigured TLS.
     let tls = uc_transport::https_client::create_https_client_config(

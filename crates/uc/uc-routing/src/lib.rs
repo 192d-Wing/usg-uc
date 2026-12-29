@@ -55,7 +55,10 @@ pub use partition::Partition;
 pub use route_list::{RouteList, RouteListMember};
 pub use route_pattern::RoutePattern;
 pub use router::{CallRouteContext, Router, RouterConfig, RoutingDecision, TlsPolicyCounters};
-pub use sbc_router::{SbcRouteOutcome, SbcRouter, SbcRoutingResult};
+pub use sbc_router::{
+    DefaultCssState, EmergencyRouteOutcome, PatternUpdate, SbcRouteOutcome, SbcRouter,
+    SbcRouterStats, SbcRoutingResult,
+};
 pub use trunk::{
     Admission, SelectionStrategy, Trunk, TrunkConfig, TrunkGroup, TrunkOutcome, TrunkProtocol,
     TrunkState, default_emergency_reserve,

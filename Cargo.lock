@@ -6351,6 +6351,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uc-phone-mgmt",
+ "uc-routing",
  "uuid",
 ]
 
@@ -6392,6 +6393,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "nix 0.31.3",
+ "proptest",
  "prost",
  "prost-types",
  "proto-b2bua",
@@ -8798,6 +8800,7 @@ dependencies = [
 name = "uc-routing"
 version = "0.11.0"
 dependencies = [
+ "criterion",
  "regex",
  "serde",
  "uc-types",

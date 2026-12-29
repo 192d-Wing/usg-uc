@@ -61,16 +61,27 @@ mod args;
 mod cdr;
 #[cfg(feature = "cluster")]
 mod cluster;
+mod config_stores;
 mod conn_limit;
 mod digest_credentials;
 mod digest_throttle;
+#[cfg(all(test, feature = "grpc"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests"
+)]
+mod e2e_tests;
 mod fd_limit;
 mod flow;
 mod flows;
 #[cfg(feature = "grpc")]
 mod grpc_server;
 mod recording;
+mod routing_policy;
 mod runtime;
+mod saved_config;
 mod sdp_dtls;
 mod server;
 mod shutdown;

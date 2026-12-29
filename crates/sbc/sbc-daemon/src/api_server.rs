@@ -53,6 +53,7 @@ use uc_types::protocol::CnsaCurve;
 
 use crate::server::ServerStats;
 use crate::shutdown::ShutdownSignal;
+use crate::sip_stack::SavedTable;
 
 /// Token read once from `SBC_API_TOKEN` at startup. When set, API data
 /// endpoints require `Authorization: Bearer <token>`. Health probes are
@@ -343,8 +344,6 @@ pub struct AppState {
     pub flows: Option<Arc<crate::flows::FlowTable>>,
     /// Phone provisioning server.
     pub provisioning: Option<Arc<uc_phone_mgmt::provisioning::ProvisioningServer>>,
-    /// SBC router for CSS/partition-based routing.
-    pub sbc_router: Option<Arc<tokio::sync::RwLock<uc_routing::SbcRouter>>>,
     /// Trunk health monitor. `None` when trunk services run externally
     /// in the sbc-trunk-agent pod (`SBC_TRUNK_SERVICES=external`).
     pub trunk_monitor: Option<Arc<crate::trunk_monitor::TrunkMonitor>>,
@@ -360,39 +359,15 @@ pub struct AppState {
     pub zone_registry: Option<Arc<crate::zone::ResolvedZoneRegistry>>,
     /// In-memory store for management objects (phones, directory numbers, etc.).
     pub mem_store: Arc<tokio::sync::RwLock<MemStore>>,
-    /// Postgres-backed directory-number store. When `Some`, DID handlers
-    /// read/write Postgres instead of the JSON-on-disk `MemStore` path.
-    /// Set at startup based on `config.storage.postgres`; `None` preserves
-    /// the legacy single-pod JSON behavior.
-    pub directory_store: Option<Arc<sbc_config_store::PostgresDirectoryNumberStore>>,
-    /// Postgres-backed phone store. Same on/off semantics as
-    /// `directory_store`; both keyed off the single `SBC_POSTGRES_URL`
-    /// env var. When `Some`, phone CRUD and `serve_phone_config` query
-    /// Postgres; the MemStore phones map is bypassed.
-    pub phone_store: Option<Arc<sbc_config_store::PostgresPhoneStore>>,
-    /// Postgres-backed trunk-group store. When `Some`, trunk-group and
-    /// nested trunk CRUD persist to Postgres in addition to the existing
-    /// `sip_stack`/`sbc_router` synchronization (which is unchanged —
-    /// persistence and SIP-stack wiring are separate concerns here).
-    pub trunk_group_store: Option<Arc<sbc_config_store::PostgresTrunkGroupStore>>,
-    /// Postgres-backed dial-plan store. Before this PR, dial plans lived
-    /// only in the `SbcRouter` and were lost on every daemon restart.
-    /// When `Some`, dial-plan writes persist and the startup loop replays
-    /// them into the router so SIP routing decisions survive restarts.
-    pub dial_plan_store: Option<Arc<sbc_config_store::PostgresDialPlanStore>>,
-    /// Postgres-backed SBC-routing stores (PR11). Pre-PR11 these lived
-    /// only in-memory inside `SbcRouter` — a daemon restart wiped them.
-    /// When `Some`, sbc-api owns the writes (and notifies via the gRPC
-    /// `SbcSyncService`) and the daemon's startup loop replays them
-    /// into the router so partition/CSS/route-pattern/route-list state
-    /// survives restarts.
-    pub partition_store: Option<Arc<sbc_config_store::PostgresPartitionStore>>,
-    /// See [`Self::partition_store`].
-    pub css_store: Option<Arc<sbc_config_store::PostgresCallingSearchSpaceStore>>,
-    /// See [`Self::partition_store`].
-    pub route_pattern_store: Option<Arc<sbc_config_store::PostgresRoutePatternStore>>,
-    /// See [`Self::partition_store`].
-    pub route_list_store: Option<Arc<sbc_config_store::PostgresRouteListStore>>,
+    /// Database stores of the saved configuration, set once they are open:
+    /// at start, or by a retry when the database comes up later. Empty
+    /// without a database: the sync services then answer
+    /// `FailedPrecondition`, and trunk lookups use `mem_store`.
+    config_stores: std::sync::OnceLock<crate::config_stores::ConfigStores>,
+    /// Load state of the routing policy (partitions, CSSs, route lists,
+    /// route patterns). sbc-api owns the writes and notifies via the gRPC
+    /// `SbcSyncService`.
+    pub routing_policy: crate::routing_policy::RoutingPolicy,
     /// TLS acceptor for certificate hot-reload (if TLS is enabled).
     pub tls_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
     /// Cluster health check function (when cluster feature is enabled).
@@ -453,7 +428,15 @@ pub const ROUTING_METRICS: &[(&str, &str)] = &[
     ),
     (
         "sbc_route_pattern_rejected_total",
-        "Route patterns rejected for an unknown pattern_type (seed or sync)",
+        "Route patterns rejected as malformed (seed, load or sync)",
+    ),
+    (
+        "sbc_route_css_unresolved_total",
+        "Calls to trunks whose CSS, or the default CSS, does not exist",
+    ),
+    (
+        "sbc_register_emergency_refused_total",
+        "REGISTERs refused with 403 because the AOR is an emergency number",
     ),
     // NIST 800-53 Rev5: SI-4, AU-6 - POA&M-156 fail-closed counters.
     (
@@ -664,7 +647,10 @@ fn register_daemon_metrics(metrics: &mut MetricRegistry) {
         METRIC_EMERGENCY_ADMISSIONS,
         "Emergency INVITEs admitted through the emergency bypass (47 CFR 9.16)",
     );
-    for &(name, help) in ROUTING_METRICS {
+    for &(name, help) in ROUTING_METRICS
+        .iter()
+        .chain(&crate::routing_policy::POLICY_METRICS)
+    {
         metrics.register_gauge(name, help);
     }
     // NIST 800-53 Rev5: SI-4, AU-5 - POA&M-236/252 signaling audit counters.
@@ -895,6 +881,8 @@ impl AppState {
                 load(&c.user_limiter_overflow),
                 load(&c.user_limiter_emergency_bypass),
                 load(&crate::sip_stack::ROUTE_PATTERN_REJECTED),
+                load(&c.route_css_unresolved),
+                load(&c.register_emergency_refused),
                 load(&c.topology_hiding_failures),
                 load(&c.header_manipulation_failures),
                 load(&c.late_2xx_teardowns),
@@ -907,6 +895,7 @@ impl AppState {
                     g.set(as_gauge(v));
                 }
             }
+            self.refresh_policy_gauges();
             for (name, v) in stack.signaling_audit().metric_values() {
                 if let Some(g) = self.metrics.gauge(name) {
                     g.set(as_gauge(v));
@@ -1056,6 +1045,21 @@ impl AppState {
         }
     }
 
+    /// Sets the gauges of the routing policy.
+    ///
+    /// ## NIST 800-53 Rev5: SI-4 (System Monitoring), CM-6
+    fn refresh_policy_gauges(&self) {
+        let values = crate::routing_policy::metric_values(self);
+        for ((name, _), value) in crate::routing_policy::POLICY_METRICS
+            .iter()
+            .zip(values.into_iter().flatten())
+        {
+            if let Some(gauge) = self.metrics.gauge(name) {
+                gauge.set(i64::try_from(value).unwrap_or(i64::MAX));
+            }
+        }
+    }
+
     /// Creates new application state.
     pub fn new(mut metrics: MetricRegistry, stats: Arc<ServerStats>) -> Self {
         register_daemon_metrics(&mut metrics);
@@ -1068,16 +1072,9 @@ impl AppState {
             sip_stack: None,
             flows: None,
             provisioning: None,
-            sbc_router: None,
             mem_store: Arc::new(tokio::sync::RwLock::new(MemStore::default())),
-            directory_store: None,
-            phone_store: None,
-            trunk_group_store: None,
-            dial_plan_store: None,
-            partition_store: None,
-            css_store: None,
-            route_pattern_store: None,
-            route_list_store: None,
+            config_stores: std::sync::OnceLock::new(),
+            routing_policy: crate::routing_policy::RoutingPolicy::default(),
             trunk_monitor: None,
             trunk_registrar: None,
             remote_trunk_status: Arc::new(tokio::sync::RwLock::new(RemoteTrunkStatus::default())),
@@ -1086,6 +1083,26 @@ impl AppState {
             #[cfg(feature = "cluster")]
             cluster_health_fn: None,
         }
+    }
+
+    /// The database stores, when a database is configured and was reached.
+    pub fn config_stores(&self) -> Option<&crate::config_stores::ConfigStores> {
+        self.config_stores.get()
+    }
+
+    /// Sets the database stores. The first call wins; there is one database.
+    pub fn set_config_stores(&self, stores: crate::config_stores::ConfigStores) {
+        if self.config_stores.set(stores).is_err() {
+            tracing::debug!("The configuration stores were already set");
+        }
+    }
+
+    /// The router calls are routed by: the SIP stack's own. There is no
+    /// second one, so what is written here is what is enforced.
+    ///
+    /// ## NIST 800-53 Rev5: AC-3, CM-6
+    pub fn sbc_router(&self) -> Option<&Arc<tokio::sync::RwLock<uc_routing::SbcRouter>>> {
+        self.sip_stack.as_ref().map(|stack| stack.sbc_router())
     }
 
     /// Sets the cluster health check function.
@@ -1763,6 +1780,22 @@ pub fn start_trunk_services(state: &Arc<AppState>, trunk: &serde_json::Value) {
     }
 }
 
+/// Stops what [`start_trunk_services`] started for the trunks of `group`.
+pub async fn stop_trunk_services(state: &AppState, group: &serde_json::Value) {
+    let trunks = group.get("trunks").and_then(serde_json::Value::as_array);
+    for trunk in trunks.into_iter().flatten() {
+        let Some(id) = trunk.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if let Some(ref monitor) = state.trunk_monitor {
+            monitor.stop_trunk(id).await;
+        }
+        if let Some(ref registrar) = state.trunk_registrar {
+            registrar.stop_trunk(id).await;
+        }
+    }
+}
+
 /// Port of a trunk JSON body: the `port` field, else the transport's
 /// default (5061 for TLS, 5060 otherwise; RFC 3261 §19.1.2). `None` for an
 /// unknown protocol or a port outside `1..=65535` (never truncated).
@@ -1942,10 +1975,102 @@ pub async fn sync_trunk_group_to_router(
         .await
 }
 
+/// [`sync_trunk_group_to_router`] for a group read by a load of the saved
+/// configuration: `Ok(false)`, and nothing is installed, when a sync has
+/// changed or removed the group since the read, or it has no id. `hosts`
+/// holds the addresses of its trunks ([`resolve_saved_hosts`]).
+pub async fn load_trunk_group_to_router(
+    state: &Arc<AppState>,
+    group_json: &serde_json::Value,
+    hosts: &ResolvedHosts,
+) -> Result<bool, String> {
+    let hosts = hosts.clone();
+    let resolve = move |host: &str| hosts.0.get(host).cloned().unwrap_or_default();
+    put_trunk_group(state, group_json, resolve, TrunkChange::Load).await
+}
+
+/// Longest time for the names of all trunk hosts of one load.
+pub const RESOLVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Names looked up at the same time. A lookup occupies a thread, and one
+/// that was given up runs on until the system resolver ends it.
+const RESOLVE_AT_ONCE: usize = 16;
+
+/// Addresses by host name.
+#[derive(Clone, Default)]
+pub struct ResolvedHosts(Arc<std::collections::HashMap<String, Vec<std::net::IpAddr>>>);
+
+/// Looks up the trunk hosts of all `groups`, several at once and within
+/// `limit` in total, so that a dead name server does not hold up the start.
+/// A host without an answer by then counts as one without an address: calls
+/// from it are not taken as from its trunk.
+///
+/// ## NIST 800-53 Rev5: SC-5
+pub async fn resolve_saved_hosts<R>(
+    groups: &[serde_json::Value],
+    limit: std::time::Duration,
+    resolve: R,
+) -> ResolvedHosts
+where
+    R: Fn(&str) -> Vec<std::net::IpAddr> + Clone + Send + 'static,
+{
+    let mut waiting: std::collections::BTreeSet<String> = groups
+        .iter()
+        .flat_map(trunk_source_hosts)
+        .map(|(host, _)| host)
+        .collect();
+    let mut resolved = std::collections::HashMap::new();
+    // An address needs no lookup, so it does not wait for one either.
+    waiting.retain(|host| {
+        let address = host.parse::<std::net::IpAddr>().ok();
+        if let Some(ip) = address {
+            resolved.insert(host.clone(), vec![ip.to_canonical()]);
+        }
+        address.is_none()
+    });
+    let permits = Arc::new(tokio::sync::Semaphore::new(RESOLVE_AT_ONCE));
+    let mut lookups = tokio::task::JoinSet::new();
+    for host in waiting.iter().cloned() {
+        let (permits, resolve) = (Arc::clone(&permits), resolve.clone());
+        lookups.spawn(async move {
+            let permit = permits.acquire_owned().await.ok()?;
+            let lookup = tokio::task::spawn_blocking(move || {
+                let addresses = resolve(&host);
+                drop(permit);
+                (host, addresses)
+            });
+            lookup.await.ok()
+        });
+    }
+    let collect = async {
+        while let Some(lookup) = lookups.join_next().await {
+            if let Ok(Some((host, addresses))) = lookup {
+                waiting.remove(&host);
+                resolved.insert(host, addresses);
+            }
+        }
+    };
+    let in_time = tokio::time::timeout(limit, collect).await.is_ok();
+    // Also a lookup that ended without an answer, not only one cut off.
+    if !waiting.is_empty() {
+        tracing::error!(
+            hosts = ?waiting,
+            in_time,
+            "Trunk hosts could not be looked up; calls from them are refused until their trunk group is saved again or the daemon is restarted"
+        );
+    }
+    ResolvedHosts(Arc::new(resolved))
+}
+
+/// Who changes a trunk group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrunkChange {
+    /// An administrator's change: it is newer than a load in progress.
+    Sync,
+    /// A load, which leaves alone what a sync has changed meanwhile.
+    Load,
+}
+
 /// [`sync_trunk_group_to_router`] with the trunk name resolver given.
-/// Resolution finishes before the trunk-sync guard and any trunk map lock
-/// is taken, so a slow resolver stalls only this sync (SR-24; NIST 800-53
-/// Rev5: SC-5).
 async fn sync_trunk_group_to_router_with<R>(
     state: &Arc<AppState>,
     group_json: &serde_json::Value,
@@ -1954,14 +2079,53 @@ async fn sync_trunk_group_to_router_with<R>(
 where
     R: Fn(&str) -> Vec<std::net::IpAddr> + Send + 'static,
 {
+    put_trunk_group(state, group_json, resolve, TrunkChange::Sync)
+        .await
+        .map(drop)
+}
+
+/// The hosts calls from the group come from. Each host is a source only over
+/// its trunk's protocol (NIST 800-53 Rev5: AC-3, SC-7); the port only
+/// filters out the same invalid trunks the router skips.
+fn trunk_source_hosts(
+    group_json: &serde_json::Value,
+) -> Vec<(String, uc_types::address::TransportType)> {
+    group_json
+        .get("trunks")
+        .and_then(|v| v.as_array())
+        .map_or_default(|trunks| {
+            trunks
+                .iter()
+                .filter_map(|t| {
+                    let h = t.get("host").and_then(|v| v.as_str())?;
+                    trunk_json_port(t)?;
+                    Some((h.to_string(), trunk_json_source_transport(t)?))
+                })
+                .collect()
+        })
+}
+
+/// Installs a trunk group. Returns whether it was installed.
+/// Resolution finishes before the trunk-sync guard and any trunk map lock
+/// is taken, so a slow resolver stalls only this sync (SR-24; NIST 800-53
+/// Rev5: SC-5).
+async fn put_trunk_group<R>(
+    state: &Arc<AppState>,
+    group_json: &serde_json::Value,
+    resolve: R,
+    change: TrunkChange,
+) -> Result<bool, String>
+where
+    R: Fn(&str) -> Vec<std::net::IpAddr> + Send + 'static,
+{
     let Some(ref sip_stack) = state.sip_stack else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(group) = trunk_group_from_json_admitted(group_json, |id, raw| {
         sip_stack.api_trunk_max_calls(id, raw)
     })?
     else {
-        return Ok(());
+        return Ok(false);
     };
     let id = group.id().to_string();
     let id = id.as_str();
@@ -1974,24 +2138,9 @@ where
         );
     }
 
-    // Register inbound trunk mapping (source IP and transport → trunk
-    // group + CSS). Each host is a source only over its trunk's protocol
-    // (NIST 800-53 Rev5: AC-3, SC-7); the port only filters out the same
-    // invalid trunks the router skips.
+    // Inbound trunk mapping: source IP and transport → trunk group + CSS.
     let css_id = group_json.get("css_id").and_then(|v| v.as_str());
-    let hosts: Vec<(String, uc_types::address::TransportType)> = group_json
-        .get("trunks")
-        .and_then(|v| v.as_array())
-        .map_or_default(|trunks| {
-            trunks
-                .iter()
-                .filter_map(|t| {
-                    let h = t.get("host").and_then(|v| v.as_str())?;
-                    trunk_json_port(t)?;
-                    Some((h.to_string(), trunk_json_source_transport(t)?))
-                })
-                .collect()
-        });
+    let hosts = trunk_source_hosts(group_json);
     // Names are resolved before the trunk-sync guard is taken.
     let sources = crate::sip_stack::SipStack::resolve_trunk_sources_with(&hosts, resolve).await;
 
@@ -2005,6 +2154,12 @@ where
     // is re-applied until the next sync or restart). Fix: re-read the
     // store under the guard in grpc_server.
     let sync = sip_stack.trunk_sync_guard().await;
+    let window = sip_stack.sync_window();
+    match change {
+        TrunkChange::Sync => window.note(SavedTable::TrunkGroups, id),
+        TrunkChange::Load if window.is_noted(SavedTable::TrunkGroups, id) => return Ok(false),
+        TrunkChange::Load => {}
+    }
     sip_stack.add_trunk_group_to_router(group).await;
     sip_stack
         .register_inbound_trunk_sources(id, css_id, &sources)
@@ -2037,7 +2192,7 @@ where
     drop(sync);
 
     tracing::info!(trunk_group = id, css = ?css_id, "Synced trunk group to SIP stack router");
-    Ok(())
+    Ok(true)
 }
 
 /// Builds a router `DialPlan` from the JSON entries of an API dial plan.
@@ -2084,6 +2239,13 @@ fn dial_plan_from_entries(plan_id: &str, entries: &[serde_json::Value]) -> uc_ro
     plan
 }
 
+/// The router's dial plan for a saved one; `None` without id or entries.
+pub fn dial_plan_from_json(doc: &serde_json::Value) -> Option<uc_routing::DialPlan> {
+    let id = doc.get("id").and_then(|v| v.as_str())?;
+    let entries = doc.get("entries").and_then(|v| v.as_array())?;
+    (!id.is_empty() && !entries.is_empty()).then(|| dial_plan_from_entries(id, entries))
+}
+
 /// Syncs a dial plan entry to the SipStack router.
 pub async fn sync_dial_plan_to_router(
     state: &Arc<AppState>,
@@ -2102,215 +2264,6 @@ pub async fn sync_dial_plan_to_router(
         entries = entries.len(),
         "Synced dial plan to SIP stack router"
     );
-}
-
-/// Apply a JSON partition body to the live `SbcRouter`. Used by both
-/// the boot-time replay (when `sbc_router` is `Some`) and the gRPC
-/// `SbcSyncService.SyncPartition` handler. Idempotent: `add_partition`
-/// upserts by ID.
-pub async fn apply_partition_to_router(state: &Arc<AppState>, body: &serde_json::Value) {
-    let Some(ref router) = state.sbc_router else {
-        return;
-    };
-    let Some(id) = body.get("id").and_then(|v| v.as_str()) else {
-        return;
-    };
-    if id.is_empty() {
-        return;
-    }
-    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-    let mut p = uc_routing::Partition::new(id, name);
-    if let Some(desc) = body.get("description").and_then(|v| v.as_str())
-        && !desc.is_empty()
-    {
-        p = p.with_description(desc);
-    }
-    router.write().await.add_partition(p);
-}
-
-/// Apply a JSON CSS body. `partitions` is an array of partition-ID
-/// strings; ordering is preserved (SBC CSS lookup is ordered).
-pub async fn apply_css_to_router(state: &Arc<AppState>, body: &serde_json::Value) {
-    let Some(ref router) = state.sbc_router else {
-        return;
-    };
-    let Some(id) = body.get("id").and_then(|v| v.as_str()) else {
-        return;
-    };
-    if id.is_empty() {
-        return;
-    }
-    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-    let mut css = uc_routing::CallingSearchSpace::new(id, name);
-    if let Some(arr) = body.get("partitions").and_then(|v| v.as_array()) {
-        for pid in arr.iter().filter_map(|v| v.as_str()) {
-            css.add_partition(pid);
-        }
-    }
-    let mut router = router.write().await;
-    // CSS has no upsert-by-id; remove-then-add gives the same shape.
-    router.remove_css(id);
-    router.add_css(css);
-}
-
-/// Apply a JSON route-pattern body. `pattern_type` chooses the
-/// `DialPattern` variant (absent = `prefix`); an unknown value is
-/// rejected and the previous pattern kept.
-pub async fn apply_route_pattern_to_router(state: &Arc<AppState>, body: &serde_json::Value) {
-    let Some(ref router) = state.sbc_router else {
-        return;
-    };
-    let Some(id) = body.get("id").and_then(|v| v.as_str()) else {
-        return;
-    };
-    if id.is_empty() {
-        return;
-    }
-    let partition = body
-        .get("partition_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let pattern_value = body.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-    let pattern_type = body
-        .get("pattern_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("prefix");
-    // NIST 800-53 Rev5: SI-10, CM-6 — an unknown kind keeps the previous
-    // pattern instead of installing a silent prefix route.
-    let pattern = match uc_routing::DialPattern::from_kind(pattern_type, pattern_value) {
-        Ok(p) => p,
-        Err(e) => {
-            crate::sip_stack::ROUTE_PATTERN_REJECTED
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tracing::warn!(id, error = %e, "Route pattern sync rejected; previous pattern kept");
-            return;
-        }
-    };
-    let mut rp = uc_routing::RoutePattern::new(id, pattern, partition);
-    if let Some(rl) = body.get("route_list_id").and_then(|v| v.as_str())
-        && !rl.is_empty()
-    {
-        rp = rp.with_route_list(rl);
-    }
-    if let Some(rg) = body.get("route_group_id").and_then(|v| v.as_str())
-        && !rg.is_empty()
-    {
-        rp = rp.with_route_group(rg);
-    }
-    if let Some(desc) = body.get("description").and_then(|v| v.as_str())
-        && !desc.is_empty()
-    {
-        rp = rp.with_description(desc);
-    }
-    if let Some(p) = body.get("priority").and_then(serde_json::Value::as_u64) {
-        rp = rp.with_priority(p as u32);
-    }
-    if body
-        .get("blocked")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        rp = rp.with_block(true);
-    }
-    rp = rp.with_transform(number_transform_from_json(body));
-    let mut router = router.write().await;
-    router.remove_route_pattern(id);
-    router.add_route_pattern(rp);
-}
-
-/// Reads a route pattern's digit manipulation from its JSON document.
-///
-/// Uses the same spelling as dial-plan entries (`sbc-config`
-/// `DialPlanEntryConfig`): `transform_type` is one of `none` (default),
-/// `strip_prefix` (`transform_value` = digit count), `add_prefix`
-/// (`transform_value` = digits to prepend), `replace_prefix`
-/// (`transform_value` = `"from|to"`) or `replace` (`transform_value` = the
-/// whole replacement number). Anything malformed yields `None`, so a bad
-/// document never changes the dialled digits silently.
-fn number_transform_from_json(body: &serde_json::Value) -> uc_routing::NumberTransform {
-    use uc_routing::NumberTransform;
-    let kind = body
-        .get("transform_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("none");
-    let value = body
-        .get("transform_value")
-        .map(|v| match v {
-            serde_json::Value::String(s) => s.clone(),
-            other => other.to_string(),
-        })
-        .unwrap_or_default();
-    match kind {
-        "strip_prefix" => value
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .filter(|n| *n > 0)
-            .map_or(NumberTransform::None, NumberTransform::strip_prefix),
-        "add_prefix" if !value.is_empty() => NumberTransform::add_prefix(&value),
-        "replace_prefix" => match value.split_once('|') {
-            Some((from, to)) if !from.is_empty() => NumberTransform::replace_prefix(from, to),
-            _ => NumberTransform::None,
-        },
-        "replace" if !value.is_empty() => NumberTransform::Replace { number: value },
-        _ => NumberTransform::None,
-    }
-}
-
-/// Apply a JSON route-list body, including its ordered members.
-///
-/// Body shape:
-/// ```json
-/// {
-///   "id": "rl-us",
-///   "name": "US PSTN",
-///   "description": "optional",
-///   "members": [
-///     {"route_group_id": "rg-bulkvs", "priority": 1},
-///     {"route_group_id": "rg-backup", "priority": 2}
-///   ]
-/// }
-/// ```
-///
-/// `priority` is optional and defaults to `members.len()` (i.e., the
-/// array order doubles as the priority when callers don't care).
-/// Per-member digit transforms aren't wired here yet; add them when a
-/// dashboard caller needs them.
-pub async fn apply_route_list_to_router(state: &Arc<AppState>, body: &serde_json::Value) {
-    let Some(ref router) = state.sbc_router else {
-        return;
-    };
-    let Some(id) = body.get("id").and_then(|v| v.as_str()) else {
-        return;
-    };
-    if id.is_empty() {
-        return;
-    }
-    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-    let mut rl = uc_routing::RouteList::new(id, name);
-    if let Some(desc) = body.get("description").and_then(|v| v.as_str())
-        && !desc.is_empty()
-    {
-        rl = rl.with_description(desc);
-    }
-    if let Some(members) = body.get("members").and_then(|v| v.as_array()) {
-        for (idx, m) in members.iter().enumerate() {
-            let Some(rg_id) = m.get("route_group_id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if rg_id.is_empty() {
-                continue;
-            }
-            let priority = m
-                .get("priority")
-                .and_then(serde_json::Value::as_u64)
-                .map_or((idx + 1) as u32, |p| p as u32);
-            rl.add_member(uc_routing::RouteListMember::new(rg_id, priority));
-        }
-    }
-    let mut router = router.write().await;
-    router.remove_route_list(id);
-    router.add_route_list(rl);
 }
 
 // ============================================================================
@@ -3059,94 +3012,6 @@ mod tests {
         }
     }
 
-    /// A router with one CSS (`css`) over one partition (`p`), as the sync
-    /// path would have built from the API's partition/CSS documents.
-    fn routed_state() -> Arc<AppState> {
-        let metrics = SbcMetrics::standard();
-        let server_stats = Arc::new(ServerStats::default());
-        let mut state = AppState::new(metrics, server_stats);
-        let mut router = uc_routing::SbcRouter::new();
-        router.add_partition(uc_routing::Partition::new("p", "Partition"));
-        let mut css = uc_routing::CallingSearchSpace::new("css", "CSS");
-        css.add_partition("p");
-        router.add_css(css);
-        state.sbc_router = Some(Arc::new(tokio::sync::RwLock::new(router)));
-        Arc::new(state)
-    }
-
-    #[tokio::test]
-    async fn route_pattern_sync_applies_transform() {
-        let state = routed_state();
-        for (id, body, dialled, expect) in [
-            (
-                "strip",
-                serde_json::json!({"id": "strip", "pattern": "9", "partition_id": "p",
-                    "route_group_id": "rg", "transform_type": "strip_prefix", "transform_value": "1"}),
-                "95551234",
-                "5551234",
-            ),
-            (
-                "add",
-                serde_json::json!({"id": "add", "pattern": "555", "partition_id": "p",
-                    "route_group_id": "rg", "transform_type": "add_prefix", "transform_value": "+1"}),
-                "5551234",
-                "+15551234",
-            ),
-            (
-                "swap",
-                serde_json::json!({"id": "swap", "pattern": "011", "partition_id": "p",
-                    "route_group_id": "rg", "transform_type": "replace_prefix", "transform_value": "011|+"}),
-                "011441234",
-                "+441234",
-            ),
-            (
-                "fixed",
-                serde_json::json!({"id": "fixed", "pattern": "0", "pattern_type": "exact", "partition_id": "p",
-                    "route_group_id": "rg", "transform_type": "replace", "transform_value": "2000"}),
-                "0",
-                "2000",
-            ),
-        ] {
-            apply_route_pattern_to_router(&state, &body).await;
-            let router = state.sbc_router.as_ref().unwrap().read().await;
-            let result = router
-                .route(dialled, Some("css"))
-                .routed()
-                .expect("pattern matches");
-            assert_eq!(result.pattern_id, id);
-            assert_eq!(result.transformed_number, expect, "{id}");
-            assert_eq!(result.route_group_ids, vec!["rg".to_string()]);
-            drop(router);
-        }
-    }
-
-    #[test]
-    fn malformed_transforms_become_none() {
-        use uc_routing::NumberTransform;
-        for body in [
-            serde_json::json!({}),
-            serde_json::json!({"transform_type": "none"}),
-            serde_json::json!({"transform_type": "strip_prefix", "transform_value": "0"}),
-            serde_json::json!({"transform_type": "strip_prefix", "transform_value": "abc"}),
-            serde_json::json!({"transform_type": "add_prefix"}),
-            serde_json::json!({"transform_type": "replace_prefix", "transform_value": "nodelimiter"}),
-            serde_json::json!({"transform_type": "replace_prefix", "transform_value": "|to"}),
-            serde_json::json!({"transform_type": "bogus", "transform_value": "1"}),
-        ] {
-            assert!(
-                matches!(number_transform_from_json(&body), NumberTransform::None),
-                "{body}"
-            );
-        }
-        // A numeric JSON value for strip_prefix is accepted too.
-        assert!(matches!(
-            number_transform_from_json(
-                &serde_json::json!({"transform_type": "strip_prefix", "transform_value": 2})
-            ),
-            NumberTransform::StripPrefix { count: 2 }
-        ));
-    }
-
     fn test_server() -> ApiServer {
         let config = ApiServerConfig::default();
         let state = test_state();
@@ -3232,30 +3097,6 @@ mod tests {
         assert!(!tls_trunk_without_ca(&g, true));
         let g = trunk_group_from_json(&udp).expect("group");
         assert!(!tls_trunk_without_ca(&g, false));
-    }
-
-    #[tokio::test]
-    async fn route_pattern_sync_rejects_unknown_pattern_type_and_keeps_previous() {
-        let mut state = AppState::new(SbcMetrics::standard(), Arc::new(ServerStats::default()));
-        let router = Arc::new(tokio::sync::RwLock::new(uc_routing::SbcRouter::new()));
-        state.sbc_router = Some(Arc::clone(&router));
-        let state = Arc::new(state);
-        let good = serde_json::json!({"id": "rp", "partition_id": "pt", "pattern": "1900",
-                                      "pattern_type": "prefix", "blocked": true});
-        apply_route_pattern_to_router(&state, &good).await;
-        let before =
-            crate::sip_stack::ROUTE_PATTERN_REJECTED.load(std::sync::atomic::Ordering::Relaxed);
-        let bogus = serde_json::json!({"id": "rp", "partition_id": "pt", "pattern": "1900",
-                                       "pattern_type": "bogus"});
-        apply_route_pattern_to_router(&state, &bogus).await;
-        let r = router.read().await;
-        let pats = r.list_route_patterns();
-        assert_eq!(pats.len(), 1);
-        assert!(pats[0].is_blocked(), "previous (blocked) pattern kept");
-        assert!(
-            crate::sip_stack::ROUTE_PATTERN_REJECTED.load(std::sync::atomic::Ordering::Relaxed)
-                > before
-        );
     }
 }
 

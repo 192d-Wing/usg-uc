@@ -507,6 +507,81 @@ fn extract_uri_and_params(rest: &str) -> SipResult<(&str, &str)> {
     }
 }
 
+/// Bytes of `s` that lie outside quoted strings, with their offsets.
+///
+/// A `quoted-string` (RFC 3261 §25.1) is skipped with its `\"` escapes; an
+/// unclosed one runs to the end of `s`. The delimiters are ASCII, so every
+/// offset of an ASCII byte is a character boundary. Bounded by `s.len()`.
+fn unquoted_bytes(s: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let mut quoted = false;
+    let mut escaped = false;
+    s.bytes().enumerate().filter(move |&(_, b)| {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                quoted = false;
+            }
+            return false;
+        }
+        quoted = b == b'"';
+        !quoted
+    })
+}
+
+/// The header parameters of a From/To value: what follows the `;` after
+/// `<addr-spec>`, or, for a bare `addr-spec`, after its host. `None` when
+/// the value has no parameters or its `<` is not closed.
+///
+/// RFC 3261 §20: without angle brackets every `;` after the host starts a
+/// header parameter. A `;` in the user part belongs to the URI.
+fn from_to_params(value: &str) -> Option<&str> {
+    let addr_end = match unquoted_bytes(value).find(|&(_, b)| b == b'<') {
+        Some((open, _)) => open.checked_add(value.get(open..)?.find('>')?)?,
+        None => unquoted_bytes(value)
+            .filter(|&(_, b)| b == b'@')
+            .last()
+            .map_or(0, |(at, _)| at),
+    };
+    let rest = value.get(addr_end..)?;
+    let semi = unquoted_bytes(rest).find(|&(_, b)| b == b';')?.0;
+    rest.get(semi.checked_add(1)?..)
+}
+
+/// The `tag` header parameter of a raw From or To value; `None` is the null
+/// tag (no parameter, or an empty one). The first `tag` wins.
+///
+/// Only the header parameter counts: the letters `tag=` in a display name,
+/// a quoted string, the user part or a URI parameter are not a tag.
+/// Allocation-free; total over any input.
+///
+/// # Loop Bounds (Power of 10 Rule 2)
+///
+/// Bounded by the length of `value` (at most [`crate::MAX_HEADER_LEN`] for
+/// a parsed message).
+///
+/// ## RFC 3261 §8.2.6.2, §12.2.2, §19.3, §20; NIST 800-53 Rev5: SC-23, SI-10
+#[must_use]
+pub fn header_tag(value: &str) -> Option<&str> {
+    let mut rest = Some(from_to_params(value)?);
+    // Each turn consumes one parameter of a finite string.
+    while let Some(params) = rest {
+        let end = unquoted_bytes(params).find(|&(_, b)| b == b';');
+        let (param, next) = match end {
+            Some((i, _)) => (params.get(..i)?, params.get(i.saturating_add(1)..)),
+            None => (params, None),
+        };
+        let (name, tag) = param.split_once('=').unwrap_or((param, ""));
+        if name.trim().eq_ignore_ascii_case("tag") {
+            return Some(tag.trim()).filter(|t| !t.is_empty());
+        }
+        rest = next;
+    }
+    None
+}
+
 /// Parsed name-addr parameters: tag and the remaining params.
 type NameAddrParams = (Option<String>, HashMap<String, Option<String>>);
 
@@ -872,5 +947,58 @@ mod tests {
             acc
         });
         assert!(format!("<sip:a@b>{many}").parse::<NameAddr>().is_err());
+    }
+
+    #[test]
+    fn header_tag_reads_only_the_header_parameter() {
+        for (value, tag) in [
+            ("<sip:a@example.com>;tag=abc", Some("abc")),
+            ("<sip:a@example.com>;TAG=abc", Some("abc")),
+            ("<sip:a@example.com> ; tag = abc ;x=y", Some("abc")),
+            ("<sip:a@example.com>;x=y;tag=abc", Some("abc")),
+            ("\"A\" <sip:a@example.com>;tag=abc", Some("abc")),
+            ("sip:a@example.com;tag=abc", Some("abc")),
+            ("sip:example.com;tag=abc", Some("abc")),
+            ("<sip:[2001:db8::1]:5060>;tag=abc", Some("abc")),
+            ("<sip:a@example.com>;x=\"y;tag=no\";tag=abc", Some("abc")),
+            // Not a header parameter.
+            ("<sip:a@example.com>", None),
+            ("sip:a@example.com", None),
+            ("tag=x <sip:a@example.com>", None),
+            ("\"x;tag=no\" <sip:a@example.com>", None),
+            ("\"q\\\";tag=no\" <sip:a@example.com>", None),
+            ("\"<sip:b@example.com>;tag=no\" <sip:a@example.com>", None),
+            ("<sip:tag=no@example.com>", None),
+            ("<sip:a;tag=no@example.com>", None),
+            ("<sip:a@example.com;tag=no>", None),
+            ("sip:a;tag=no@example.com", None),
+            ("<sip:a@example.com>;x-tag=no", None),
+            // Null tag.
+            ("<sip:a@example.com>;tag=", None),
+            ("<sip:a@example.com>;tag", None),
+            // Malformed input is total.
+            ("", None),
+            (";", None),
+            ("\"open;tag=no", None),
+            ("<sip:a@example.com;tag=no", None),
+            ("\\", None),
+            ("\u{e9}<\u{e9}>\u{e9};tag=\u{e9}", Some("\u{e9}")),
+        ] {
+            assert_eq!(header_tag(value), tag, "{value:?}");
+        }
+    }
+
+    /// `header_tag` agrees with the full parser wherever that one accepts.
+    #[test]
+    fn header_tag_agrees_with_name_addr() {
+        for value in [
+            "<sip:a@example.com>;tag=abc;x=y",
+            "\"A B\" <sips:a@example.com:5061;transport=tls>;tag=1",
+            "sip:a@example.com;tag=abc",
+            "<sip:a@example.com>",
+        ] {
+            let parsed: NameAddr = value.parse().unwrap();
+            assert_eq!(header_tag(value), parsed.tag.as_deref(), "{value}");
+        }
     }
 }

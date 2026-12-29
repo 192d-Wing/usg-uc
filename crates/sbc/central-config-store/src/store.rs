@@ -171,6 +171,22 @@ impl CentralConfigStore {
         })
     }
 
+    /// A store whose database never answers, for tests of what the API
+    /// checks before it writes.
+    ///
+    /// # Errors
+    /// None in practice: the URL is fixed and nothing is contacted.
+    #[cfg(feature = "test-support")]
+    pub async fn unavailable() -> CentralResult<Self> {
+        let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+        pool.close().await;
+        Ok(Self {
+            replica: pool.clone(),
+            primary: pool,
+            has_replica: false,
+        })
+    }
+
     /// The primary (read-write) pool — used for shared construction and
     /// the write/operator-read paths.
     #[must_use]

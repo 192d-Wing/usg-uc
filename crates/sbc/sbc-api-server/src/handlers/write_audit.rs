@@ -74,6 +74,48 @@ pub fn grpc_reason(status: &tonic::Status) -> &'static str {
     }
 }
 
+/// How the daemon took a row that is already stored.
+#[derive(Debug)]
+pub enum Applied {
+    /// It is in force.
+    Yes,
+    /// It is not in force. The reason token for the audit record, and the
+    /// text for the client.
+    No(&'static str, String),
+    /// Whether it is in force is not known.
+    NotConfirmed,
+    /// The daemon could not be reached. It loads the row when it starts.
+    Unreachable,
+}
+
+impl Applied {
+    /// From the answer to a `Sync*` RPC: `Ok` with `synced` and the message.
+    ///
+    /// Only what the daemon says about the row itself goes to the client;
+    /// other failures get a fixed text and the detail stays in the log.
+    ///
+    /// ## NIST 800-53 Rev5: SI-11 (Error Handling), AU-3
+    pub fn from_sync(answer: Result<(bool, String), tonic::Status>) -> Self {
+        use tonic::Code;
+        let status = match answer {
+            Ok((true, _)) => return Self::Yes,
+            Ok((false, message)) => return Self::No("rejected", message),
+            Err(status) => status,
+        };
+        match status.code() {
+            Code::InvalidArgument => Self::No("invalid", status.message().to_string()),
+            Code::Unavailable => Self::Unreachable,
+            Code::DeadlineExceeded | Code::Cancelled | Code::Unknown | Code::ResourceExhausted => {
+                Self::NotConfirmed
+            }
+            _ => Self::No(
+                grpc_reason(&status),
+                "the SBC daemon could not apply it; see the daemon's log".to_string(),
+            ),
+        }
+    }
+}
+
 /// Outcome of a daemon call that answered with a `success` flag.
 pub const fn daemon_outcome(success: bool) -> Outcome {
     if success {
@@ -96,11 +138,25 @@ pub fn mark_absent(mut resp: Response, absent: bool) -> Response {
     resp
 }
 
-/// Outcome of a handler response: `not_found` for an [`Absent`] delete,
-/// else from the status.
+/// Response extension: the row was stored, but the daemon refused to apply
+/// it or did not confirm that it did. The response is a success with `applied: false`; the record says
+/// `outcome=failed` with this reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rejected(&'static str);
+
+/// Marks `resp` as not applied by the daemon for `reason`.
+pub fn mark_rejected(mut resp: Response, reason: &'static str) -> Response {
+    resp.extensions_mut().insert(Rejected(reason));
+    resp
+}
+
+/// Outcome of a handler response: `not_found` for an [`Absent`] delete, the
+/// daemon's reason for a row it refused, else from the status.
 pub fn outcome_of(resp: &Response) -> Outcome {
     if resp.extensions().get::<Absent>().is_some() {
         Outcome::Failed("not_found")
+    } else if let Some(Rejected(reason)) = resp.extensions().get::<Rejected>() {
+        Outcome::Failed(reason)
     } else {
         Outcome::from_status(resp.status())
     }

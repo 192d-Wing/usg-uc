@@ -1813,8 +1813,10 @@ fn validate_routing(config: &SbcConfig) -> ConfigResult<()> {
     // configured; with none, references may be resolved elsewhere.
     let have_groups = !config.trunk_groups.is_empty();
 
+    // A file that sets up only an emergency trunk names no default group.
     if let Some(routing) = &config.routing
         && have_groups
+        && !config.trunk_calls_need_auth()
         && !group_ids.contains(routing.default_trunk_group.as_str())
     {
         return Err(ConfigError::Validation {
@@ -1840,6 +1842,14 @@ fn validate_routing(config: &SbcConfig) -> ConfigResult<()> {
         });
     }
 
+    if let Some(css) = config
+        .routing
+        .as_ref()
+        .and_then(|r| r.default_css.as_deref())
+    {
+        validate_default_css(css)?;
+    }
+
     for plan in &config.dial_plans {
         for entry in &plan.entries {
             validate_dial_plan_entry(&plan.id, entry, &group_ids, have_groups)?;
@@ -1847,6 +1857,28 @@ fn validate_routing(config: &SbcConfig) -> ConfigResult<()> {
     }
 
     Ok(())
+}
+
+/// Longest `routing.default_css`, in bytes.
+const MAX_DEFAULT_CSS_LEN: usize = 128;
+
+/// Checks the form of `routing.default_css`. Whether the CSS exists is
+/// checked by the daemon after it has loaded the calling search spaces.
+///
+/// ## NIST 800-53 Rev5: SI-10 (Information Input Validation), CM-6
+fn validate_default_css(css: &str) -> ConfigResult<()> {
+    let reason = if css.trim().is_empty() {
+        "must not be empty (leave the key out for no default)"
+    } else if css.len() > MAX_DEFAULT_CSS_LEN {
+        "must be at most 128 bytes"
+    } else if css.chars().any(char::is_control) {
+        "must not contain control characters"
+    } else {
+        return Ok(());
+    };
+    Err(ConfigError::Validation {
+        message: format!("routing.default_css {reason}"),
+    })
 }
 
 /// Resolves a dial-plan `source_trunk` to a trunk-group id: a trunk-group
@@ -1887,6 +1919,32 @@ pub fn t38_warnings(config: &SbcConfig) -> Vec<String> {
     out
 }
 
+/// `routing.allow_unauthenticated_trunk_calls` set at a site whose file sets
+/// up trunks for normal calls: they are not refused there in the first place.
+///
+/// ## NIST 800-53 Rev5: CM-6
+fn ineffective_allow_warning(config: &SbcConfig) -> Option<String> {
+    let set = config
+        .routing
+        .as_ref()
+        .is_some_and(|r| r.allow_unauthenticated_trunk_calls);
+    (set && !config.trunk_calls_need_auth()).then(|| {
+        "routing.allow_unauthenticated_trunk_calls has no effect: it applies only where \
+         the configuration file has no trunk groups, dial plans or other routing keys, \
+         an emergency trunk group excepted"
+            .to_string()
+    })
+}
+
+/// The keys of `[routing]` that do not exist, by name: a value may be
+/// something that does not belong in a log.
+///
+/// ## NIST 800-53 Rev5: CM-6, SI-10
+fn unknown_key_warning(config: &SbcConfig) -> Option<String> {
+    let keys = &config.routing.as_ref()?.unknown_keys;
+    (!keys.is_empty()).then(|| format!("unknown keys in [routing] are ignored: {keys:?}"))
+}
+
 /// Non-fatal routing configuration problems, for the daemon to log at load.
 ///
 /// - a dial-plan `source_trunk` naming no trunk group or trunk (the entry
@@ -1895,12 +1953,16 @@ pub fn t38_warnings(config: &SbcConfig) -> Vec<String> {
 /// - a `trust_domain = true` group with a non-TLS trunk (its asserted
 ///   identity rests on source address and transport alone). The warning
 ///   only steers such peers to TLS; transmission protection (SC-8) is not
-///   enforced by it (POA&M-397).
+///   enforced by it (POA&M-397);
+/// - `allow_unauthenticated_trunk_calls` at a site it does not apply to;
+/// - unknown keys in `[routing]`.
 ///
 /// ## NIST 800-53 Rev5: CM-6, AC-21
 #[must_use]
 pub fn routing_warnings(config: &SbcConfig) -> Vec<String> {
     let mut out = Vec::new();
+    out.extend(ineffective_allow_warning(config));
+    out.extend(unknown_key_warning(config));
     for plan in &config.dial_plans {
         for entry in &plan.entries {
             if let Some(st) = entry.source_trunk.as_deref()
@@ -4276,6 +4338,186 @@ max_passport_age_secs = 120
             r.emergency_trunk_group = Some("nope".to_string());
         }
         assert_rejected(&config, "routing.emergency_trunk_group 'nope'");
+    }
+
+    #[test]
+    fn default_css_form_is_checked() {
+        let with = |css: &str| {
+            let mut config = SbcConfig::default();
+            config.routing = Some(crate::schema::RoutingConfig {
+                default_css: Some(css.to_string()),
+                ..Default::default()
+            });
+            config
+        };
+        // Existence is a runtime matter: any well-formed id loads.
+        assert!(validate_config(&with("css-phones")).is_ok());
+        assert!(validate_config(&with(&"a".repeat(128))).is_ok());
+        for bad in ["", "  ", "a\nb", &"a".repeat(129)] {
+            assert_rejected(&with(bad), "routing.default_css");
+        }
+    }
+
+    #[test]
+    fn default_css_is_read_from_toml_and_optional() {
+        let loaded = crate::load_from_str("[routing]\ndefault_css = \"css-phones\"\n").unwrap();
+        let routing = loaded.routing.unwrap();
+        assert_eq!(routing.default_css.as_deref(), Some("css-phones"));
+        // The other keys keep their defaults.
+        assert_eq!(
+            routing.default_trunk_group,
+            crate::schema::RoutingConfig::default().default_trunk_group
+        );
+        let without = crate::load_from_str("[routing]\nuse_dial_plan = true\n").unwrap();
+        assert!(without.routing.unwrap().default_css.is_none());
+    }
+
+    /// Which files set up trunk routing of their own. The two keys that only
+    /// refine it do not count, so they leave the default group unset too.
+    #[test]
+    fn a_file_without_routing_of_its_own_is_recognised() {
+        let plan = "[[dial_plans]]\nid = \"p\"\n";
+        for (file, saved_only) in [
+            ("", true),
+            ("[routing]\ndefault_css = \"css\"\n", true),
+            (
+                "[routing]\nallow_unauthenticated_trunk_calls = true\n",
+                true,
+            ),
+            (
+                "[routing]\ndefault_css = \"css\"\nallow_unauthenticated_trunk_calls = false\n",
+                true,
+            ),
+            ("[routing]\n", false),
+            ("[routing]\nuse_dial_plan = true\n", false),
+            ("[routing]\nmax_failover_attempts = 3\n", false),
+            (
+                "[routing]\ndefault_css = \"css\"\ndefault_trunk_group = \"\"\n",
+                false,
+            ),
+            (plan, false),
+        ] {
+            let config = crate::load_from_str(file).unwrap();
+            assert_eq!(config.saved_trunks_only(), saved_only, "{file}");
+            if saved_only {
+                assert_eq!(config.effective_routing().default_trunk_group, "", "{file}");
+            }
+        }
+        let mut config = SbcConfig::default();
+        assert!(config.saved_trunks_only());
+        config.trunk_groups = vec![trunk_group("default")];
+        assert!(!config.saved_trunks_only());
+        assert_eq!(config.effective_routing().default_trunk_group, "default");
+    }
+
+    /// Which files set up no trunks for the calls of phones: an emergency
+    /// trunk does not count. A file with only that trunk has no default trunk
+    /// group either; every other file that loads keeps the one it had.
+    #[test]
+    fn a_file_with_only_an_emergency_trunk_sets_up_no_normal_calls() {
+        let group = |id: &str| {
+            format!(
+                "[[trunk_groups]]\nid = \"{id}\"\nname = \"G\"\n\
+                 [[trunk_groups.trunks]]\nid = \"{id}-t\"\nhost = \"192.0.2.1\"\n"
+            )
+        };
+        let e911 = group("e911");
+        let default = group("default");
+        let emergency = "[routing]\nemergency_trunk_group = \"e911\"\n";
+        let css = "default_css = \"css\"\n";
+        let own_default = "default_trunk_group = \"e911\"\n";
+        let plan = "[[dial_plans]]\nid = \"p\"\n";
+        let typo = "default_ccs = \"x\"\n";
+        for (file, need_auth, loads) in [
+            (String::new(), true, true),
+            (format!("[routing]\n{typo}"), true, true),
+            (format!("{emergency}{typo}{e911}"), true, true),
+            (format!("[routing]\n{css}"), true, true),
+            (format!("{emergency}{e911}"), true, true),
+            (format!("{emergency}{css}{e911}"), true, true),
+            // A saved group: such a file does not load.
+            (emergency.to_string(), true, false),
+            // The default group carries normal calls, and next to these keys
+            // it has to be a group of the file.
+            (format!("{emergency}{plan}{e911}"), false, false),
+            (
+                format!("{emergency}use_dial_plan = true\n{e911}"),
+                false,
+                false,
+            ),
+            (format!("{emergency}{own_default}{e911}"), false, true),
+            (format!("{emergency}{own_default}{plan}{e911}"), false, true),
+            (format!("{emergency}{e911}{default}"), false, true),
+            (
+                format!("[routing]\nemergency_trunk_group = \"default\"\n{default}"),
+                false,
+                true,
+            ),
+            (e911, false, true),
+            ("[routing]\n".to_string(), false, true),
+        ] {
+            let config: SbcConfig = toml::from_str(&file).unwrap();
+            assert_eq!(config.trunk_calls_need_auth(), need_auth, "{file}");
+            assert_eq!(crate::load_from_str(&file).is_ok(), loads, "{file}");
+            let emergency_only = need_auth && loads && !config.trunk_groups.is_empty();
+            let named = config.routing.clone().unwrap_or_default();
+            let expected = if config.saved_trunks_only() || emergency_only {
+                String::new()
+            } else {
+                named.default_trunk_group
+            };
+            let default_group = config.effective_routing().default_trunk_group;
+            assert_eq!(default_group, expected, "{file}");
+        }
+    }
+
+    /// Unknown keys are named in a warning, without their value. They set
+    /// nothing up, and the default trunk group stays as it was.
+    #[test]
+    fn unknown_routing_keys_are_warned_about() {
+        for (file, need_auth) in [
+            ("[routing]\ndefault_ccs = \"hidden\"\n", true),
+            (
+                "[routing]\nallow_unauthenticated_trunk_call = false\n",
+                true,
+            ),
+            (
+                "[routing]\ndefault_ccs = {a = [1]}\ndefault_css = \"c\"\n",
+                true,
+            ),
+            ("[routing]\ndefault_ccs = 1\nuse_dial_plan = true\n", false),
+        ] {
+            let config = crate::load_from_str(file).unwrap();
+            assert_eq!(config.trunk_calls_need_auth(), need_auth, "{file}");
+            let warnings = routing_warnings(&config);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            let named = ["default_ccs", "allow_unauthenticated_trunk_call"]
+                .iter()
+                .any(|key| warnings[0].contains(&format!("\"{key}\"")));
+            assert!(named && !warnings[0].contains("hidden"), "{warnings:?}");
+        }
+        let unknown_only = "[routing]\ndefault_ccs = \"x\"\n";
+        let config = crate::load_from_str(unknown_only).unwrap();
+        assert_eq!(config.effective_routing().default_trunk_group, "default");
+        // The known keys are read as strictly as before.
+        assert!(crate::load_from_str("[routing]\nmax_failover_attempts = -1\n").is_err());
+        assert!(crate::load_from_str("[routing]\nuse_dial_plan = \"yes\"\n").is_err());
+        assert_eq!(
+            routing_warnings(&SbcConfig::default()),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn allowing_unauthenticated_trunk_calls_is_off_and_warned_where_it_does_nothing() {
+        assert!(!crate::schema::RoutingConfig::default().allow_unauthenticated_trunk_calls);
+        let allow = "[routing]\nallow_unauthenticated_trunk_calls = true\n";
+        let config = crate::load_from_str(allow).unwrap();
+        assert!(config.effective_routing().allow_unauthenticated_trunk_calls);
+        assert_eq!(routing_warnings(&config), Vec::<String>::new());
+        let own = format!("{allow}default_trunk_group = \"\"\n");
+        let warnings = routing_warnings(&crate::load_from_str(&own).unwrap());
+        assert!(warnings[0].contains("no effect"), "{warnings:?}");
     }
 
     #[test]

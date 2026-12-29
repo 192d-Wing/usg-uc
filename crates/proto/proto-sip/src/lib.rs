@@ -101,7 +101,7 @@ pub use digest_verifier::{
 pub use error::{SipError, SipResult};
 pub use header::{Header, HeaderName, Headers};
 pub use header_params::{
-    CSeqHeader, MaxForwardsHeader, NameAddr, VIA_BRANCH_MAGIC_COOKIE, ViaHeader,
+    CSeqHeader, MaxForwardsHeader, NameAddr, VIA_BRANCH_MAGIC_COOKIE, ViaHeader, header_tag,
 };
 pub use list::{ListSplit, split_list, split_list_bounded};
 pub use message::{Framing, SipMessage, SipRequest, SipResponse};

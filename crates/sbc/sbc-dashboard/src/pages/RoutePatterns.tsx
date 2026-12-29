@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import Box from '@cloudscape-design/components/box';
 import Button from '@cloudscape-design/components/button';
+import Checkbox from '@cloudscape-design/components/checkbox';
 import ContentLayout from '@cloudscape-design/components/content-layout';
 import FormField from '@cloudscape-design/components/form-field';
 import Header from '@cloudscape-design/components/header';
@@ -48,7 +49,7 @@ const TRANSFORM_TYPE_OPTIONS: SelectOpt[] = [
 const PATTERN_TYPE_OPTIONS: SelectOpt[] = [
   { value: 'prefix', label: 'Prefix (matches digits starting with pattern)' },
   { value: 'exact', label: 'Exact (full string match)' },
-  { value: 'wildcard', label: 'Wildcard (X / [0-9] etc.)' },
+  { value: 'wildcard', label: 'Wildcard (X = one digit, final . = any remaining)' },
   { value: 'any', label: 'Any (catch-all)' },
 ];
 
@@ -98,6 +99,7 @@ type FormState = {
   route_group: SelectOpt | null;
   description: string;
   priority: string;
+  blocked: boolean;
   transform_type: SelectOpt;
   transform_value: string;
 };
@@ -112,6 +114,7 @@ const EMPTY_FORM: FormState = {
   route_group: null,
   description: '',
   priority: '0',
+  blocked: false,
   transform_type: TRANSFORM_TYPE_OPTIONS[0],
   transform_value: '',
 };
@@ -219,6 +222,7 @@ export function RoutePatterns() {
       route_group: optByValue(tgOpts, target.route_group_id),
       description: target.description ?? '',
       priority: String(target.priority ?? 0),
+      blocked: target.blocked ?? false,
       transform_type:
         TRANSFORM_TYPE_OPTIONS.find((o) => o.value === (target.transform_type ?? 'none')) ??
         TRANSFORM_TYPE_OPTIONS[0],
@@ -269,6 +273,8 @@ export function RoutePatterns() {
       pattern_type: form.pattern_type.value,
       partition_id: form.partition.value,
       priority: priorityNum,
+      // Always sent: a save must neither set nor lift a block unseen.
+      blocked: form.blocked,
       description: form.description.trim() || undefined,
       transform_type: transformType === 'none' ? undefined : transformType,
       transform_value: transformType === 'none' ? undefined : transformValue,
@@ -403,7 +409,7 @@ export function RoutePatterns() {
             disabled={modalMode === 'edit'}
           />
         </FormField>
-        <FormField label="Pattern" description="e.g. 9, 1NXXNXXXXXX, or X. — depends on type.">
+        <FormField label="Pattern" description="Digits, e.g. 1900 (prefix), 5550100 (exact), 1XXXXXXXXXX (wildcard). Write a block without a leading +: 1900 also blocks +1900, but +1900 does not block 1900.">
           <Input
             value={form.pattern}
             onChange={({ detail }) => setForm({ ...form, pattern: detail.value })}
@@ -428,6 +434,17 @@ export function RoutePatterns() {
             placeholder="Pick a partition"
             empty="No partitions defined"
           />
+        </FormField>
+        <FormField
+          label="Block"
+          description="Refuses matching calls to a trunk with 403. Emergency calls and calls to registered phones are not affected. Calls without a calling search space are checked against the blocked patterns of every partition, unless a default is configured."
+        >
+          <Checkbox
+            checked={form.blocked}
+            onChange={({ detail }) => setForm({ ...form, blocked: detail.checked })}
+          >
+            Block matching calls
+          </Checkbox>
         </FormField>
         <FormField label="Target type">
           <Select
@@ -488,7 +505,7 @@ export function RoutePatterns() {
             />
           </FormField>
         )}
-        <FormField label="Priority" description="Higher priority patterns are tried first.">
+        <FormField label="Priority" description="Decides between patterns that match equally well: the lower number is used first.">
           <Input
             type="number"
             value={form.priority}

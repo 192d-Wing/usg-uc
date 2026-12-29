@@ -730,6 +730,25 @@ sbcDaemon:
     # STUN the first answer sets the address and later different answers
     # are logged and audited but not applied (SR-33, NIST SC-7/SI-4).
     outside_external_ip: ""
+    # ID of the calling search space (dashboard, "Calling Search Spaces") used
+    # for calls that have none of their own: every call from a registered
+    # phone, and from a trunk without one. Its blocked and routing patterns
+    # then apply to them. Empty = no default: a blocked pattern in ANY
+    # partition refuses such a call, and routing patterns do not route it.
+    # Naming one that does not exist keeps every block in force, logs an error
+    # and sets sbc_route_default_css_unknown. Emergency calls and calls to
+    # registered phones are never refused by a block. Read at start only.
+    default_css: ""
+    # The trunks of this chart are only in the database. While the SBC does
+    # not authenticate REGISTER (oidc.enabled: false above), it refuses calls
+    # from registered phones to a trunk with 403. Emergency calls, calls
+    # between phones and calls from trunks go through. Enable oidc to let
+    # phones call out. true = let them call out without authentication: only
+    # where nobody but your phones can reach the SIP ports. Setting
+    # default_css does not change this, and neither does an emergency trunk
+    # (routing.emergency_trunk_group) in an sbc.toml you maintain yourself.
+    # Read at start only.
+    allow_unauthenticated_trunk_calls: false
     media_mode: Relay
     srtp_required: true
     api_listen: "0.0.0.0:80"

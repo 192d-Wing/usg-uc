@@ -538,7 +538,7 @@ fn config_trunk_stack(protocol: &str) -> SipStack {
         use_dial_plan: true,
         max_failover_attempts: 1,
         default_trunk_group: "carrier".to_string(),
-        emergency_trunk_group: None,
+        ..Default::default()
     };
     let groups = vec![sbc_config::TrunkGroupConfig {
         id: "carrier".to_string(),
@@ -1426,7 +1426,7 @@ fn dual_transport_trunk_stack() -> SipStack {
         use_dial_plan: true,
         max_failover_attempts: 1,
         default_trunk_group: "carrier".to_string(),
-        emergency_trunk_group: None,
+        ..Default::default()
     };
     let trunk = |id: &str, port: u16, protocol: &str| sbc_config::TrunkConfigSchema {
         id: id.to_string(),

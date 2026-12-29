@@ -44,13 +44,13 @@ impl DialPlanSyncService for DialPlanSyncServiceImpl {
         let plan_id = req.plan_id;
         info!(plan_id, "gRPC SyncDialPlan");
 
-        let store = self.state.dial_plan_store.as_ref().ok_or_else(|| {
+        let store = self.state.config_stores().ok_or_else(|| {
             Status::failed_precondition(
-                "DialPlanSyncService requires Postgres (SBC_POSTGRES_URL unset)",
+                "DialPlanSyncService requires Postgres (SBC_POSTGRES_URL unset or not reachable yet)",
             )
         })?;
 
-        match store.get(&plan_id).await {
+        match store.dial_plans.get(&plan_id).await {
             Ok(doc) => {
                 let entries: Vec<serde_json::Value> = doc
                     .get("entries")
@@ -86,14 +86,9 @@ impl DialPlanSyncService for DialPlanSyncServiceImpl {
         let plan_id = req.plan_id;
         info!(plan_id, "gRPC RemoveDialPlan");
 
-        let applied = if let Some(ref sip_stack) = self.state.sip_stack
-            && let Some(router_lock) = sip_stack.router()
-        {
-            let mut router = router_lock.write().await;
-            router.remove_dial_plan(&plan_id);
-            true
-        } else {
-            false
+        let applied = match self.state.sip_stack {
+            Some(ref sip_stack) => sip_stack.remove_dial_plan_from_router(&plan_id).await,
+            None => false,
         };
         super::admin_audit::audit_admin_rpc(
             admin,

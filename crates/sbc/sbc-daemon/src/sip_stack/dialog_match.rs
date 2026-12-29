@@ -50,7 +50,7 @@
 //!
 //! ## NIST 800-53 Rev5: SC-23, AC-3, SI-10
 
-use super::{CallAddresses, ServerInviteState, cseq_number, extract_param};
+use super::{CallAddresses, ServerInviteState, cseq_number};
 use crate::signaling_audit::InDialogPolicy;
 use crate::stir_binding::ConnId;
 use proto_sip::header_params::ViaHeader;
@@ -274,18 +274,14 @@ pub(super) enum DialogRule {
     Bye,
 }
 
-/// A non-empty `tag` parameter of a From/To header (the first one wins);
-/// `None` is the null tag.
+/// The `tag` header parameter of a From/To header; `None` is the null tag.
 fn header_tag<'a>(headers: &'a Headers, name: &HeaderName) -> Option<&'a str> {
-    headers
-        .get_value(name)
-        .and_then(|v| extract_param(v, "tag"))
-        .filter(|t| !t.is_empty())
+    headers.get_value(name).and_then(proto_sip::header_tag)
 }
 
-/// The non-empty tag of a stored From/To value (`None`: null tag).
+/// The tag of a stored From/To value (`None`: null tag).
 fn value_tag(value: &str) -> Option<&str> {
-    extract_param(value, "tag").filter(|t| !t.is_empty())
+    proto_sip::header_tag(value)
 }
 
 impl CallAddresses {

@@ -43,7 +43,8 @@ pub enum SbcRouteOutcome {
         /// Partition the blocking pattern belongs to.
         partition_id: String,
     },
-    /// No CSS, or no pattern in any CSS partition matched.
+    /// No pattern that applies to the call matched (see [`SbcRouter::route`]
+    /// for which ones apply).
     NoMatch,
 }
 
@@ -60,6 +61,51 @@ impl SbcRouteOutcome {
     pub fn is_blocked(&self) -> bool {
         matches!(self, Self::Blocked { .. })
     }
+}
+
+/// Outcome of [`SbcRouter::route_emergency`].
+#[derive(Debug, Clone)]
+pub struct EmergencyRouteOutcome {
+    /// The route found, blocked patterns left out of the search.
+    pub route: Option<SbcRoutingResult>,
+    /// ID of the first blocked pattern [`SbcRouter::route`] would have
+    /// refused the call for. The caller audits it; it never stops the call.
+    pub ignored_block: Option<String>,
+}
+
+/// Whether the default CSS of an [`SbcRouter`] resolves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DefaultCssState {
+    /// No default CSS is configured.
+    #[default]
+    Unset,
+    /// The configured default CSS exists.
+    Known,
+    /// The configured default CSS does not exist (yet). Calls that would
+    /// use it are screened against the blocks of every partition.
+    Unknown,
+}
+
+/// Counts of the loaded routing policy, for logs and gauges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SbcRouterStats {
+    /// Route patterns loaded, blocked ones included.
+    pub patterns: usize,
+    /// Blocked route patterns loaded.
+    pub blocked: usize,
+    /// Calling search spaces loaded.
+    pub css: usize,
+    /// State of the default CSS.
+    pub default_css: DefaultCssState,
+}
+
+/// Which patterns apply to a call.
+enum RouteScope<'a> {
+    /// Blocks and routes of this CSS, in partition order.
+    Css(&'a CallingSearchSpace),
+    /// Blocks of every partition and no routes: the call has no CSS, or
+    /// names one that does not exist.
+    AllBlocks,
 }
 
 /// A SBC-compatible routing engine.
@@ -81,12 +127,49 @@ pub struct SbcRouter {
     ///
     /// NIST 800-53 Rev5: SC-5 (bounded per-call work)
     by_partition: HashMap<String, Vec<usize>>,
+    /// Position in `route_patterns` per pattern id (ids are unique).
+    by_id: HashMap<String, usize>,
+    /// Indices of the blocked patterns, in insertion order, so a call
+    /// without a CSS is compared with the blocks only.
+    ///
+    /// NIST 800-53 Rev5: SC-5 (bounded per-call work)
+    blocked: Vec<usize>,
     /// Route lists indexed by ID.
     route_lists: HashMap<String, RouteList>,
     /// Route groups (trunk groups) indexed by ID.
     route_groups: HashMap<String, TrunkGroup>,
     /// Default CSS to use when none is specified.
     default_css: Option<String>,
+}
+
+/// Adds and replaces route patterns, see [`SbcRouter::update_patterns`].
+#[derive(Debug)]
+pub struct PatternUpdate<'a> {
+    router: &'a mut SbcRouter,
+    /// A replaced pattern moved between the indices.
+    stale: bool,
+}
+
+impl PatternUpdate<'_> {
+    /// Gets a route pattern by ID.
+    pub fn get(&self, id: &str) -> Option<&RoutePattern> {
+        self.router.get_route_pattern(id)
+    }
+
+    /// Adds a route pattern, or replaces the one with the same ID in place
+    /// and returns that.
+    pub fn upsert(&mut self, pattern: RoutePattern) -> Option<RoutePattern> {
+        let router = &mut *self.router;
+        let known = router.by_id.get(pattern.id()).copied();
+        if let Some(slot) = known.and_then(|i| router.route_patterns.get_mut(i)) {
+            self.stale |= slot.partition_id() != pattern.partition_id()
+                || slot.is_blocked() != pattern.is_blocked();
+            return Some(std::mem::replace(slot, pattern));
+        }
+        router.index_pattern(router.route_patterns.len(), &pattern);
+        router.route_patterns.push(pattern);
+        None
+    }
 }
 
 impl SbcRouter {
@@ -97,15 +180,39 @@ impl SbcRouter {
             css_list: HashMap::new(),
             route_patterns: Vec::new(),
             by_partition: HashMap::new(),
+            by_id: HashMap::new(),
+            blocked: Vec::new(),
             route_lists: HashMap::new(),
             route_groups: HashMap::new(),
             default_css: None,
         }
     }
 
-    /// Sets the default CSS ID.
+    /// Sets the CSS used by calls that have none. It may name a CSS that is
+    /// added later; until then such calls are screened against the blocks of
+    /// every partition.
     pub fn set_default_css(&mut self, css_id: impl Into<String>) {
         self.default_css = Some(css_id.into());
+    }
+
+    /// The configured default CSS ID.
+    pub fn default_css(&self) -> Option<&str> {
+        self.default_css.as_deref()
+    }
+
+    /// Counts of what is loaded, and whether the default CSS exists.
+    pub fn stats(&self) -> SbcRouterStats {
+        let default_css = match self.default_css.as_deref() {
+            None => DefaultCssState::Unset,
+            Some(id) if self.css_list.contains_key(id) => DefaultCssState::Known,
+            Some(_) => DefaultCssState::Unknown,
+        };
+        SbcRouterStats {
+            patterns: self.route_patterns.len(),
+            blocked: self.blocked.len(),
+            css: self.css_list.len(),
+            default_css,
+        }
     }
 
     // ---- Partition CRUD ----
@@ -155,33 +262,71 @@ impl SbcRouter {
 
     // ---- Route Pattern CRUD ----
 
-    /// Adds a route pattern.
+    /// Adds a route pattern, replacing one with the same ID.
     pub fn add_route_pattern(&mut self, pattern: RoutePattern) {
-        self.by_partition
-            .entry(pattern.partition_id().to_string())
-            .or_default()
-            .push(self.route_patterns.len());
-        self.route_patterns.push(pattern);
+        drop(self.upsert_route_pattern(pattern));
+    }
+
+    /// Adds a route pattern, or replaces the one with the same ID in place.
+    /// Returns the replaced pattern. Ids stay unique, so one removal is
+    /// enough to remove a pattern.
+    pub fn upsert_route_pattern(&mut self, pattern: RoutePattern) -> Option<RoutePattern> {
+        self.update_patterns(|patterns| patterns.upsert(pattern))
+    }
+
+    /// Runs `update`, which may add and replace many patterns, and rebuilds
+    /// the indices at most once, afterwards.
+    pub fn update_patterns<T>(&mut self, update: impl FnOnce(&mut PatternUpdate<'_>) -> T) -> T {
+        let mut patterns = PatternUpdate {
+            router: self,
+            stale: false,
+        };
+        let result = update(&mut patterns);
+        if patterns.stale {
+            self.rebuild_pattern_index();
+        }
+        result
+    }
+
+    /// Gets a route pattern by ID.
+    pub fn get_route_pattern(&self, id: &str) -> Option<&RoutePattern> {
+        self.by_id.get(id).and_then(|&i| self.route_patterns.get(i))
     }
 
     /// Removes a route pattern by ID. Returns it if found.
     ///
-    /// O(n): the partition index is rebuilt (control plane only).
+    /// O(n): the indices are rebuilt (control plane only).
     pub fn remove_route_pattern(&mut self, id: &str) -> Option<RoutePattern> {
-        let pos = self.route_patterns.iter().position(|rp| rp.id() == id)?;
+        let pos = self.by_id.get(id).copied()?;
+        if pos >= self.route_patterns.len() {
+            return None;
+        }
         let removed = self.route_patterns.remove(pos);
-        self.rebuild_partition_index();
+        self.rebuild_pattern_index();
         Some(removed)
     }
 
-    fn rebuild_partition_index(&mut self) {
-        self.by_partition.clear();
-        for (i, rp) in self.route_patterns.iter().enumerate() {
-            self.by_partition
-                .entry(rp.partition_id().to_string())
-                .or_default()
-                .push(i);
+    /// Enters `pattern`, stored at `pos`, into the indices.
+    fn index_pattern(&mut self, pos: usize, pattern: &RoutePattern) {
+        self.by_partition
+            .entry(pattern.partition_id().to_string())
+            .or_default()
+            .push(pos);
+        self.by_id.insert(pattern.id().to_string(), pos);
+        if pattern.is_blocked() {
+            self.blocked.push(pos);
         }
+    }
+
+    fn rebuild_pattern_index(&mut self) {
+        self.by_partition.clear();
+        self.by_id.clear();
+        self.blocked.clear();
+        let patterns = std::mem::take(&mut self.route_patterns);
+        for (i, rp) in patterns.iter().enumerate() {
+            self.index_pattern(i, rp);
+        }
+        self.route_patterns = patterns;
     }
 
     /// Patterns of `partition_id`, in insertion order.
@@ -237,115 +382,163 @@ impl SbcRouter {
 
     /// Routes dialed digits through the SBC algorithm.
     ///
-    /// 1. Resolve the CSS (explicit or default).
-    /// 2. Walk partitions in CSS order.
-    /// 3. For each partition, find enabled, non-blocked patterns that match.
-    /// 4. Among matches, prefer the longest prefix, then lowest priority value.
-    /// 5. Resolve route list or route group, apply transforms.
+    /// Which patterns apply depends on the call's CSS:
     ///
-    /// A blocked pattern matching in a partition walked before any routable
-    /// match returns [`SbcRouteOutcome::Blocked`]; the caller must refuse
-    /// the call (RFC 3261 §21.4.4 403) rather than try other routing.
+    /// | `css_id` | default CSS | Blocks from | Routes from |
+    /// |---|---|---|---|
+    /// | known | any | that CSS | that CSS |
+    /// | none | not set | every partition | none |
+    /// | none | known | the default CSS | the default CSS |
+    /// | none | unknown | every partition | none |
+    /// | unknown | any | every partition | none |
+    ///
+    /// Within a CSS the partitions are walked in order: a blocked match
+    /// refuses the call, else the longest prefix, then the lowest priority
+    /// value wins, and the first partition with a match ends the walk.
+    ///
+    /// [`SbcRouteOutcome::Blocked`]: the caller must refuse the call
+    /// (RFC 3261 §21.4.4 403) rather than try other routing.
     ///
     /// ## NIST 800-53 Rev5: AC-3 (Access Enforcement)
     pub fn route(&self, dialed_digits: &str, css_id: Option<&str>) -> SbcRouteOutcome {
-        // 1. Resolve CSS
-        let Some(css) = css_id
-            .or(self.default_css.as_deref())
-            .and_then(|key| self.css_list.get(key))
-        else {
-            return SbcRouteOutcome::NoMatch;
+        let css = match self.resolve_scope(css_id) {
+            RouteScope::Css(css) => css,
+            RouteScope::AllBlocks => {
+                return self
+                    .blocked_anywhere(dialed_digits)
+                    .map_or(SbcRouteOutcome::NoMatch, blocked_outcome);
+            }
         };
-
-        // 2-3. Walk partitions in order and collect best match
-        let mut best: Option<&RoutePattern> = None;
-        let mut best_specificity: usize = 0;
-
         for partition_id in css.partitions() {
-            // Blocked patterns reject the call outright — check first.
+            // Blocked patterns reject the call outright: check first.
             if let Some(rp) = self.blocked_in_partition(partition_id, dialed_digits) {
-                return SbcRouteOutcome::Blocked {
-                    pattern_id: rp.id().to_string(),
-                    partition_id: rp.partition_id().to_string(),
-                };
+                return blocked_outcome(rp);
             }
-
-            let candidates = self.matching_patterns_in_partition(partition_id, dialed_digits);
-
-            for rp in candidates {
-                let specificity = Self::pattern_specificity(rp, dialed_digits);
-
-                let dominated =
-                    best.is_none_or(|current| match specificity.cmp(&best_specificity) {
-                        std::cmp::Ordering::Greater => true,
-                        std::cmp::Ordering::Equal => rp.priority() < current.priority(),
-                        std::cmp::Ordering::Less => false,
-                    });
-
-                if dominated {
-                    best = Some(rp);
-                    best_specificity = specificity;
-                }
-            }
-
-            // SBC semantics: first partition with *any* match wins.
-            // Within that partition, the best (most-specific, lowest-priority) pattern is used.
-            if best.is_some() {
-                break;
+            if let Some(rp) = self.best_in_partition(partition_id, dialed_digits) {
+                return SbcRouteOutcome::Routed(self.build_result(rp, dialed_digits, true));
             }
         }
+        SbcRouteOutcome::NoMatch
+    }
 
-        let Some(matched) = best else {
-            return SbcRouteOutcome::NoMatch;
+    /// Routes an emergency number: blocked patterns are left out of the
+    /// search, so a block neither refuses the call nor hides the routes of
+    /// its CSS. Transforms apply only for a [`DialPattern::Exact`] pattern,
+    /// which was written for this number; a prefix or wildcard pattern that
+    /// happens to cover it leaves the number unchanged.
+    ///
+    /// ## 47 CFR 9.16; NIST 800-53 Rev5: CP-8 (Telecommunications Services)
+    ///
+    /// [`DialPattern::Exact`]: crate::dialplan::DialPattern::Exact
+    pub fn route_emergency(&self, digits: &str, css_id: Option<&str>) -> EmergencyRouteOutcome {
+        let ignored_block = match self.route(digits, css_id) {
+            SbcRouteOutcome::Routed(_) | SbcRouteOutcome::NoMatch => None,
+            SbcRouteOutcome::Blocked { pattern_id, .. } => Some(pattern_id),
         };
+        let route = match self.resolve_scope(css_id) {
+            RouteScope::AllBlocks => None,
+            RouteScope::Css(css) => css
+                .partitions()
+                .iter()
+                .find_map(|p| self.best_in_partition(p, digits))
+                .map(|rp| {
+                    let exact = matches!(rp.pattern(), crate::dialplan::DialPattern::Exact(_));
+                    self.build_result(rp, digits, exact)
+                }),
+        };
+        EmergencyRouteOutcome {
+            route,
+            ignored_block,
+        }
+    }
 
-        // 4. Build result
+    /// The CSS a call with `css_id` would use but that does not exist:
+    /// `css_id` itself, else the default. `None` when it resolves, or when
+    /// neither is set.
+    pub fn unresolved_css<'a>(&'a self, css_id: Option<&'a str>) -> Option<&'a str> {
+        css_id
+            .or(self.default_css.as_deref())
+            .filter(|key| !self.css_list.contains_key(*key))
+    }
+
+    /// Which patterns apply to a call with this CSS. A given but unknown CSS
+    /// does not fall back to the default: that would apply a policy nobody
+    /// chose, so it gets the strictest block scope.
+    fn resolve_scope(&self, css_id: Option<&str>) -> RouteScope<'_> {
+        css_id
+            .or(self.default_css.as_deref())
+            .and_then(|key| self.css_list.get(key))
+            .map_or(RouteScope::AllBlocks, RouteScope::Css)
+    }
+
+    /// The most specific enabled pattern of one partition that matches; the
+    /// lowest priority value breaks a tie, then the insertion order.
+    fn best_in_partition(&self, partition_id: &str, digits: &str) -> Option<&RoutePattern> {
+        let mut best: Option<(&RoutePattern, usize)> = None;
+        for rp in self
+            .patterns_in(partition_id)
+            .filter(|rp| !rp.is_blocked() && rp.matches(digits))
+        {
+            let specificity = Self::pattern_specificity(rp, digits);
+            let better = best.is_none_or(|(current, held)| match specificity.cmp(&held) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => rp.priority() < current.priority(),
+                std::cmp::Ordering::Less => false,
+            });
+            if better {
+                best = Some((rp, specificity));
+            }
+        }
+        best.map(|(rp, _)| rp)
+    }
+
+    /// The routing result of `matched`: its route groups and, with
+    /// `transform`, the number after the pattern and list-member transforms.
+    fn build_result(
+        &self,
+        matched: &RoutePattern,
+        dialed_digits: &str,
+        transform: bool,
+    ) -> SbcRoutingResult {
         let mut transforms_applied = Vec::new();
         let mut transformed = dialed_digits.to_string();
-
-        // Apply pattern-level transform
         if !matches!(matched.transform(), crate::dialplan::NumberTransform::None) {
             transformed = matched.transform_number(&transformed);
             transforms_applied.push(format!("pattern({})", matched.id()));
         }
-
-        // 5. Resolve route groups
         let route_group_ids =
             self.resolve_route_groups(matched, &mut transformed, &mut transforms_applied);
-
-        SbcRouteOutcome::Routed(SbcRoutingResult {
+        if !transform {
+            transformed = dialed_digits.to_string();
+            transforms_applied.clear();
+        }
+        SbcRoutingResult {
             pattern_id: matched.id().to_string(),
             partition_id: matched.partition_id().to_string(),
             transformed_number: transformed,
             route_group_ids,
             transforms_applied,
-        })
+        }
+    }
+
+    /// The first blocked pattern of any partition that matches `digits`,
+    /// also one whose partition does not exist. Linear in the number of
+    /// blocked patterns, no allocation.
+    ///
+    /// ## NIST 800-53 Rev5: AC-3 (Access Enforcement)
+    fn blocked_anywhere(&self, digits: &str) -> Option<&RoutePattern> {
+        self.blocked
+            .iter()
+            .filter_map(|&i| self.route_patterns.get(i))
+            .find(|rp| is_block_for(rp, digits))
     }
 
     /// The first blocked pattern in `partition_id` that matches `digits`.
     ///
-    /// Fail-closed for global numbers: `+19005551212` is also tested
-    /// without its `+`, so a block written `1900` catches it (the routing
-    /// key keeps the `+`, see `uc_types::DialedNumber`).
-    ///
     /// ## NIST 800-53 Rev5: AC-3 (Access Enforcement)
     fn blocked_in_partition(&self, partition_id: &str, digits: &str) -> Option<&RoutePattern> {
-        let national = digits.strip_prefix('+');
-        self.patterns_in(partition_id).find(|rp| {
-            rp.is_blocked() && (rp.matches(digits) || national.is_some_and(|n| rp.matches(n)))
-        })
-    }
-
-    /// Returns enabled, non-blocked patterns in the given partition that match `digits`.
-    ///
-    /// Walks only the partition's indexed patterns and does not allocate.
-    fn matching_patterns_in_partition<'a>(
-        &'a self,
-        partition_id: &str,
-        digits: &'a str,
-    ) -> impl Iterator<Item = &'a RoutePattern> {
         self.patterns_in(partition_id)
-            .filter(move |rp| !rp.is_blocked() && rp.matches(digits))
+            .find(|rp| is_block_for(rp, digits))
     }
 
     /// Heuristic specificity score for tie-breaking: longer literal prefix = more specific.
@@ -391,6 +584,25 @@ impl SbcRouter {
         }
 
         Vec::new()
+    }
+}
+
+/// Whether `rp` is a blocked pattern that matches `digits`.
+///
+/// Fail-closed for global numbers: `+19005551212` is also tested without its
+/// `+`, so a block written `1900` catches it (the routing key keeps the `+`,
+/// see `uc_types::DialedNumber`).
+// POAM: POA&M-535 (AC-3, SI-10) a block must be written as the number is dialled; see DEPLOYING.md.
+fn is_block_for(rp: &RoutePattern, digits: &str) -> bool {
+    rp.is_blocked()
+        && (rp.matches(digits) || digits.strip_prefix('+').is_some_and(|n| rp.matches(n)))
+}
+
+/// The refusal for blocked pattern `rp`.
+fn blocked_outcome(rp: &RoutePattern) -> SbcRouteOutcome {
+    SbcRouteOutcome::Blocked {
+        pattern_id: rp.id().to_string(),
+        partition_id: rp.partition_id().to_string(),
     }
 }
 
@@ -869,6 +1081,16 @@ mod tests {
                     reference_route(&router, num, "css"),
                     "round {round} number {num}"
                 );
+                // Without a CSS: blocked exactly when any block matches.
+                let national = num.strip_prefix('+');
+                let any_block = router.route_patterns.iter().find(|rp| {
+                    rp.is_blocked() && (rp.matches(num) || national.is_some_and(|n| rp.matches(n)))
+                });
+                assert_eq!(
+                    outcome_key(&router.route(num, None)),
+                    any_block.map(|rp| (true, rp.id().to_string())),
+                    "round {round} number {num} without a CSS"
+                );
             }
             // Listing by partition agrees with a filter over the full list.
             for p in 0..=parts {
@@ -887,5 +1109,194 @@ mod tests {
                 assert_eq!(by, all);
             }
         }
+    }
+
+    /// Two partitions with a CSS each (`css-a`, `css-b`), a block in `pt-b`
+    /// and one in a partition that does not exist.
+    fn scope_router(default_css: Option<&str>) -> SbcRouter {
+        let mut router = SbcRouter::new();
+        for (css_id, pt) in [("css-a", "pt-a"), ("css-b", "pt-b")] {
+            router.add_partition(Partition::new(pt, pt));
+            let mut css = CallingSearchSpace::new(css_id, css_id);
+            css.add_partition(pt);
+            router.add_css(css);
+        }
+        router.add_route_pattern(
+            RoutePattern::new("route-a", DialPattern::prefix("1"), "pt-a").with_route_group("tg-a"),
+        );
+        router.add_route_pattern(
+            RoutePattern::new("block-b", DialPattern::prefix("1900"), "pt-b").with_block(true),
+        );
+        router.add_route_pattern(
+            RoutePattern::new("block-orphan", DialPattern::prefix("1976"), "pt-gone")
+                .with_block(true),
+        );
+        if let Some(id) = default_css {
+            router.set_default_css(id);
+        }
+        router
+    }
+
+    #[test]
+    fn css_and_default_css_select_blocks_and_routes() {
+        const BLOCKED_IN_B: &str = "19005550100";
+        const ORPHAN: &str = "19765550100";
+        const PLAIN: &str = "12025550100";
+        let blocked = |id: &str| Some((true, id.to_string()));
+        let routed = || Some((false, "route-a".to_string()));
+        // (default CSS, call CSS, number, outcome): the scope table of `route`.
+        for (default, css, number, expected) in [
+            // Known CSS: its own blocks and routes, whatever the default.
+            (None, Some("css-a"), BLOCKED_IN_B, routed()),
+            (Some("css-b"), Some("css-a"), BLOCKED_IN_B, routed()),
+            (None, Some("css-b"), BLOCKED_IN_B, blocked("block-b")),
+            // No CSS and no default: every block, no route.
+            (None, None, BLOCKED_IN_B, blocked("block-b")),
+            (None, None, ORPHAN, blocked("block-orphan")),
+            (None, None, PLAIN, None),
+            // No CSS, known default: that CSS.
+            (Some("css-a"), None, BLOCKED_IN_B, routed()),
+            (Some("css-b"), None, BLOCKED_IN_B, blocked("block-b")),
+            // No CSS, unknown default: every block, no route.
+            (Some("nope"), None, BLOCKED_IN_B, blocked("block-b")),
+            (Some("nope"), None, PLAIN, None),
+            // Unknown CSS never falls back to the default.
+            (
+                Some("css-a"),
+                Some("nope"),
+                BLOCKED_IN_B,
+                blocked("block-b"),
+            ),
+            (Some("css-a"), Some("nope"), PLAIN, None),
+        ] {
+            let sbc = scope_router(default);
+            assert_eq!(
+                outcome_key(&sbc.route(number, css)),
+                expected,
+                "default {default:?} css {css:?} number {number}"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_css_and_default_state_are_reported_and_heal() {
+        let mut router = scope_router(Some("later"));
+        assert_eq!(router.unresolved_css(None), Some("later"));
+        assert_eq!(router.unresolved_css(Some("css-a")), None);
+        assert_eq!(router.unresolved_css(Some("nope")), Some("nope"));
+        assert_eq!(router.stats().default_css, DefaultCssState::Unknown);
+        router.add_css(CallingSearchSpace::new("later", "later"));
+        assert_eq!(router.unresolved_css(None), None);
+        let stats = router.stats();
+        assert_eq!((stats.patterns, stats.blocked, stats.css), (3, 2, 3));
+        assert_eq!(stats.default_css, DefaultCssState::Known);
+        assert_eq!(SbcRouter::new().stats(), SbcRouterStats::default());
+        assert_eq!(SbcRouter::new().unresolved_css(None), None);
+    }
+
+    #[test]
+    fn upsert_replaces_in_place_and_keeps_ids_unique() {
+        let mut router = scope_router(None);
+        // The block becomes a route in another partition: index follows.
+        let old = router.upsert_route_pattern(
+            RoutePattern::new("block-b", DialPattern::prefix("1900"), "pt-a")
+                .with_route_group("tg-b"),
+        );
+        assert!(old.is_some_and(|p| p.is_blocked()));
+        assert_eq!(router.stats().patterns, 3);
+        assert!(!router.route("19005550100", None).is_blocked());
+        assert_eq!(
+            outcome_key(&router.route("19005550100", Some("css-a"))),
+            Some((false, "block-b".to_string()))
+        );
+        // Adding a known id twice leaves one copy, so one removal is enough.
+        for _ in 0..2 {
+            router.add_route_pattern(
+                RoutePattern::new("block-b", DialPattern::prefix("1900"), "pt-b").with_block(true),
+            );
+        }
+        assert!(router.get_route_pattern("block-b").is_some());
+        assert!(router.remove_route_pattern("block-b").is_some());
+        assert!(router.remove_route_pattern("block-b").is_none());
+        assert!(!router.route("19005550100", None).is_blocked());
+    }
+
+    /// One update that adds, replaces and moves patterns leaves the same
+    /// router as the same changes one at a time.
+    #[test]
+    fn a_batch_update_equals_single_updates() {
+        let pattern = |id: usize, partition: &str, blocked| {
+            let prefix = DialPattern::prefix(format!("19{id:02}"));
+            RoutePattern::new(format!("p{id}"), prefix, partition)
+                .with_route_group("tg")
+                .with_block(blocked)
+        };
+        let changes = || {
+            (0..40)
+                .map(|i| pattern(i % 25, ["pt-a", "pt-b"][i % 2], i % 3 == 0))
+                .collect::<Vec<_>>()
+        };
+        let (mut single, mut batch) = (scope_router(None), scope_router(None));
+        for change in changes() {
+            single.add_route_pattern(change);
+        }
+        let replaced = batch.update_patterns(|patterns| {
+            let replaced = changes()
+                .into_iter()
+                .filter_map(|change| patterns.upsert(change))
+                .count();
+            assert!(patterns.get("p24").is_some());
+            replaced
+        });
+        assert_eq!(replaced, 15);
+        assert_eq!(single.by_id, batch.by_id);
+        assert_eq!(single.blocked, batch.blocked);
+        assert_eq!(single.by_partition, batch.by_partition);
+        for i in 0..25 {
+            let digits = format!("19{i:02}5550100");
+            for css in [None, Some("css-a")] {
+                assert_eq!(
+                    outcome_key(&single.route(&digits, css)),
+                    outcome_key(&batch.route(&digits, css)),
+                    "{digits} {css:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn emergency_route_skips_blocks_and_transforms_only_exact_patterns() {
+        let strip = || NumberTransform::strip_prefix(1);
+        let mut router = SbcRouter::new();
+        router.add_route_pattern(
+            RoutePattern::new("block-9", DialPattern::prefix("9"), "pt").with_block(true),
+        );
+        router.add_route_pattern(
+            RoutePattern::new("route-9", DialPattern::prefix("9"), "pt")
+                .with_route_group("tg")
+                .with_transform(strip()),
+        );
+        let mut css = CallingSearchSpace::new("css", "css");
+        css.add_partition("pt");
+        router.add_css(css);
+        let out = router.route_emergency("911", Some("css"));
+        assert_eq!(out.ignored_block.as_deref(), Some("block-9"));
+        let route = out.route.unwrap();
+        assert_eq!(route.route_group_ids, vec!["tg"]);
+        assert_eq!(route.transformed_number, "911");
+        assert_eq!(route.transforms_applied.len(), 0);
+        // An exact pattern was written for this number: transform applies.
+        router.add_route_pattern(
+            RoutePattern::new("route-911", DialPattern::exact("911"), "pt")
+                .with_route_group("psap")
+                .with_transform(NumberTransform::add_prefix("+1")),
+        );
+        let route = router.route_emergency("911", Some("css")).route.unwrap();
+        assert_eq!(route.transformed_number, "+1911");
+        // Without a CSS there is no route, and the block is still reported.
+        let out = router.route_emergency("911", None);
+        assert!(out.route.is_none());
+        assert_eq!(out.ignored_block.as_deref(), Some("block-9"));
+        assert!(router.route("911", Some("css")).is_blocked());
     }
 }

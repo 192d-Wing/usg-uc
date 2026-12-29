@@ -37,8 +37,8 @@
 
 use super::{
     CallAddresses, LegHiding, ProcessResult, ReleasedInvite, SipStack, audit,
-    create_response_from_request, extract_param, host_port, is_sdp_content_type, is_sip_token,
-    lock_leaf, sanitize_remote_target,
+    create_response_from_request, host_port, is_sdp_content_type, is_sip_token, lock_leaf,
+    sanitize_remote_target,
 };
 use crate::flow::Flow;
 use crate::recording::{
@@ -1016,7 +1016,7 @@ impl SipStack {
         let Some(tag) = resp
             .headers
             .get_value(&HeaderName::To)
-            .and_then(|t| extract_param(t, "tag"))
+            .and_then(proto_sip::header_tag)
             .filter(|t| is_sip_token(t))
             .map(str::to_string)
         else {
@@ -1180,7 +1180,7 @@ impl SipStack {
                 && l.state == RsState::Established
                 && l.remote_tag.is_some()
                 && req.headers.from_tag() == l.remote_tag
-                && req.headers.to_tag().as_deref() == extract_param(&l.from, "tag")
+                && req.headers.to_tag().as_deref() == proto_sip::header_tag(&l.from)
         });
         if !in_dialog {
             warn!(
