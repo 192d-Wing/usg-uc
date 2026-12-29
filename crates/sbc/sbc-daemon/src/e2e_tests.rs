@@ -154,7 +154,7 @@ enabled = true
 listen_addr = "{grpc}"
 {config}"#
         );
-        std::fs::write(&path, toml).unwrap();
+        tokio::fs::write(&path, toml).await.unwrap();
         let stores = ConfigStores::in_memory(tables).unwrap();
         // A `Runtime` is not `Send`: it is made and run on one thread, which
         // drives it with `block_on` as `main` does.

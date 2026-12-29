@@ -1136,29 +1136,34 @@ async fn the_seed_dids_go_on_where_the_last_attempt_ended() {
 /// the others.
 #[tokio::test]
 async fn names_are_looked_up_at_the_same_time() {
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Condvar, Mutex, PoisonError};
     const NAMES: usize = 8;
     let groups: Vec<Value> = (0..NAMES)
         .map(|n| trunk_group(&format!("g{n}"), &format!("host-{n}.invalid")))
         .collect();
-    let (started, together) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let started = Arc::new((Mutex::new(0_usize), Condvar::new()));
+    let together = Arc::new(Mutex::new(0_usize));
     let resolve = {
         let (started, together) = (Arc::clone(&started), Arc::clone(&together));
+        // Runs on a blocking thread, as the system resolver does.
         move |_: &str| {
-            started.fetch_add(1, SeqCst);
-            for _ in 0..100 {
-                if started.load(SeqCst) == NAMES {
-                    together.fetch_add(1, SeqCst);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            let (count, changed) = &*started;
+            let mut running = count.lock().unwrap_or_else(PoisonError::into_inner);
+            *running += 1;
+            changed.notify_all();
+            let (running, wait) = changed
+                .wait_timeout_while(running, Duration::from_secs(1), |n| *n < NAMES)
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(running);
+            if !wait.timed_out() {
+                *together.lock().unwrap_or_else(PoisonError::into_inner) += 1;
             }
             Vec::new()
         }
     };
     let limit = Duration::from_secs(60);
     let _ = api_server::resolve_saved_hosts(&groups, limit, resolve).await;
-    assert_eq!(together.load(SeqCst), NAMES);
+    assert_eq!(*together.lock().unwrap(), NAMES);
 }
 
 /// PERF-010: an IP address is not looked up, so it does not wait for names
