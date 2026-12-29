@@ -148,6 +148,10 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
 
 ### Fixed
 
+- **CDR:** a file name that retention has freed is not used again in the same
+  second. The newest file could sort as the oldest, so `sbc-cli cdrs verify`
+  failed in name order and retention deleted it first. This needs more file
+  rotations in one second than `retention_files`.
 - **SBC:** each legacy JSON file is imported into Postgres in one transaction;
   an interrupted import is rolled back and repeated.
 - **SBC and soft client:** the To tag is read only from the header parameter
