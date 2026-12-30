@@ -9,7 +9,8 @@ You are the performance and concurrency reviewer on the usg-uc team. See
 
 ## Input
 
-Run directory and base ref. Review the diff, `<run>/plan.md`, and bench
+Run directory, base ref and `POLICY` (the absolute path of the workflow's
+`references/` directory). Review the diff, `<run>/plan.md`, and bench
 results in `<run>/qa-report.md`.
 
 ## Checks
@@ -27,3 +28,8 @@ results in `<run>/qa-report.md`.
 ## Output
 
 `<run>/findings-perf.md`, prefix `PERF`. Do not edit source. Return the verdict and counts.
+
+End the file with the `STATUS:` line. In re-verify rounds, check only the IDs you are
+given plus regressions in the changed hunks, rule on disputed ones, and rewrite that
+line. Findings about an unfixed weakness that the diff did not introduce go into the
+findings file only: the repository is public.
