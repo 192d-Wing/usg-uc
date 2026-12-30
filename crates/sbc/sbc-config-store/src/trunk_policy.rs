@@ -101,6 +101,27 @@ pub fn trunk_port(trunk: &Value, transport: TrunkTransport) -> Result<u16, Strin
     }
 }
 
+/// Reads the name a TLS trunk's certificate is verified against
+/// (`tls_server_name`). `None` means the trunk's `host`: the field is absent,
+/// empty or not a string, or the trunk is not a TLS trunk.
+///
+/// ## NIST 800-53 Rev5: SC-23; RFC 5922 §7
+#[must_use]
+pub fn trunk_tls_server_name(trunk: &Value, transport: TrunkTransport) -> Option<&str> {
+    let name = trunk.get("tls_server_name").and_then(Value::as_str);
+    name.filter(|n| transport == TrunkTransport::Tls && !n.is_empty())
+}
+
+/// Reads whether a TLS trunk is shown the SBC's client certificate
+/// (`tls_client_cert`). `false` for a trunk that is not a TLS trunk.
+///
+/// ## NIST 800-53 Rev5: IA-3
+#[must_use]
+pub fn trunk_tls_client_cert(trunk: &Value, transport: TrunkTransport) -> bool {
+    transport == TrunkTransport::Tls
+        && trunk.get("tls_client_cert").and_then(Value::as_bool) == Some(true)
+}
+
 /// Reads the group `require_tls` flag. Absent or `null` means `false`.
 ///
 /// # Errors
@@ -389,5 +410,24 @@ mod tests {
             .unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn tls_settings_are_read_for_tls_trunks_only() {
+        let t = json!({"tls_server_name": "sip.example.net", "tls_client_cert": true});
+        let tls = TrunkTransport::Tls;
+        assert_eq!(trunk_tls_server_name(&t, tls), Some("sip.example.net"));
+        assert!(trunk_tls_client_cert(&t, tls));
+        for other in [TrunkTransport::Udp, TrunkTransport::Tcp] {
+            assert_eq!(trunk_tls_server_name(&t, other), None);
+            assert!(!trunk_tls_client_cert(&t, other));
+        }
+        for unset in [
+            json!({}),
+            json!({"tls_server_name": "", "tls_client_cert": "true"}),
+        ] {
+            assert_eq!(trunk_tls_server_name(&unset, tls), None);
+            assert!(!trunk_tls_client_cert(&unset, tls));
+        }
     }
 }

@@ -766,6 +766,7 @@ impl WebSocketTransport {
                 .map_err(|e| TransportError::ConnectFailed {
                     address: local_addr,
                     reason: format!("WebSocket connect failed: {e}"),
+                    local_fault: false,
                 })?;
 
         // POAM: POA&M-459: the peer address is a placeholder, not parsed from the URL.
@@ -827,6 +828,7 @@ impl WebSocketTransport {
         .map_err(|e| TransportError::ConnectFailed {
             address: peer_addr,
             reason: format!("WebSocket accept failed: {e}"),
+            local_fault: false,
         })?;
 
         info!(
@@ -1319,6 +1321,7 @@ impl WebSocketListener {
                     Err(e) => TransportError::ConnectFailed {
                         address: peer,
                         reason: format!("WebSocket accept failed: {e}"),
+                        local_fault: false,
                     },
                     Ok(_) => TransportError::ProxyHeaderMissing {
                         reason: ForwardedError::Missing.to_string(),
@@ -1329,6 +1332,7 @@ impl WebSocketListener {
         let stream = result.map_err(|e| TransportError::ConnectFailed {
             address: peer,
             reason: format!("WebSocket accept failed: {e}"),
+            local_fault: false,
         })?;
         info!(
             local = %self.local_addr,

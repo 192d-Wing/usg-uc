@@ -349,6 +349,34 @@ fn qa_helm_render_trunk_agent_with_mtls() {
     assert_eq!(from, vec!["api".to_string(), "trunk-agent".to_string()]);
 }
 
+/// The trunk agent verifies TLS trunks against the daemon's trust anchors,
+/// from a Secret or a `ConfigMap`.
+#[test]
+#[ignore = "requires the helm binary; run with --ignored"]
+fn helm_render_trunk_agent_has_the_trunk_ca() {
+    let agent = |sets: &[&str]| {
+        let sets: Vec<&str> = [SBC_ISSUER, "sbcTrunkAgent.enabled=true"]
+            .iter()
+            .chain(sets)
+            .copied()
+            .collect();
+        let out = must_render(sbc(&sets), "trunk agent");
+        let name = format!("{}-trunk-agent", fullname(&out));
+        get(&out, "Deployment", &name).to_string()
+    };
+    assert!(env_entry(&agent(&[]), "SBC_TRUNK_TLS_CA_FILE").is_none());
+    for (set, volume) in [
+        ("sbcDaemon.trunkTls.caSecretName=cas", "secretName: cas"),
+        ("sbcDaemon.trunkTls.caConfigMap=cac", "name: cac"),
+    ] {
+        let agent = agent(&[set]);
+        let env = env_entry(&agent, "SBC_TRUNK_TLS_CA_FILE").expect("the CA setting");
+        assert!(env.contains("/etc/sbc/trunk-ca/ca.pem"), "{env}");
+        assert!(agent.contains("mountPath: /etc/sbc/trunk-ca"), "{agent}");
+        assert!(agent.contains(volume), "{agent}");
+    }
+}
+
 #[test]
 #[ignore = "requires the helm binary; run with --ignored"]
 fn qa_helm_render_plaintext_wildcard_listen_fails() {

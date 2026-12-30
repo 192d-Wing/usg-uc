@@ -967,7 +967,12 @@ impl Runtime {
             (app_state.trunk_monitor.clone(), app_state.sip_stack.clone())
         {
             spawn_trunk_health_feed(&monitor, stack, signal.clone());
-            start_config_trunk_monitors(&monitor, &config_trunk_groups, zone_registry.as_deref());
+            start_config_trunk_monitors(
+                &monitor,
+                &config_trunk_groups,
+                zone_registry.as_deref(),
+                server.flows(),
+            );
         }
 
         // The saved configuration: seed file, JSON files, database. The
@@ -1385,12 +1390,16 @@ fn audit_sink_options(l: &sbc_config::schema::LoggingConfig) -> uc_audit::sink::
 
 /// Starts OPTIONS monitoring for config-file trunks with
 /// `options_ping_enabled` (API-created trunks start theirs in
-/// `api_server::start_trunk_services`). Pings leave from the trunk group's
-/// zone, else `outside`, else `inside`, matching the API path.
+/// `api_server::start_trunk_services`). Each trunk is pinged over its own
+/// protocol. UDP pings leave from the trunk group's zone, else `outside`,
+/// else `inside`, matching the API path.
+///
+/// ## NIST 800-53 Rev5: SC-8, SI-4
 fn start_config_trunk_monitors(
     monitor: &crate::trunk_monitor::TrunkMonitor,
     groups: &[sbc_config::TrunkGroupConfig],
     zones: Option<&crate::zone::ResolvedZoneRegistry>,
+    flows: &crate::flows::FlowTable,
 ) {
     for group in groups {
         let bind_ip = zones.and_then(|zr| {
@@ -1406,6 +1415,12 @@ fn start_config_trunk_monitors(
                 trunk_id: trunk.id.clone(),
                 host: trunk.host.clone(),
                 port: trunk.port,
+                transport: crate::trunk_ping::transport(
+                    Some(flows),
+                    crate::sip_stack::trunk_protocol_from_config(&trunk.protocol),
+                    trunk.tls_server_name.as_deref().unwrap_or(&trunk.host),
+                    trunk.tls_client_cert,
+                ),
                 interval_secs: trunk.options_ping_interval_secs,
                 bind_ip,
             });

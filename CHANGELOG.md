@@ -156,6 +156,30 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
 
 ### Fixed
 
+- **SBC:** the OPTIONS health monitor no longer marks working trunks down.
+  - Trunks are pinged over their own `protocol` (UDP, TCP or TLS) and on IPv6.
+    Before, every ping was UDP over IPv4, so a `tcp`, `tls` or IPv6 trunk with
+    `options_ping_enabled` never answered and calls skipped it. TLS pings use
+    the trust anchors, CRLs, server name and client certificate of the trunk's
+    calls and never fall back to cleartext. The first ping of such a trunk is
+    a new connection the carrier will see.
+  - A trunk that cannot be pinged that way keeps an unknown health and stays in
+    use, with a warning in the log. `sbc-cli trunk list` shows `unknown`
+    instead of `down` for a trunk without a ping result.
+  - UDP pings leave from a port of their own, not from the SIP port of the
+    zone address. Firewalls that allow only source port 5060 toward a carrier need a rule.
+  - A provisional response (1xx) no longer counts as a failed ping, and a UDP
+    ping without an answer is sent again within its 5 seconds, so one lost
+    datagram does not mark a trunk down.
+  - A ping the SBC itself cannot send (no local address, a trunk name that does
+    not resolve, a local limit) does not mark a trunk down.
+  - A restart of `sbc-trunk-agent` no longer marks trunks down until their
+    first ping.
+- **SBC trunk agent:** new `SBC_TRUNK_TLS_CA_FILE` and
+  `SBC_TRUNK_TLS_MIN_VERSION` for pinging `tls` trunks. The Helm chart mounts
+  the CA of `sbcDaemon.trunkTls` in the agent. Without a CA the agent does not
+  ping `tls` trunks. A trunk without a `port` is pinged on the default port of
+  its protocol (5061 for `tls`).
 - **CDR:** a file name that retention has freed is not used again in the same
   second. The newest file could sort as the oldest, so `sbc-cli cdrs verify`
   failed in name order and retention deleted it first. This needs more file
