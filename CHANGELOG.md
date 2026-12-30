@@ -73,6 +73,8 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
 
 - serde_json 1.0.152 → 1.0.157 (lock only), fixing RUSTSEC-2026-0649,
   RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+- zbus 4.4.0 leaves the lock file (RUSTSEC-2026-0724). It was an optional
+  dependency of `keyring` 3 that no build compiled.
 - **SBC: saved route-pattern blocks are enforced on live calls.** In 0.9.0 to
   0.11.0 the daemon accepted and stored blocked patterns but did not apply them
   to calls, so numbers an operator had blocked could still be called. The API,
@@ -145,6 +147,12 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
   `emergency-number-registration`; new action `ROUTE_POLICY`.
 - **CDR:** the schema is unchanged. Calls refused by a block, by upgrade note 4
   or while the routing policy is not loaded have release cause `policy_denied`.
+
+### Changed
+
+- The soft client stores digest passwords and refresh tokens through
+  `keyring-core` and one store crate per platform in place of `keyring` 3.
+  The entries are the same, so saved secrets stay readable.
 
 ### Fixed
 
