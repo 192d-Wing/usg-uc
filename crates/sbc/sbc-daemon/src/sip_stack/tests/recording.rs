@@ -1719,7 +1719,7 @@ async fn cross_group_fixture(tweak: impl FnOnce(&mut RecordingSettings)) -> Fixt
     css.add_partition("pt");
     sbc.add_css(css);
     sbc.set_default_css("css");
-    stack.set_sbc_router(Arc::new(RwLock::new(sbc)));
+    *stack.sbc_router().write().await = sbc;
     stack
         .register_inbound_trunk(
             "pbx",

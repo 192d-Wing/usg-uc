@@ -141,8 +141,9 @@ impl TrunkHealthServiceImpl {
     async fn register_trunk_by_id(&self, trunk_id: String) -> RegisterTrunkResponse {
         // Look up the trunk's credentials. Same fall-through logic the
         // REST handler used: Postgres first, MemStore fallback.
-        let groups: Vec<serde_json::Value> = if let Some(ref store) = self.state.trunk_group_store {
-            store.list().await.unwrap_or_default()
+        let groups: Vec<serde_json::Value> = if let Some(stores) = self.state.config_stores() {
+            // POAM: POA&M-533 (SI-11) a database error is reported as "no such trunk".
+            stores.trunk_groups.list().await.unwrap_or_default()
         } else {
             let mem = self.state.mem_store.read().await;
             mem.trunk_groups.values().cloned().collect()

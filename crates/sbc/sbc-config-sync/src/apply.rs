@@ -20,7 +20,9 @@ use sqlx::{Postgres, Row, Transaction};
 
 use central_config_store::{Change, ChangeOp, ConfigTable, Snapshot, UploadChange};
 use sbc_config_store::origin::{is_central_sql, is_local_sql};
-use sbc_config_store::{DirectoryNumber, PostgresPhoneStore};
+use sbc_config_store::{
+    DirectoryNumber, PostgresPhoneStore, RoutePolicyError, RoutePolicyKind, route_policy,
+};
 
 use serde_json::{Map, json};
 
@@ -216,6 +218,7 @@ async fn upsert_local(
                 .await?;
         }
         json_table => {
+            warn_unusable_routing_row(json_table, id, payload);
             let sql = format!(
                 "INSERT INTO {tbl} (id, data, revision, deleted, updated_by, site_code)
                  VALUES ($1, $2, $3, FALSE, $4, $5)
@@ -240,6 +243,39 @@ async fn upsert_local(
         }
     }
     Ok(())
+}
+
+/// Logs a routing row the daemon will refuse. It is stored all the same: the
+/// site copy must not diverge from central, and the daemon decides what it
+/// installs.
+///
+/// ## NIST 800-53 Rev5: SI-10 (Information Input Validation), CM-6
+fn warn_unusable_routing_row(table: ConfigTable, id: &str, payload: &Value) {
+    if let Some(error) = routing_row_error(table, payload) {
+        tracing::warn!(
+            table = table.name(),
+            id,
+            %error,
+            "Routing row from central is not valid; stored, but the SBC daemon will not apply it as sent"
+        );
+    }
+}
+
+/// Why the daemon would refuse this row; `None` for valid rows and for
+/// tables that hold no routing policy.
+fn routing_row_error(table: ConfigTable, payload: &Value) -> Option<RoutePolicyError> {
+    let kind = match table {
+        ConfigTable::SbcPartitions => RoutePolicyKind::Partition,
+        ConfigTable::SbcCallingSearchSpaces => RoutePolicyKind::CallingSearchSpace,
+        ConfigTable::SbcRoutePatterns => RoutePolicyKind::RoutePattern,
+        ConfigTable::SbcRouteLists => RoutePolicyKind::RouteList,
+        ConfigTable::Phones
+        | ConfigTable::DirectoryNumbers
+        | ConfigTable::TrunkGroups
+        | ConfigTable::DialPlans
+        | ConfigTable::SiteTelephonyConfig => return None,
+    };
+    route_policy::validate(kind, payload).err()
 }
 
 /// Tombstone one row (idempotent; a no-op if the row never reached this
@@ -456,4 +492,20 @@ async fn set_applied_epoch(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unusable_routing_rows_are_reported() {
+        let bad = json!({"id": "p", "partition_id": "pt", "pattern": "9", "blocked": "yes"});
+        let error = routing_row_error(ConfigTable::SbcRoutePatterns, &bad);
+        assert_eq!(error.map(|e| e.field()), Some("blocked"));
+        let good = json!({"id": "p", "partition_id": "pt", "pattern": "9", "blocked": true});
+        assert!(routing_row_error(ConfigTable::SbcRoutePatterns, &good).is_none());
+        assert!(routing_row_error(ConfigTable::SbcRouteLists, &json!({"id": ""})).is_some());
+        assert!(routing_row_error(ConfigTable::DialPlans, &json!({})).is_none());
+    }
 }

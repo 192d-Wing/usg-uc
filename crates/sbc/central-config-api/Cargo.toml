@@ -53,6 +53,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 uc-transport = { workspace = true, default-features = false, features = ["https-client"] }
 
 [dev-dependencies]
+central-config-store = { path = "../central-config-store", features = ["test-support"] }
 uc-audit = { workspace = true, features = ["test-capture"] }
 tower = { workspace = true, features = ["util"] }
 http-body-util.workspace = true

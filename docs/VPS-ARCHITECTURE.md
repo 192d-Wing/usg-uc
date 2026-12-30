@@ -92,7 +92,7 @@ it:
   translation when the number changed: the policy rules run again with the
   translated callee, and only an explicit deny rule rejects (no rate-limit
   token, no callee slot, emergency calls skipped). The SIP stack also
-  re-checks the CSS route-pattern blocks on the translated number.
+  re-checks the applicable route-pattern blocks on the translated number.
 
 - **`CallAttempt`** (`context.rs`) — what the daemon hands the engine:
   source IP, caller/callee numbers, URIs, call direction (trunk-inbound vs.

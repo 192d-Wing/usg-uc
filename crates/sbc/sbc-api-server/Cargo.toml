@@ -82,6 +82,8 @@ nix = { workspace = true, features = ["fs", "user"] }
 # Paused clock for the login lockout window tests.
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
+# In-memory routing stores, so the write path is tested without a database.
+sbc-config-store = { workspace = true, features = ["test-support"] }
 uc-user-mgmt = { path = "../../uc/uc-user-mgmt", default-features = false, features = ["postgres", "encryption", "sqlite"] }
 uc-audit = { workspace = true, features = ["test-capture"] }
 # Router-level OIDC tests: mint ES384 tokens against a static JWKS.

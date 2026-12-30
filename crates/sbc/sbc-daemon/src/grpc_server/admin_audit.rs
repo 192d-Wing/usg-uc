@@ -9,7 +9,8 @@
 //! it is stripped of control characters and capped before it is recorded.
 //!
 //! Refresh notifications (`Sync*`) are not audited here: the writer
-//! (sbc-api) audits the change itself.
+//! (sbc-api) audits the change itself. The exception is a routing-policy row
+//! the daemon refuses: it is recorded with its gRPC code.
 //!
 //! ## NIST 800-53 Rev5: AU-2, AU-3, AU-12 (event logging, content, generation)
 

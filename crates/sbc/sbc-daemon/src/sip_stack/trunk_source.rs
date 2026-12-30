@@ -177,6 +177,15 @@ impl InboundTrunkMap {
         ips
     }
 
+    /// The CSS ids the trunk groups name.
+    #[must_use]
+    pub fn css_ids(&self) -> std::collections::BTreeSet<String> {
+        self.by_source
+            .values()
+            .filter_map(|(_, css)| css.clone())
+            .collect()
+    }
+
     /// Drops every entry of trunk group `group`.
     pub fn remove_group(&mut self, group: &str) {
         self.by_source.retain(|_, (g, _)| g != group);

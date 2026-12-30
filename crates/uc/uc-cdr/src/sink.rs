@@ -24,6 +24,8 @@ const RESUME_TAIL_BYTES: u64 = 256 * 1024;
 
 /// Newest files examined for a resume point before startup fails.
 const RESUME_MAX_FILES: usize = 8;
+/// Highest `_NNN` counter of a file name. A fourth digit would sort wrong.
+const MAX_NAME_COUNTER: u32 = 999;
 
 /// Delay between syslog reconnect attempts.
 const SYSLOG_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
@@ -158,6 +160,8 @@ pub struct FileSink {
     cfg: FileSinkConfig,
     node_id: String,
     current: Option<OpenCdrFile>,
+    /// Timestamp and `_NNN` counter of the newest file name used.
+    last_name: Option<(String, u32)>,
     observer: Option<Arc<dyn CdrObserver>>,
     rotations: u64,
     deleted_age: AtomicU64,
@@ -214,6 +218,7 @@ impl FileSink {
             cfg,
             node_id: node_id.to_string(),
             current: None,
+            last_name: None,
             observer,
             rotations: 0,
             deleted_age: AtomicU64::new(0),
@@ -348,18 +353,35 @@ impl FileSink {
         )))
     }
 
-    fn file_name(&self, now: SystemTime) -> PathBuf {
-        let ts = chrono::DateTime::<chrono::Utc>::from(now).format("%Y%m%dT%H%M%S");
+    /// Name for a new file, with its timestamp and `_NNN` counter.
+    ///
+    /// A counter is never used twice in one second, also when retention has
+    /// deleted its file: the newest file would sort as the oldest, fail
+    /// verification in name order and be deleted next.
+    ///
+    /// ## NIST 800-53 Rev5: AU-9 (Protection of Audit Information), AU-11
+    fn file_name(&self, now: SystemTime) -> io::Result<(PathBuf, String, u32)> {
+        let ts = chrono::DateTime::<chrono::Utc>::from(now)
+            .format("%Y%m%dT%H%M%S")
+            .to_string();
         let ext = self.cfg.format.extension();
         let base = format!("{}{ts}", self.prefix());
-        let mut path = self.cfg.directory.join(format!("{base}.{ext}"));
-        let mut n = 1u32;
-        // `_NNN` sorts after `.ext`, keeping lexical order chronological.
-        while path.exists() && n < 1000 {
-            path = self.cfg.directory.join(format!("{base}_{n:03}.{ext}"));
-            n += 1;
+        let first = match &self.last_name {
+            Some((last, n)) if *last == ts => n + 1,
+            _ => 0,
+        };
+        for n in first..=MAX_NAME_COUNTER {
+            // `_NNN` sorts after `.ext`, keeping lexical order chronological.
+            let name = match n {
+                0 => format!("{base}.{ext}"),
+                n => format!("{base}_{n:03}.{ext}"),
+            };
+            let path = self.cfg.directory.join(name);
+            if !path.exists() {
+                return Ok((path, ts, n));
+            }
         }
-        path
+        Err(io::Error::other("too many CDR files opened in one second"))
     }
 
     fn open_new(
@@ -368,7 +390,7 @@ impl FileSink {
         first_sequence: u64,
         now: SystemTime,
     ) -> CdrResult<()> {
-        let path = self.file_name(now);
+        let (path, ts, counter) = self.file_name(now)?;
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -377,6 +399,7 @@ impl FileSink {
             opts.mode(0o640);
         }
         let file = opts.open(&path)?;
+        self.last_name = Some((ts, counter));
         let header = format::stream_header(
             self.cfg.stream,
             &self.node_id,
@@ -1259,6 +1282,40 @@ mod tests {
             .unwrap();
         }
         assert!(FileSink::open(cfg(dir.path()), "n1", true, None).is_err());
+    }
+
+    /// Retention frees the names of deleted files. A later file of the same
+    /// second must not take one, or it sorts as the oldest.
+    /// NIST 800-53 Rev5: AU-9, AU-11
+    #[test]
+    fn names_of_deleted_files_are_not_used_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(dir.path());
+        c.retention_files = 2;
+        let (mut sink, _) = FileSink::open(c, "n1", true, None).unwrap();
+        let now = SystemTime::now() + Duration::from_secs(60);
+        let mut opened = Vec::new();
+        for _ in 0..6 {
+            sink.close_current().unwrap();
+            sink.open_new("", 0, now).unwrap();
+            opened.push(sink.current_path().unwrap().to_path_buf());
+        }
+        assert!(opened.is_sorted_by(|a, b| a < b), "{opened:?}");
+        assert!(!opened[0].exists(), "retention deleted the first file");
+        assert_eq!(sink.list_files().unwrap(), opened[3..]);
+    }
+
+    #[test]
+    fn more_files_in_one_second_than_names_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut sink, _) = FileSink::open(cfg(dir.path()), "n1", true, None).unwrap();
+        let now = SystemTime::now() + Duration::from_secs(60);
+        let (_, ts, _) = sink.file_name(now).unwrap();
+        sink.last_name = Some((ts.clone(), MAX_NAME_COUNTER - 1));
+        assert_eq!(sink.file_name(now).unwrap().2, MAX_NAME_COUNTER);
+        sink.last_name = Some((ts, MAX_NAME_COUNTER));
+        assert!(sink.file_name(now).is_err());
+        assert!(sink.file_name(now + Duration::from_secs(1)).is_ok());
     }
 
     #[test]

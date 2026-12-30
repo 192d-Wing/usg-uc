@@ -288,6 +288,50 @@ impl Router {
         self.trunk_groups.get(id)
     }
 
+    /// Whether one of `group_ids` has a trunk, usable at the moment or not.
+    pub fn any_has_trunk<'a>(&self, group_ids: impl IntoIterator<Item = &'a str>) -> bool {
+        group_ids
+            .into_iter()
+            .filter_map(|id| self.trunk_groups.get(id))
+            .any(|group| group.trunk_count() > 0)
+    }
+
+    /// Whether [`Self::route_call`] would find a trunk group with a trunk,
+    /// usable at the moment or not. Reserves and counts nothing.
+    pub fn has_route(&self, ctx: &CallRouteContext<'_>) -> bool {
+        let matched = self.match_call(ctx);
+        let default = self.config.default_trunk_group.as_deref();
+        let group = matched
+            .as_ref()
+            .map(|entry| entry.trunk_group.as_str())
+            .or_else(|| default.filter(|_| Self::default_group_serves(ctx)));
+        self.any_has_trunk(group)
+    }
+
+    /// The entry of the active dial plan for a call, if dial plans are used.
+    fn match_call(&self, ctx: &CallRouteContext<'_>) -> Option<DialPlanResult> {
+        let plan = self
+            .active_dial_plan()
+            .filter(|_| self.config.use_dial_plan)?;
+        plan.match_extended(
+            ctx.destination,
+            ctx.domain,
+            ctx.direction,
+            ctx.source_trunk_group,
+        )
+    }
+
+    /// NIST 800-53 Rev5: AC-4: the default trunk group does not serve
+    /// inbound calls.
+    fn default_group_serves(ctx: &CallRouteContext<'_>) -> bool {
+        ctx.direction != Direction::Inbound
+    }
+
+    /// Whether any trunk group has a trunk.
+    pub fn has_trunks(&self) -> bool {
+        self.trunk_groups.values().any(|g| g.trunk_count() > 0)
+    }
+
     /// Gets a mutable trunk group.
     pub fn get_trunk_group_mut(&mut self, id: &str) -> Option<&mut TrunkGroup> {
         self.trunk_groups.get_mut(id)
@@ -310,19 +354,8 @@ impl Router {
         admission: Admission,
         tls_only: bool,
     ) -> RoutingResult<RoutingDecision> {
-        let dial_plan_result = if self.config.use_dial_plan {
-            self.active_dial_plan().and_then(|plan| {
-                plan.match_extended(
-                    ctx.destination,
-                    ctx.domain,
-                    ctx.direction,
-                    ctx.source_trunk_group,
-                )
-            })
-        } else {
-            None
-        };
-        let allow_default = ctx.direction != Direction::Inbound;
+        let dial_plan_result = self.match_call(ctx);
+        let allow_default = Self::default_group_serves(ctx);
         self.route_with_dial_plan_result(
             ctx.destination,
             dial_plan_result,
@@ -1563,6 +1596,40 @@ mod tests {
             direction,
             source_trunk_group: source,
         }
+    }
+
+    /// [`Router::has_route`] agrees with [`Router::route_call`], and changes
+    /// nothing.
+    #[test]
+    fn has_route_is_route_call_without_a_reservation() {
+        let mut router = setup_test_router();
+        let mut group = TrunkGroup::new("fallback", "Fallback");
+        group.add_trunk(Trunk::new(TrunkConfig::new("f-1", "f1.example.com")));
+        router.add_trunk_group(group);
+        router.add_trunk_group(TrunkGroup::new("empty", "Empty"));
+        for default in [None, Some("fallback"), Some("empty"), Some("missing")] {
+            router.config.default_trunk_group = default.map(str::to_string);
+            for use_dial_plan in [true, false] {
+                router.config.use_dial_plan = use_dial_plan;
+                for destination in ["+15551234567", "+4420", "555"] {
+                    for direction in [Direction::Outbound, Direction::Inbound] {
+                        let ctx = CallRouteContext {
+                            destination,
+                            domain: "sbc.example",
+                            direction,
+                            source_trunk_group: None,
+                        };
+                        router.reset_stats();
+                        let found = router.has_route(&ctx);
+                        assert_eq!(router.stats().requests, 0);
+                        let routed = router.route_call(&ctx, Admission::Normal, false).is_ok();
+                        assert_eq!(found, routed, "{default:?} {use_dial_plan} {ctx:?}");
+                    }
+                }
+            }
+        }
+        assert!(router.any_has_trunk(["missing", "fallback"]));
+        assert!(!router.any_has_trunk(["missing", "empty"]));
     }
 
     #[test]

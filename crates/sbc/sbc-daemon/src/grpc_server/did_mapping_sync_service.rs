@@ -45,13 +45,13 @@ impl DidMappingSyncService for DidMappingSyncServiceImpl {
         let did = req.did;
         info!(did, "gRPC SyncDirectoryNumber");
 
-        let store = self.state.directory_store.as_ref().ok_or_else(|| {
+        let store = self.state.config_stores().ok_or_else(|| {
             Status::failed_precondition(
-                "DidMappingSyncService requires Postgres (SBC_POSTGRES_URL unset)",
+                "DidMappingSyncService requires Postgres (SBC_POSTGRES_URL unset or not reachable yet)",
             )
         })?;
 
-        match store.get(&did).await {
+        match store.directory.get(&did).await {
             Ok(dn) => {
                 let Some(sip_stack) = self.state.sip_stack.as_ref() else {
                     return Ok(Response::new(SyncDirectoryNumberResponse {

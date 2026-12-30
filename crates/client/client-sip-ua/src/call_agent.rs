@@ -3851,18 +3851,13 @@ impl CallAgent {
         answered.iter().any(|codec| offered.contains(codec))
     }
 
-    /// Extracts To tag from response.
+    /// The tag of the response's To header (RFC 3261 §12.1.2).
     fn extract_to_tag(response: &SipResponse) -> Option<String> {
-        response.headers.get(&HeaderName::To).and_then(|h| {
-            let value = &h.value;
-            value.find("tag=").map(|pos| {
-                let start = pos + 4;
-                let end = value[start..]
-                    .find(|c: char| c == ';' || c == '>' || c.is_whitespace())
-                    .map_or(value.len(), |i| start + i);
-                value[start..end].to_string()
-            })
-        })
+        response
+            .headers
+            .get_value(&HeaderName::To)
+            .and_then(proto_sip::header_tag)
+            .map(String::from)
     }
 }
 
@@ -3882,6 +3877,21 @@ mod tests {
         );
 
         assert!(agent.calls.is_empty());
+    }
+
+    /// RFC 3261 §12.1.2: the remote tag is the To header parameter.
+    #[test]
+    fn the_to_tag_is_the_header_parameter() {
+        for (to, tag) in [
+            ("<sip:bob@example.com>;tag=b1", Some("b1")),
+            ("<sip:bob;tag=x@example.com>;tag=b1", Some("b1")),
+            ("\"tag=x\" <sip:bob@example.com>;tag=b1", Some("b1")),
+            ("<sip:bob;tag=x@example.com>", None),
+        ] {
+            let mut response = SipResponse::new(proto_sip::response::StatusCode::OK);
+            response.add_header(proto_sip::header::Header::new(HeaderName::To, to));
+            assert_eq!(CallAgent::extract_to_tag(&response).as_deref(), tag, "{to}");
+        }
     }
 
     fn test_agent() -> CallAgent {

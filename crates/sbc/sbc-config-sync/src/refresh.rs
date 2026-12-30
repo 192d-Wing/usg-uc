@@ -80,8 +80,10 @@ impl GrpcRefresher {
     /// # Errors
     /// Returns the URI parse error string if `daemon_grpc_url` is malformed.
     /// The connection itself is lazy and never fails here.
-    // POAM: POA&M-382 (IA-3, SC-8) plaintext channel; no gRPC TLS client, so
-    // an mTLS-only daemon listener cannot be reached.
+    // POAM: POA&M-382 (IA-3, SC-8, AC-3) plaintext channel; no gRPC TLS
+    // client, so an mTLS-only daemon listener cannot be reached. The daemon
+    // then takes over what was saved in central, a blocked route pattern
+    // included, only when it restarts.
     pub fn connect(daemon_grpc_url: &str) -> Result<Self, String> {
         let channel = Channel::from_shared(daemon_grpc_url.to_string())
             .map_err(|e| e.to_string())?
