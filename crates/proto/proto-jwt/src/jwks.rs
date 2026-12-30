@@ -19,6 +19,8 @@ use thiserror::Error;
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use tracing::{info, warn};
 
+use crate::issuer::{IssuerError, check_issuer};
+
 /// Floor between consecutive fetch attempts, so a flood of bogus-`kid`
 /// tokens can't turn this pod into an `IdP` load generator.
 // NIST 800-53 Rev5: SC-5 (one IdP fetch per window per process)
@@ -36,6 +38,10 @@ const MAX_METADATA_BYTES: usize = 64 * 1024;
 
 /// Largest accepted JWKS document.
 const MAX_JWKS_BYTES: usize = 256 * 1024;
+
+/// Schemes a `jwks_uri` may have.
+// NIST 800-53 Rev5: SC-8 (signing keys are never fetched in clear)
+const KEY_SCHEMES: &[&str] = &["https"];
 
 /// Errors raised while resolving a signing key.
 #[derive(Debug, Error)]
@@ -72,6 +78,9 @@ struct Fetcher {
     /// unless TLS is preconfigured, so none is built when nothing is fetched.
     http: Option<reqwest::Client>,
     issuer: String,
+    /// Accepted `jwks_uri` schemes: [`KEY_SCHEMES`] outside this crate's
+    /// unit tests.
+    key_schemes: &'static [&'static str],
 }
 
 /// Shared slot holding the current key set.
@@ -92,11 +101,39 @@ impl JwksCache {
     /// [`JwksCache::refresh`] at startup). Each refresh is bounded by
     /// [`DEFAULT_FETCH_TIMEOUT`] (10 s) unless overridden with
     /// [`JwksCache::with_fetch_timeout`].
-    pub fn new(http: reqwest::Client, issuer: impl Into<String>) -> Self {
+    ///
+    /// Build `http` with `redirect::Policy::none()`: the cache refuses a
+    /// redirected response, but only the client can keep the redirect
+    /// target from being requested.
+    ///
+    /// # Errors
+    /// [`IssuerError`] unless `issuer` passes [`check_issuer`], so no cache
+    /// can fetch signing keys over anything but `https`.
+    // NIST 800-53 Rev5: SC-8, SC-23, IA-5(2)
+    pub fn new(http: reqwest::Client, issuer: impl Into<String>) -> Result<Self, IssuerError> {
+        let issuer = issuer.into();
+        check_issuer(&issuer)?;
+        Ok(Self::with_schemes(http, issuer, KEY_SCHEMES))
+    }
+
+    /// Cache for the plain-http stub `IdP` of this crate's unit tests. Not
+    /// compiled into any build of the library, whatever its features.
+    #[cfg(test)]
+    fn for_http_stub(http: reqwest::Client, issuer: impl Into<String>) -> Self {
+        Self::with_schemes(http, issuer.into(), &["https", "http"])
+    }
+
+    /// Fetching cache for an issuer the caller has checked.
+    fn with_schemes(
+        http: reqwest::Client,
+        issuer: String,
+        key_schemes: &'static [&'static str],
+    ) -> Self {
         Self {
             fetcher: Arc::new(Fetcher {
                 http: Some(http),
-                issuer: issuer.into(),
+                issuer,
+                key_schemes,
             }),
             fetch_timeout: DEFAULT_FETCH_TIMEOUT,
             keys: Arc::new(RwLock::new(None)),
@@ -112,6 +149,7 @@ impl JwksCache {
             fetcher: Arc::new(Fetcher {
                 http: None,
                 issuer: String::new(),
+                key_schemes: KEY_SCHEMES,
             }),
             fetch_timeout: DEFAULT_FETCH_TIMEOUT,
             keys: Arc::new(RwLock::new(Some(Arc::new(keys)))),
@@ -256,8 +294,6 @@ impl Fetcher {
                 "no issuer to fetch from".to_string(),
             ));
         };
-        let issuer = reqwest::Url::parse(&self.issuer)
-            .map_err(|e| JwksError::Metadata(format!("invalid issuer {}: {e}", self.issuer)))?;
         let metadata_url = format!("{}/.well-known/openid-configuration", self.issuer);
         let metadata: OidcMetadata = get_json(http, &metadata_url, MAX_METADATA_BYTES).await?;
 
@@ -274,7 +310,7 @@ impl Fetcher {
         let jwks_uri = reqwest::Url::parse(&metadata.jwks_uri).map_err(|e| {
             JwksError::Metadata(format!("invalid jwks_uri {}: {e}", metadata.jwks_uri))
         })?;
-        check_jwks_uri_scheme(&issuer, &jwks_uri)?;
+        check_jwks_uri_scheme(&jwks_uri, self.key_schemes)?;
         get_json(http, jwks_uri.as_str(), MAX_JWKS_BYTES).await
     }
 }
@@ -283,8 +319,8 @@ impl Fetcher {
 /// redirected or non-2xx response. Oversized or unparsable bodies are
 /// [`JwksError::Metadata`], as JWKS parse failures have always been.
 // NIST 800-53 Rev5: SC-5 (body size capped while reading)
-// POAM: POA&M-424 a caller-supplied client that follows redirects still
-// requests the redirect target before the response is refused here.
+// A redirect target is not requested either, as long as the caller's client
+// has redirects off; see `JwksCache::new`.
 async fn get_json<T: DeserializeOwned>(
     http: &reqwest::Client,
     url: &str,
@@ -331,18 +367,16 @@ async fn get_json<T: DeserializeOwned>(
     serde_json::from_slice(&body).map_err(|e| JwksError::Metadata(e.to_string()))
 }
 
-/// Keys are fetched over https; a plain-http `jwks_uri` is accepted only
-/// when the issuer itself is http (local test `IdP`s).
-// NIST 800-53 Rev5: SC-8 (signing keys not fetched in clear from an https
-// issuer's metadata)
-fn check_jwks_uri_scheme(issuer: &reqwest::Url, jwks_uri: &reqwest::Url) -> Result<(), JwksError> {
-    if jwks_uri.scheme() == "https" || jwks_uri.scheme() == issuer.scheme() {
+/// Refuses a `jwks_uri` whose scheme is not in `allowed`.
+// NIST 800-53 Rev5: SC-8, IA-5(2) (OIDC Discovery 1.0 §3: jwks_uri uses the
+// https scheme)
+fn check_jwks_uri_scheme(jwks_uri: &reqwest::Url, allowed: &[&str]) -> Result<(), JwksError> {
+    if allowed.contains(&jwks_uri.scheme()) {
         Ok(())
     } else {
         Err(JwksError::Metadata(format!(
-            "jwks_uri scheme {} not allowed for issuer scheme {}",
-            jwks_uri.scheme(),
-            issuer.scheme()
+            "jwks_uri scheme {} not allowed; https is required",
+            jwks_uri.scheme()
         )))
     }
 }
@@ -608,7 +642,7 @@ mod tests {
         let stub = StubIdp::start().await;
         stub.serve_metadata();
         stub.serve_jwks(&["k1"], Duration::ZERO);
-        let mut cache = JwksCache::new(test_http(), stub.issuer.clone());
+        let mut cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone());
         if let Some(t) = timeout {
             cache = cache.with_fetch_timeout(t);
         }
@@ -626,7 +660,7 @@ mod tests {
     #[tokio::test]
     async fn rate_limited_refresh_without_keys_stays_an_error() {
         // Nothing listens on port 1 — connection refused, immediately.
-        let cache = JwksCache::new(test_http(), "https://127.0.0.1:1");
+        let cache = JwksCache::new(test_http(), "https://127.0.0.1:1").expect("https issuer");
 
         assert!(cache.refresh().await.is_err(), "real fetch failure");
         // Second call lands inside MIN_REFRESH_INTERVAL: rate-limited, and
@@ -665,7 +699,7 @@ mod tests {
         let stub = StubIdp::start().await;
         stub.serve_metadata();
         stub.serve_jwks(&["rotated"], Duration::from_millis(100));
-        let cache = Arc::new(JwksCache::new(test_http(), stub.issuer.clone()));
+        let cache = Arc::new(JwksCache::for_http_stub(test_http(), stub.issuer.clone()));
 
         let tasks: Vec<_> = (0..16)
             .map(|_| {
@@ -688,7 +722,7 @@ mod tests {
     async fn fetch_timeout_bounds_refresh() {
         let stub = StubIdp::start().await;
         stub.hang_everything();
-        let cache = JwksCache::new(test_http(), stub.issuer.clone())
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone())
             .with_fetch_timeout(Duration::from_millis(200));
 
         let res = tokio::time::timeout(Duration::from_secs(1), cache.refresh())
@@ -722,7 +756,7 @@ mod tests {
             },
         );
         stub.serve_jwks(&["k1"], Duration::from_millis(300));
-        let cache = JwksCache::new(test_http(), stub.issuer.clone())
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone())
             .with_fetch_timeout(Duration::from_millis(450));
 
         let res = tokio::time::timeout(Duration::from_secs(2), cache.refresh())
@@ -738,7 +772,7 @@ mod tests {
         let stub = StubIdp::start().await;
         stub.serve_metadata();
         stub.set(JWKS_PATH, Route::HangAfterHeaders);
-        let cache = JwksCache::new(test_http(), stub.issuer.clone())
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone())
             .with_fetch_timeout(Duration::from_millis(200));
 
         let res = tokio::time::timeout(Duration::from_secs(1), cache.refresh())
@@ -751,7 +785,7 @@ mod tests {
     #[test]
     fn default_fetch_timeout_is_ten_seconds() {
         assert_eq!(DEFAULT_FETCH_TIMEOUT, Duration::from_secs(10));
-        let cache = JwksCache::new(test_http(), "https://idp.example");
+        let cache = JwksCache::new(test_http(), "https://idp.example").expect("https issuer");
         assert_eq!(cache.fetch_timeout, DEFAULT_FETCH_TIMEOUT);
         let cache = cache.with_fetch_timeout(Duration::from_secs(3));
         assert_eq!(cache.fetch_timeout, Duration::from_secs(3));
@@ -771,7 +805,7 @@ mod tests {
                 delay: Duration::ZERO,
             },
         );
-        let cache = JwksCache::new(test_http(), stub.issuer.clone());
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone());
         cache.refresh().await.expect("48 KiB key set accepted");
         assert!(cache.get_key("k1").await.is_ok());
     }
@@ -787,7 +821,7 @@ mod tests {
                 delay: Duration::ZERO,
             },
         );
-        let cache = JwksCache::new(test_http(), stub.issuer.clone());
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone());
         assert!(
             cache.refresh().await.is_err(),
             "512 KiB JWKS must be refused"
@@ -806,7 +840,7 @@ mod tests {
                 body: big_jwks_json(1024 * 1024),
             },
         );
-        let cache = JwksCache::new(test_http(), stub.issuer.clone());
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone());
         assert!(
             cache.refresh().await.is_err(),
             "1 MiB streamed JWKS must be refused"
@@ -825,7 +859,7 @@ mod tests {
             },
         );
         stub.serve_jwks(&["k1"], Duration::ZERO);
-        let cache = JwksCache::new(test_http(), stub.issuer.clone());
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone());
         assert!(
             cache.refresh().await.is_err(),
             "512 KiB metadata must be refused"
@@ -876,7 +910,7 @@ mod tests {
             },
         );
         stub.serve_jwks(&["k1"], Duration::ZERO);
-        let cache = JwksCache::new(test_http(), stub.issuer.clone());
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone());
         assert!(
             cache.refresh().await.is_err(),
             "redirected metadata must be refused"
@@ -902,7 +936,7 @@ mod tests {
                 delay: Duration::ZERO,
             },
         );
-        let cache = JwksCache::new(test_http(), stub.issuer.clone());
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone());
         assert!(
             cache.refresh().await.is_err(),
             "redirected JWKS must be refused"
@@ -933,7 +967,7 @@ mod tests {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        let cache = JwksCache::new(http, stub.issuer.clone());
+        let cache = JwksCache::for_http_stub(http, stub.issuer.clone());
         assert!(cache.refresh().await.is_err());
         assert!(!cache.ready().await);
         assert_eq!(stub.requests_for("/elsewhere"), 0);
@@ -948,7 +982,7 @@ mod tests {
         let stub = StubIdp::start().await;
         stub.serve_metadata();
         stub.serve_jwks(&["rotated"], Duration::from_millis(300));
-        let cache = Arc::new(JwksCache::new(test_http(), stub.issuer.clone()));
+        let cache = Arc::new(JwksCache::for_http_stub(test_http(), stub.issuer.clone()));
 
         let c = cache.clone();
         let caller = tokio::spawn(async move { c.get_key("rotated").await });
@@ -972,7 +1006,7 @@ mod tests {
         let stub = StubIdp::start().await;
         stub.serve_metadata();
         stub.serve_jwks(&["k1"], Duration::from_millis(300));
-        let cache = JwksCache::new(test_http(), stub.issuer.clone());
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone());
 
         let before = Instant::now();
         cache.refresh().await.expect("refresh");
@@ -983,19 +1017,53 @@ mod tests {
         );
     }
 
+    // --- https issuer and keys ---
+
+    /// Every issuer `check_issuer` refuses is refused by the constructor.
     #[test]
-    fn plain_http_jwks_uri_is_rejected_for_https_issuer() {
-        let https = reqwest::Url::parse("https://idp.example").unwrap();
-        let http = reqwest::Url::parse("http://idp.example").unwrap();
-        let jwks_http = reqwest::Url::parse("http://idp.example/jwks").unwrap();
-        let jwks_https = reqwest::Url::parse("https://idp.example/jwks").unwrap();
-        assert!(matches!(
-            check_jwks_uri_scheme(&https, &jwks_http),
-            Err(JwksError::Metadata(_))
-        ));
-        assert!(check_jwks_uri_scheme(&https, &jwks_https).is_ok());
-        assert!(check_jwks_uri_scheme(&http, &jwks_http).is_ok());
-        assert!(check_jwks_uri_scheme(&http, &jwks_https).is_ok());
+    fn cache_requires_https_issuer() {
+        for (issuer, want) in [
+            ("http://idp.example/realms/voice", IssuerError::NotHttps),
+            ("http://127.0.0.1:8080", IssuerError::NotHttps),
+            ("https://user:pw@idp.example", IssuerError::UserInfo),
+            ("", IssuerError::Empty),
+        ] {
+            assert_eq!(
+                JwksCache::new(test_http(), issuer).err(),
+                Some(want),
+                "{issuer}"
+            );
+        }
+        assert!(JwksCache::new(test_http(), "https://idp.example/realms/voice").is_ok());
+    }
+
+    #[test]
+    fn jwks_uri_scheme_must_be_https() {
+        for (uri, ok) in [
+            ("https://idp.example/jwks", true),
+            ("HTTPS://idp.example/jwks", true),
+            ("http://idp.example/jwks", false),
+            ("ws://idp.example/jwks", false),
+        ] {
+            let url = reqwest::Url::parse(uri).unwrap();
+            let res = check_jwks_uri_scheme(&url, KEY_SCHEMES);
+            assert_eq!(res.is_ok(), ok, "{uri}: {res:?}");
+        }
+    }
+
+    /// With the schemes every shipped cache uses, a discovery document
+    /// that names an http `jwks_uri` is refused and no key is requested.
+    #[tokio::test]
+    async fn http_jwks_uri_is_refused_before_the_fetch() {
+        let stub = StubIdp::start().await;
+        stub.serve_metadata();
+        stub.serve_jwks(&["k1"], Duration::ZERO);
+        let cache = JwksCache::with_schemes(test_http(), stub.issuer.clone(), KEY_SCHEMES);
+        let res = cache.refresh().await;
+        assert!(matches!(res, Err(JwksError::Metadata(_))), "{res:?}");
+        assert!(!cache.ready().await);
+        assert_eq!(stub.requests_for(METADATA_PATH), 1);
+        assert_eq!(stub.requests_for(JWKS_PATH), 0);
     }
 
     #[tokio::test]
@@ -1014,7 +1082,7 @@ mod tests {
             },
         );
         stub.serve_jwks(&["k1"], Duration::ZERO);
-        let cache = JwksCache::new(test_http(), stub.issuer.clone());
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone());
         let res = cache.refresh().await;
         assert!(matches!(res, Err(JwksError::Metadata(_))), "{res:?}");
         assert_eq!(stub.requests_for(JWKS_PATH), 0);
@@ -1030,7 +1098,7 @@ mod tests {
         let stub = StubIdp::start().await;
         stub.serve_metadata();
         stub.serve_jwks(&["rotated"], Duration::from_millis(300));
-        let cache = Arc::new(JwksCache::new(test_http(), stub.issuer.clone()));
+        let cache = Arc::new(JwksCache::for_http_stub(test_http(), stub.issuer.clone()));
         let keys = Arc::clone(&cache.keys);
         let gate = Arc::clone(&cache.refresh);
 
@@ -1067,7 +1135,7 @@ mod tests {
     async fn gate_is_retaken_after_failed_fetch() {
         let stub = StubIdp::start().await;
         stub.hang_everything();
-        let cache = JwksCache::new(test_http(), stub.issuer.clone())
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone())
             .with_fetch_timeout(Duration::from_millis(100));
 
         assert!(matches!(
@@ -1091,7 +1159,7 @@ mod tests {
         let stub = StubIdp::start().await;
         stub.serve_metadata();
         stub.serve_jwks(&["k1"], Duration::ZERO);
-        let cache = JwksCache::new(test_http(), stub.issuer.clone());
+        let cache = JwksCache::for_http_stub(test_http(), stub.issuer.clone());
 
         let gate = Arc::clone(&cache.refresh);
         let holder = tokio::spawn(async move {

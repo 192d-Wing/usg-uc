@@ -99,7 +99,7 @@ fn bearer_stack() -> SipStack {
         .use_preconfigured_tls(tls)
         .build()
         .expect("http client");
-    let jwks = Arc::new(proto_jwt::JwksCache::new(http, issuer));
+    let jwks = Arc::new(proto_jwt::JwksCache::new(http, issuer).expect("https issuer"));
     let validator = Arc::new(
         proto_jwt::Validator::new(
             jwks,

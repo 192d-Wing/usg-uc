@@ -108,7 +108,7 @@ spec:
             # OIDC for the central-config sign-in (config.js). Empty = the SPA
             # uses its built-in defaults (central sign-in inert).
             - name: SBC_OIDC_ISSUER
-              value: {{ .Values.sbcFrontend.oidc.issuer | default "" | quote }}
+              value: {{ include "sbc.oidcIssuer" (dict "key" "sbcFrontend.oidc.issuer" "value" .Values.sbcFrontend.oidc.issuer) | quote }}
             - name: SBC_OIDC_CLIENT_ID
               value: {{ .Values.sbcFrontend.oidc.clientId | default "" | quote }}
             - name: SBC_OIDC_SCOPES

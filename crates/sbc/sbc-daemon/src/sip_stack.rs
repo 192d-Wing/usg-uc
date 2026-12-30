@@ -94,6 +94,11 @@ pub use trunk_source::TrunkSourceKey;
 pub use trunk_source::config_trunk_key;
 use trunk_source::{InboundTrunk, InboundTrunkMap};
 
+// Refused registrations, and periodic eviction of expired ones (SC-5).
+mod registrations;
+pub use registrations::EVICTION_INTERVAL;
+use registrations::registrant_identity;
+
 /// SIP stack for processing SIP messages.
 pub struct SipStack {
     /// Transaction store.
@@ -5695,6 +5700,28 @@ impl SipStack {
                 };
             }
         };
+        let local_media = if from_a_leg {
+            MediaAddress::new(&addrs.media_b_leg_ip, addrs.media_b_leg_port)
+        } else {
+            MediaAddress::new(&addrs.media_a_leg_ip, a_leg_media_port(&addrs))
+        };
+        // RFC 3264 §8: one anchored m-line; other active streams are
+        // declined in place (port 0) when an image stream is involved. Done
+        // before the relay learns anything from the offer, so a refused one
+        // changes nothing (RFC 3261 §14.2).
+        let mut offer = match media_security::reanchored(t38.as_ref().map_or_else(
+            || {
+                self.sdp_rewriter
+                    .rewrite_reinvite(&sdp_str, &local_media)
+                    .map(|r| r.rewritten)
+            },
+            |c| SdpRewriter::rewrite_with_selection(&c.sdp, &local_media, &c.stream),
+        )) {
+            Ok(offer) => offer,
+            Err(v) => {
+                return self.refuse_insecure_in_dialog_offer(req, source, &addrs, from_a_leg, v);
+            }
+        };
         let offer_media = t38.as_ref().map_or_else(
             || extract_media_address(&sdp_str),
             |c| extract_media_address_for(&c.sdp, c.stream.index),
@@ -5728,21 +5755,6 @@ impl SipStack {
             offered_index: c.stream.index,
             offerer_addr: offer_addr,
         });
-        let local_media = if from_a_leg {
-            MediaAddress::new(&addrs.media_b_leg_ip, addrs.media_b_leg_port)
-        } else {
-            MediaAddress::new(&addrs.media_a_leg_ip, a_leg_media_port(&addrs))
-        };
-        // RFC 3264 §8: one anchored m-line; other active streams are
-        // declined in place (port 0) when an image stream is involved.
-        let mut offer = t38.as_ref().map_or_else(
-            || {
-                self.sdp_rewriter
-                    .rewrite_reinvite(&sdp_str, &local_media)
-                    .rewritten
-            },
-            |c| SdpRewriter::rewrite_with_selection(&c.sdp, &local_media, &c.stream),
-        );
         if let Some(fp) = &self.dtls_fingerprint_source {
             offer = crate::sdp_dtls::rewrite_local_dtls(
                 &offer,
@@ -6036,6 +6048,16 @@ impl SipStack {
                             .refuse_insecure_in_dialog_offer(req, source, &addrs, from_a_leg, v);
                     }
                 };
+                // Before the relay learns the address: a refused body
+                // changes nothing.
+                let anchored = self.anchored_offer(&sdp_str, &leg_local_media(&addrs, from_a_leg));
+                let anchored = match anchored {
+                    Ok(s) => s,
+                    Err(v) => {
+                        return self
+                            .refuse_insecure_in_dialog_offer(req, source, &addrs, from_a_leg, v);
+                    }
+                };
                 if let Some(ref pipeline) = self.media_pipeline
                     && let Some(media) = extract_media_address(&sdp_str)
                     && let Some(addr) = self
@@ -6050,12 +6072,7 @@ impl SipStack {
                         .set_remote_address(&internal_id.to_string(), from_a_leg, addr)
                         .await;
                 }
-                let local_media = leg_local_media(&addrs, from_a_leg);
-                Some(Bytes::from(
-                    self.sdp_rewriter
-                        .rewrite_reinvite(&sdp_str, &local_media)
-                        .rewritten,
-                ))
+                Some(Bytes::from(anchored))
             }
             (Some(b), Some(_)) => Some(b.clone()),
             // RFC 3261 §7.4.1: a body without Content-Type is not relayable.
@@ -6257,11 +6274,15 @@ impl SipStack {
                         }
                     };
                     let local_media = leg_local_media(addrs, !pending.from_a_leg);
-                    Bytes::from(
-                        self.sdp_rewriter
-                            .rewrite_reinvite(&sdp_str, &local_media)
-                            .rewritten,
-                    )
+                    let anchored = self.anchored_offer(&sdp_str, &local_media);
+                    match anchored {
+                        Ok(s) => Bytes::from(s),
+                        Err(v) => {
+                            return self
+                                .refuse_insecure_relayed_answer(internal_id, addrs, pending, v)
+                                .await;
+                        }
+                    }
                 } else {
                     b.clone()
                 };
@@ -6394,7 +6415,7 @@ impl SipStack {
         );
         let session_key = internal_id.to_string();
         let mut t38 = T38AnswerOutcome::default();
-        let answer_sdp = self
+        let answer_sdp = match self
             .reanchor_reinvite_answer(
                 secured.as_deref(),
                 pending,
@@ -6403,7 +6424,15 @@ impl SipStack {
                 &mut ok,
                 &mut t38,
             )
-            .await;
+            .await
+        {
+            Ok(sdp) => sdp,
+            Err(v) => {
+                return self
+                    .refuse_insecure_in_dialog_answer(internal_id, addrs, pending, v)
+                    .await;
+            }
+        };
         let relayed = SipMessage::Response(ok);
 
         let mut results = vec![ProcessResult::Response {
@@ -6504,7 +6533,8 @@ impl SipStack {
     /// `apply_t38_answer` moves it), the SDP is rewritten to the SBC's
     /// address and DTLS identity, and set as `ok`'s body. Returns the
     /// rewritten answer, or `None` for a body-less 2xx. `secured` is the
-    /// answer as the media security policy let it cross.
+    /// answer as the media security policy let it cross. On `Err` (the SDP
+    /// cannot be re-anchored) the relay and `ok` are as before.
     async fn reanchor_reinvite_answer(
         &self,
         secured: Option<&str>,
@@ -6513,8 +6543,10 @@ impl SipStack {
         session_key: &str,
         ok: &mut SipResponse,
         t38: &mut T38AnswerOutcome,
-    ) -> Option<Bytes> {
-        let sdp_str = secured?;
+    ) -> Result<Option<Bytes>, media_security::Refusal> {
+        let Some(sdp_str) = secured else {
+            return Ok(None);
+        };
         let local_media = if pending.from_a_leg {
             MediaAddress::new(&addrs.media_a_leg_ip, a_leg_media_port(addrs))
         } else {
@@ -6532,8 +6564,9 @@ impl SipStack {
                 &local_media,
                 t38,
             )
-            .await
+            .await?
         } else {
+            let anchored = self.anchored_answer(sdp_str, &local_media)?;
             if let Some(ref pipeline) = self.media_pipeline
                 && let Some(media) = extract_media_address(sdp_str)
                 && let Some(addr) = self
@@ -6548,9 +6581,7 @@ impl SipStack {
                     .set_remote_address(session_key, !pending.from_a_leg, addr)
                     .await;
             }
-            self.sdp_rewriter
-                .rewrite_answer_for_a_leg(sdp_str, &local_media)
-                .rewritten
+            anchored
         };
         if let Some(fp) = &self.dtls_fingerprint_source {
             let role = pending.offer_setup.map_or(
@@ -6564,7 +6595,7 @@ impl SipStack {
         ok.headers
             .set(HeaderName::ContentLength, answer.len().to_string());
         ok.body = Some(answer.clone());
-        Some(answer)
+        Ok(Some(answer))
     }
 
     /// ACKs the far leg's 2xx to a relayed re-INVITE (same CSeq number as the
@@ -6652,9 +6683,10 @@ impl SipStack {
     /// Applies the far side's 2xx answer to a T.38-involved re-INVITE:
     /// validates and clamps it, and moves the relay (both legs, media kind)
     /// only when the offered stream was accepted (RFC 3261 §14.1). Returns
-    /// the answer re-anchored toward the originator.
+    /// the answer re-anchored toward the originator. On `Err` (it cannot be
+    /// re-anchored) neither the relay nor `out` has changed.
     ///
-    /// ## NIST 800-53 Rev5: SC-7, SI-10, SC-5
+    /// ## NIST 800-53 Rev5: SC-7, SI-10, SC-5, SC-24
     async fn apply_t38_answer(
         &self,
         sdp: &str,
@@ -6663,7 +6695,7 @@ impl SipStack {
         session_key: &str,
         local_media: &MediaAddress,
         out: &mut T38AnswerOutcome,
-    ) -> String {
+    ) -> Result<String, media_security::Refusal> {
         let Offerer {
             addrs,
             a_leg: from_a_leg,
@@ -6671,6 +6703,11 @@ impl SipStack {
         let kind_change = sw.offered_kind != sw.prev_kind;
         match crate::t38::check_answer(sdp, sw.offered_index, sw.offered_kind, &self.t38) {
             crate::t38::AnswerCheck::Accepted(c) => {
+                let anchored = media_security::reanchored(SdpRewriter::rewrite_with_selection(
+                    &c.sdp,
+                    local_media,
+                    &c.stream,
+                ))?;
                 let answerer = match extract_media_address_for(&c.sdp, c.stream.index) {
                     Some(m) => {
                         self.admitted_media_addr(
@@ -6707,21 +6744,16 @@ impl SipStack {
                 if kind_change && out.failed.is_none() {
                     out.switched = Some((c.kind, c.max_bit_rate));
                 }
-                SdpRewriter::rewrite_with_selection(&c.sdp, local_media, &c.stream)
+                Ok(anchored)
             }
-            crate::t38::AnswerCheck::Declined => {
-                if kind_change {
+            refused @ (crate::t38::AnswerCheck::Declined | crate::t38::AnswerCheck::Failed(_)) => {
+                let anchored = self.anchored_answer(sdp, local_media)?;
+                if let crate::t38::AnswerCheck::Failed(reason) = refused {
+                    out.failed = Some(reason);
+                } else if kind_change {
                     out.declined = true;
                 }
-                self.sdp_rewriter
-                    .rewrite_answer_for_a_leg(sdp, local_media)
-                    .rewritten
-            }
-            crate::t38::AnswerCheck::Failed(reason) => {
-                out.failed = Some(reason);
-                self.sdp_rewriter
-                    .rewrite_answer_for_a_leg(sdp, local_media)
-                    .rewritten
+                Ok(anchored)
             }
         }
     }
@@ -6990,6 +7022,29 @@ impl SipStack {
         }
         if let (Some(callee), Some(vps)) = (vps_callee, self.vps.as_ref()) {
             vps.lock().await.call_ended(callee);
+        }
+    }
+
+    /// Releases all that an INVITE holds whose B-leg INVITE was never sent:
+    /// its in-flight entry, slots, bare RTP port and relay session.
+    ///
+    /// ## NIST 800-53 Rev5: SC-5, SC-24
+    async fn release_unsent_invite(
+        &self,
+        a_leg_call_id: &str,
+        lease: Option<&TrunkLease>,
+        vps_callee: Option<&str>,
+        rtp_port: u16,
+        session_key: &str,
+    ) {
+        self.in_flight_invites.write().await.remove(a_leg_call_id);
+        self.release_slots(lease, vps_callee, TrunkOutcome::Abandoned)
+            .await;
+        self.release_rtp_port(rtp_port);
+        if let Some(pipeline) = &self.media_pipeline
+            && let Err(e) = pipeline.remove_session(session_key).await
+        {
+            warn!(error = %e, call_id = %a_leg_call_id, "Relay session of a refused INVITE not removed");
         }
     }
 
@@ -9886,10 +9941,16 @@ impl SipStack {
                 p
             };
             let local_media = MediaAddress::new(&addrs.media_a_leg_ip, rtp_port);
-            let result = self
-                .sdp_rewriter
-                .rewrite_answer_for_a_leg(&sdp_str, &local_media);
-            let rewritten = Bytes::from(self.rewrite_answer_dtls(result.rewritten, addrs));
+            let anchored = self.anchored_answer(&sdp_str, &local_media);
+            let anchored = match anchored {
+                Ok(s) => s,
+                Err(v) => {
+                    return self
+                        .refuse_insecure_early_answer(resp, internal_id, addrs, v)
+                        .await;
+                }
+            };
+            let rewritten = Bytes::from(self.rewrite_answer_dtls(anchored, addrs));
             // build_a_leg_response set Content-Length: 0; correct it to
             // the attached body length or the A-leg UA truncates the SDP
             // and the caller gets no early media.
@@ -10186,13 +10247,8 @@ impl SipStack {
         };
         let mut kind_failed = None;
         if let Some(sdp_str) = answer_sdp.as_deref() {
-            let rtp_port = if let (Some(pipeline), Some(a_port)) =
-                (&self.media_pipeline, addrs.media_a_leg_port)
-            {
-                let session_key = internal_id.to_string();
-                (terminated, kind_failed) = self
-                    .anchor_answer_relay(&**pipeline, &session_key, addrs, sdp_str, t38_answer)
-                    .await;
+            let relay = self.media_pipeline.as_ref().zip(addrs.media_a_leg_port);
+            let rtp_port = if let Some((_, a_port)) = relay {
                 a_port
             } else {
                 // No relay attached: bare port (SDP rewritten, media not relayed).
@@ -10204,14 +10260,30 @@ impl SipStack {
                 p
             };
             let local_media = MediaAddress::new(&addrs.media_a_leg_ip, rtp_port);
-            let rewritten = t38_answer.map_or_else(
+            // Before any relay starts: an answer that cannot be re-anchored
+            // ends the call without one (SC-24).
+            let anchored = media_security::reanchored(t38_answer.map_or_else(
                 || {
                     self.sdp_rewriter
                         .rewrite_answer_for_a_leg(sdp_str, &local_media)
-                        .rewritten
+                        .map(|r| r.rewritten)
                 },
                 |c| SdpRewriter::rewrite_with_selection(&c.sdp, &local_media, &c.stream),
-            );
+            ));
+            let rewritten = match anchored {
+                Ok(s) => s,
+                Err(v) => {
+                    return self
+                        .refuse_insecure_answer(resp, internal_id, addrs, v)
+                        .await;
+                }
+            };
+            if let Some((pipeline, _)) = relay {
+                let session_key = internal_id.to_string();
+                (terminated, kind_failed) = self
+                    .anchor_answer_relay(&**pipeline, &session_key, addrs, sdp_str, t38_answer)
+                    .await;
+            }
             a_response.body = Some(Bytes::from(self.rewrite_answer_dtls(rewritten, addrs)));
             a_response
                 .headers
@@ -10635,6 +10707,7 @@ impl SipStack {
         // the daemon digest verifier below is skipped, and the runtime
         // refuses to start with both `SBC_AUTH_MODE=bearer` and
         // `[digest_auth] require_auth = true`.
+        let mut token_subject: Option<String> = None;
         if let Some(bearer) = &self.bearer {
             let auth_hdr = req.headers.get_value(&HeaderName::Authorization);
             let aor_user = aor_user_part(&aor);
@@ -10642,6 +10715,7 @@ impl SipStack {
                 BearerResult::Authorized { dn, .. } => {
                     debug!(%dn, aor = %aor, "REGISTER bearer-authorized (RFC 8898)");
                     audit_register_auth(&aor, source, uc_audit::event::AuthMethod::Jwt, None);
+                    token_subject = Some(dn);
                 }
                 BearerResult::Challenge { error } => {
                     // A challenge to a request that carried credentials is a
@@ -10720,7 +10794,16 @@ impl SipStack {
         // unroutable contact host (an unspecified address such as "[::]"
         // from clients advertising their wildcard bind) to the request
         // source, so the stored binding is actually dialable.
-        let mut contacts = parse_contacts_from_request(req);
+        // At most `MAX_CONTACTS_PER_REGISTER`, checked before the registrar
+        // lock is taken (NIST 800-53 Rev5: SC-5, SI-10).
+        let Ok(mut contacts) = parse_contacts_from_request(req) else {
+            // Too many, or an unclosed quote or bracket; no Contact is logged.
+            // Only the daemon's own checks have run: not the registrar's digest.
+            let reason = "too many or unreadable contacts";
+            let identity =
+                token_subject.unwrap_or_else(|| registrant_identity(digest_authenticated, &aor));
+            return self.refuse_contacts(req, &identity, &aor, source, reason);
+        };
         for contact in &mut contacts {
             latch_unspecified_contact(contact, &source);
         }
@@ -10801,40 +10884,8 @@ impl SipStack {
                     || digest_authenticated
                     || self.bearer.is_some();
                 drop(registrar_guard);
-                warn!(
-                    aor = %aor,
-                    bindings = over.unwrap_or(0),
-                    max_registrations = self.config.max_registrations,
-                    "Registration capacity reached, rejecting REGISTER with 503"
-                );
-                // NIST 800-53 Rev5: AU-3 — the identity is only asserted as
-                // authenticated when digest or bearer auth actually ran.
-                let identity = if authenticated {
-                    aor.clone()
-                } else {
-                    format!("unauthenticated:{aor}")
-                };
-                audit(uc_audit::AuditEvent::AuthorizationDecision(
-                    uc_audit::event::AuthorizationDecision {
-                        identity,
-                        resource: req.uri.to_string(),
-                        action: "REGISTER".to_string(),
-                        granted: false,
-                        policy: "max-registrations".to_string(),
-                        source_ip: Some(client_of(source).ip()),
-                    },
-                ));
-                let mut unavailable =
-                    create_response_from_request(req, StatusCode::SERVICE_UNAVAILABLE);
-                unavailable.headers.set(
-                    HeaderName::RetryAfter,
-                    REGISTRATION_CAPACITY_RETRY_AFTER_SECS.to_string(),
-                );
-                return ProcessResult::Response {
-                    message: SipMessage::Response(unavailable),
-                    destination: source,
-                    flow: Flow::Reply,
-                };
+                let bindings = over.unwrap_or(0);
+                return self.refuse_over_capacity(req, authenticated, &aor, source, bindings);
             }
             Err(e) => {
                 warn!(error = %e, aor = %aor, "Registration processing failed");
@@ -10934,9 +10985,8 @@ impl SipStack {
                                 binding.call_id(),
                                 binding.cseq(),
                             );
-                            // Keep the negotiated expiry instead of resetting
-                            // the binding to the default lifetime.
-                            let _ = latched.set_expires(binding.remaining_seconds());
+                            // It ends when the registrar's binding does.
+                            latched.set_lifetime_from(binding);
                             latched.set_source_addr(std::net::SocketAddr::from(source));
                             latched.set_source_transport(recv_transport);
                             let _ = loc.add_binding(latched);
@@ -10951,7 +11001,7 @@ impl SipStack {
                                 binding.call_id(),
                                 binding.cseq(),
                             );
-                            let _ = kept.set_expires(binding.remaining_seconds());
+                            kept.set_lifetime_from(binding);
                             if let Some(a) = prev.source_addr() {
                                 kept.set_source_addr(a);
                             }
@@ -11020,6 +11070,10 @@ impl SipStack {
                             flows.unbind(&key, conn, &aor);
                         }
                     }
+                    // Lapsed bindings leave this table too, as many per
+                    // REGISTER as the registrar evicts (SC-5). Not how many:
+                    // the number left is published below.
+                    let _ = loc.evict_expired(Instant::now(), proto_registrar::EVICT_PER_REGISTER);
                     // Update active count while holding the loc lock.
                     self.registrations_active
                         .store(loc.total_bindings() as u64, Ordering::Relaxed);
@@ -11068,6 +11122,14 @@ impl SipStack {
                     ));
                 }
                 debug!(aor = %aor, "Registration interval too brief (423)");
+            }
+            400 => {
+                let authenticated = digest_authenticated || registrar_guard.config().require_auth;
+                drop(registrar_guard);
+                let identity =
+                    token_subject.unwrap_or_else(|| registrant_identity(authenticated, &aor));
+                let reason = &reg_response.reason;
+                return self.refuse_contacts(req, &identity, &aor, source, reason);
             }
             _ => {
                 drop(registrar_guard);
@@ -11982,10 +12044,10 @@ impl SipStack {
         // Only an SDP offer crosses as `application/sdp`; any other body is
         // not relayed (RFC 3261 §13.2.1).
         let offer_body = media_security::initial_offer_body(req);
+        let offer_legs = media_security::legs(transport, b_leg_flow.transport);
         let secured_offer = match self.secure_initial_offer(
             req,
-            source,
-            &media_security::legs(transport, b_leg_flow.transport),
+            &offer_legs,
             t38_offer.as_mut(),
             emergency,
         ) {
@@ -12223,14 +12285,14 @@ impl SipStack {
                 .as_deref()
                 .map_or_else(|| String::from_utf8_lossy(body), std::borrow::Cow::Borrowed);
             let local_media = MediaAddress::new(&b_media_ip_str, b_leg_rtp_port);
-            let mut rewritten = t38_offer.as_ref().map_or_else(
+            let mut rewritten = media_security::reanchored(t38_offer.as_ref().map_or_else(
                 || {
                     self.sdp_rewriter
                         .rewrite_offer_for_b_leg(&sdp_str, &local_media)
-                        .rewritten
+                        .map(|r| r.rewritten)
                 },
                 |c| SdpRewriter::rewrite_with_selection(&c.sdp, &local_media, &c.stream),
-            );
+            ))?;
             if let Some(source) = &self.dtls_fingerprint_source {
                 rewritten = crate::sdp_dtls::rewrite_local_dtls(
                     &rewritten,
@@ -12238,8 +12300,34 @@ impl SipStack {
                     crate::sdp_dtls::SetupRole::ActPass,
                 );
             }
-            rewritten
+            Ok::<_, media_security::Refusal>(rewritten)
         });
+        let b_leg_sdp = match b_leg_sdp.transpose() {
+            Ok(sdp) => sdp,
+            Err(refusal) => {
+                warn!(
+                    call_id = %a_leg_call_id,
+                    source = %source,
+                    reason = refusal.as_str(),
+                    status = refusal.status().code(),
+                    "Offer not re-anchored; INVITE refused"
+                );
+                if let Some(violation) = refusal.violation() {
+                    audit_invite_denied(req, source, &media_security::policy_label(violation));
+                }
+                reject_cdr(refusal.status().code(), refusal.release_cause());
+                self.release_unsent_invite(
+                    &a_leg_call_id,
+                    trunk_lease.as_ref(),
+                    vps_callee.as_deref(),
+                    b_leg_rtp_port,
+                    &session_key,
+                )
+                .await;
+                return media_security::offer_refusal(req, source, refusal, &self.config.domain);
+            }
+        };
+        self.audit_emergency_exemption(req, source, &offer_legs, emergency);
 
         // 7. Build B-leg INVITE
         let b_leg_sip_call_id = generate_call_id(&self.config.domain);
@@ -12286,17 +12374,14 @@ impl SipStack {
             Ok(req) => req,
             Err(e) => {
                 error!(error = %e, "Failed to build B-leg INVITE");
-                self.in_flight_invites.write().await.remove(&a_leg_call_id);
-                self.release_slots(
+                self.release_unsent_invite(
+                    &a_leg_call_id,
                     trunk_lease.as_ref(),
                     vps_callee.as_deref(),
-                    TrunkOutcome::Abandoned,
+                    b_leg_rtp_port,
+                    &session_key,
                 )
                 .await;
-                self.release_rtp_port(b_leg_rtp_port);
-                if let Some(ref pipeline) = self.media_pipeline {
-                    let _ = pipeline.remove_session(&session_key).await;
-                }
                 let server_err =
                     create_response_from_request(req, StatusCode::SERVER_INTERNAL_ERROR);
                 return ProcessResult::Response {
@@ -12474,6 +12559,7 @@ impl SipStack {
                 dest_user: b_leg_user.clone(),
                 passthrough_identity: stir_in.passthrough_identity.clone(),
                 verstat: stir_in.egress_verstat,
+                covered_tn: stir_in.covered_tn.clone(),
             };
             stir_signed = stir.apply_egress(
                 &mut b_leg_request.headers,
@@ -15813,7 +15899,6 @@ fn aor_user_part(aor: &str) -> &str {
         .trim()
 }
 
-/// Parses Contact headers from a SIP request into `ContactInfo` list.
 /// Rewrites a contact whose host is an unspecified address (`[::]` /
 /// `0.0.0.0` — clients that advertise their wildcard bind address) to the
 /// request's source IP and port. `SipUri`'s display re-brackets IPv6
@@ -15839,58 +15924,32 @@ fn latch_unspecified_contact(contact: &mut ContactInfo, source: &SbcSocketAddr) 
     debug!(from = %latched_from, to = %contact.uri, "Latched unspecified contact host to request source");
 }
 
-fn parse_contacts_from_request(req: &proto_sip::message::SipRequest) -> Vec<ContactInfo> {
+/// Parses the Contact headers of a REGISTER into `ContactInfo`s, `*`
+/// included. At most [`proto_registrar::MAX_CONTACTS_PER_REGISTER`] over all
+/// of them, so the work is bounded whatever the request holds; more, or an
+/// unterminated quote or angle bracket, is an error (400).
+///
+/// ## NIST 800-53 Rev5: SC-5, SI-10
+///
+/// ## RFC 3261 §7.3.1 (comma-separated values), §10.3
+fn parse_contacts_from_request(
+    req: &proto_sip::message::SipRequest,
+) -> proto_sip::SipResult<Vec<ContactInfo>> {
     let mut contacts = Vec::new();
-
-    // Get all Contact header values
-    let contact_values: Vec<String> = req
-        .headers
-        .get_all(&HeaderName::Contact)
-        .map(|h| h.value.clone())
-        .collect();
-
-    for contact_val in &contact_values {
-        // Handle wildcard
-        if contact_val.trim() == "*" {
-            contacts.push(ContactInfo::new("*"));
-            continue;
-        }
-
-        // Parse each contact (may be comma-separated)
-        for part in contact_val.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-
-            let uri = extract_uri_from_header(part);
-            let mut info = ContactInfo::new(&uri);
-
-            // Parse expires parameter
-            if let Some(exp_str) = extract_param(part, "expires") {
-                info.expires = exp_str.parse().ok();
-            }
-
-            // Parse q parameter
-            if let Some(q_str) = extract_param(part, "q") {
-                info.q_value = q_str.parse().ok();
-            }
-
-            // Parse +sip.instance parameter (RFC 5626)
-            if let Some(instance) = extract_param(part, "+sip.instance") {
-                info.instance_id = Some(instance.trim_matches('"').to_string());
-            }
-
-            // Parse reg-id parameter (RFC 5626)
-            if let Some(reg_id_str) = extract_param(part, "reg-id") {
-                info.reg_id = reg_id_str.parse().ok();
-            }
-
+    for header in req.headers.get_all(&HeaderName::Contact) {
+        let room = proto_registrar::MAX_CONTACTS_PER_REGISTER.saturating_sub(contacts.len());
+        for part in proto_sip::split_list_bounded(&header.value, room)? {
+            let mut info = ContactInfo::new(extract_uri_from_header(part));
+            info.expires = extract_param(part, "expires").and_then(|v| v.parse().ok());
+            info.q_value = extract_param(part, "q").and_then(|v| v.parse().ok());
+            // RFC 5626: +sip.instance and reg-id.
+            info.instance_id =
+                extract_param(part, "+sip.instance").map(|v| v.trim_matches('"').to_string());
+            info.reg_id = extract_param(part, "reg-id").and_then(|v| v.parse().ok());
             contacts.push(info);
         }
     }
-
-    contacts
+    Ok(contacts)
 }
 
 /// Extracts a parameter value from a SIP header value string.
@@ -15932,7 +15991,14 @@ pub mod tests {
     mod recording;
     // Call-leg SDP media security (SDES key and suite relay; RFC 4568 §8).
     mod media_security;
+    // SDP bodies cross re-anchored or not at all (RFC 8866 §5, RFC 3264).
+    mod sdp_anchoring;
+    // Contact limits and eviction of expired registrations (RFC 3261 §10.3).
+    mod registrations;
+    // verstat follows the number the PASSporT covers (RFC 8224 §6.2).
+    mod stir_identity;
     pub use recording::{rs_byes_queued_at_shutdown, rs_invite_for_server};
+    pub use registrations::{routing_bindings, stack_with_lapsed_binding};
 
     // Dialog and CANCEL matching (RFC 3261 §9.2, §12.2.2, §13.2.2.4, §15).
     mod dialog_binding;
@@ -17501,7 +17567,7 @@ pub mod tests {
             "<sip:alice@192.168.1.100:5060>;expires=3600;q=0.8",
         ));
 
-        let contacts = parse_contacts_from_request(&req);
+        let contacts = parse_contacts_from_request(&req).unwrap();
         assert_eq!(contacts.len(), 1);
         assert_eq!(contacts[0].uri, "sip:alice@192.168.1.100:5060");
         assert_eq!(contacts[0].expires, Some(3600));
@@ -17514,7 +17580,7 @@ pub mod tests {
             proto_sip::message::SipRequest::new(Method::Register, SipUri::new("sbc.local"));
         req.headers.add(Header::new(HeaderName::Contact, "*"));
 
-        let contacts = parse_contacts_from_request(&req);
+        let contacts = parse_contacts_from_request(&req).unwrap();
         assert_eq!(contacts.len(), 1);
         assert_eq!(contacts[0].uri, "*");
     }
@@ -30025,7 +30091,7 @@ pub mod tests {
                 .use_preconfigured_tls(tls)
                 .build()
                 .expect("http client");
-            let jwks = Arc::new(proto_jwt::JwksCache::new(http, issuer));
+            let jwks = Arc::new(proto_jwt::JwksCache::new(http, issuer).expect("https issuer"));
             let validator = Arc::new(
                 proto_jwt::Validator::new(
                     jwks,

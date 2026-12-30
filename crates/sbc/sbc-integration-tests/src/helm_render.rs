@@ -1831,3 +1831,40 @@ fn qa_helm_render_trunk_crl() {
         "CRL without trunk CA",
     );
 }
+
+// ── OIDC issuers ─────────────────────────────────────
+
+/// Every OIDC issuer value must be an https URL; unset (OIDC off) renders.
+/// NIST 800-53 Rev5: SC-8, CM-6
+#[test]
+#[ignore = "requires the helm binary; run with --ignored"]
+fn helm_render_oidc_issuer_must_be_https() {
+    const HTTPS: &str = "https://idp.example/realms/r";
+    let bearer = "sbcDaemon.oidc.enabled=true";
+    for key in [
+        "sbcApi.oidc.issuer",
+        "sbcClientConfig.oidc.issuer",
+        "sbcDaemon.oidc.issuer",
+        "sbcFrontend.oidc.issuer",
+    ] {
+        for bad in ["http://idp.example/realms/r", "https://qa:word@idp.example"] {
+            let set = format!("{key}={bad}");
+            let r = sbc(&[SBC_ISSUER, bearer, &set]);
+            if let Err(e) = &r {
+                assert!(!e.contains("idp.example"), "issuer echoed:\n{e}");
+            }
+            must_fail(r, &format!("{key} must be an https:// URL"), &set);
+        }
+        let set = format!("{key}={HTTPS}");
+        must_render(sbc(&[SBC_ISSUER, bearer, &set]), &set);
+    }
+    must_render(sbc(&[SBC_ISSUER]), "operator, daemon and frontend OIDC off");
+
+    let pg = "postgres.password=p";
+    must_render(central(&[pg]), "https central issuer");
+    must_fail(
+        central(&[pg, "api.oidc.issuer=http://idp.example/realms/r"]),
+        "api.oidc.issuer must be an https:// URL",
+        "http central issuer",
+    );
+}

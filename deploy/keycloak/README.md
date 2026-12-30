@@ -151,6 +151,11 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8081/admin/realms `
 
 Then set the ES384 signing key as in "Signing algorithm" above.
 
+This loop is for checking the realm configuration only. The issuer of a
+`start-dev` container is an `http://` URL, and the SBC services start only with
+an `https://` issuer. To use the container with them, give Keycloak a
+certificate and pass its CA through the service's extra CA file.
+
 ## Handing off to a central ICAM team
 
 If you don't administer icam, send them this directory plus the parameter

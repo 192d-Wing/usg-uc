@@ -526,12 +526,16 @@ provisioning, central config, sbc-api):
 - One refresh is bounded to 10 s in total. On timeout or any error the
   cached set stays in service; with no cached set the request fails.
 - The discovery document may be at most 64 KiB and the JWKS 256 KiB. A
-  redirected or non-2xx response is refused, and the `jwks_uri` must be
-  https unless the issuer itself is http.
-- The SBC daemon, provisioning and central clients still follow redirects
-  before the response is refused (NIST POA&M-424). The sbc-api client does
-  not follow redirects, times out after 5 s connect and 10 s per request,
-  and sbc-api does not start if `SBC_OIDC_EXTRA_CA_CERT_FILE` is set but
+  redirected or non-2xx response is refused.
+- The issuer and the `jwks_uri` must be https. The issuer must also have a
+  host and no user information, query or fragment. A service with any other
+  issuer does not start (sbc-daemon: with `SBC_AUTH_MODE=bearer`; sbc-api:
+  when `SBC_OIDC_ISSUER` is set), and the Helm charts do not render one.
+  There is no override. See `docs/SBC-ADMIN-GUIDE.md` "OIDC issuer: https
+  only".
+- None of the four clients follows redirects, so configure the issuer's
+  final URL. Each times out after 5 s connect and 10 s per request.
+  sbc-api does not start if `SBC_OIDC_EXTRA_CA_CERT_FILE` is set but
   cannot be read or holds no PEM certificate.
 
 ## Client State Machine

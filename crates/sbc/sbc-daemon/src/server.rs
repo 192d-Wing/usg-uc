@@ -584,6 +584,8 @@ pub fn bearer_mode_active(auth_mode: &str) -> bool {
 /// groups only, OS trust store plus the optional `extra_ca_pem` bundle
 /// (`SBC_OIDC_EXTRA_CA_CERT_FILE`). An `IdP` that offers no CNSA suite fails
 /// the handshake, so bearer auth reports unready rather than falling back.
+/// Redirects are not followed: the metadata and keys come from the URLs
+/// that were checked, or not at all.
 ///
 /// ## NIST 800-53 Rev5: SC-8(1), SC-13, IA-5(2)
 ///
@@ -601,6 +603,7 @@ pub fn build_idp_http_client(extra_ca_pem: Option<&[u8]>) -> Result<reqwest::Cli
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .use_preconfigured_tls(tls)
         .build()
         .map_err(|e| e.to_string())
@@ -1045,6 +1048,11 @@ impl Server {
                 ));
             }
         };
+        // The token-signing keys are only as good as the channel they come
+        // over: https, and nothing else (OIDC Discovery §3, RFC 8414 §2).
+        // NIST 800-53 Rev5: SC-8, SC-23, IA-5(2), CM-6
+        let bad_issuer = |e| fail("invalid issuer", format!("SBC_OIDC_ISSUER: {e}"));
+        proto_jwt::check_issuer(&issuer).map_err(bad_issuer)?;
 
         let audiences: Vec<String> = env("SBC_OIDC_AUDIENCE")
             .unwrap_or_else(|| "sbc".to_string())
@@ -1085,7 +1093,9 @@ impl Server {
             )
         })?;
 
-        let jwks = Arc::new(proto_jwt::JwksCache::new(http, issuer.clone()));
+        let jwks = proto_jwt::JwksCache::new(http, issuer.clone())
+            .map(Arc::new)
+            .map_err(bad_issuer)?;
         // NIST 800-53 Rev5: IA-2, AC-3 (non-empty iss/aud enforced)
         let validator = proto_jwt::Validator::new(
             jwks,
@@ -4307,12 +4317,25 @@ impl Server {
     /// teardowns on the wire, each on its leg's own flow (POA&M-5: no longer
     /// all on the UDP socket). Like the receive loops it has no shutdown arm:
     /// BYEs sent while draining still need their retransmissions, and
-    /// `Server::run` aborts the task once draining completes.
+    /// `Server::run` aborts the task once draining completes. Every
+    /// [`EVICTION_INTERVAL`](crate::sip_stack::EVICTION_INTERVAL) it also
+    /// evicts expired registrations.
     async fn transaction_timer_loop(ctx: SendCtx) {
         let mut tick = tokio::time::interval(tokio::time::Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_eviction = tokio::time::Instant::now();
         loop {
             tick.tick().await;
+            // NIST 800-53 Rev5: SC-5 — bounded, and never waits for a lock.
+            if last_eviction.elapsed() >= crate::sip_stack::EVICTION_INTERVAL {
+                last_eviction = tokio::time::Instant::now();
+                let evicted = ctx
+                    .sip_stack
+                    .evict_expired_registrations(std::time::Instant::now());
+                if evicted > 0 {
+                    debug!(evicted, "Expired registrations evicted");
+                }
+            }
             // NIST 800-53 Rev5: SC-5 — stream sends go to their lanes, so
             // a dial or a stalled peer never delays another call's timers.
             for result in ctx.sip_stack.poll_timers().await {
@@ -7172,6 +7195,13 @@ mod tests {
                 ],
                 "extra CA file unreadable",
             ),
+            (
+                vec![
+                    ("SBC_AUTH_MODE", "bearer"),
+                    ("SBC_OIDC_ISSUER", "http://idp.example.test/realms/voice"),
+                ],
+                "invalid issuer",
+            ),
         ] {
             let capture = uc_audit::capture::start();
             let _ = bearer_auth_err(&vars);
@@ -7191,6 +7221,68 @@ mod tests {
             let reason = f.reason.as_deref().unwrap_or_default();
             assert_eq!(reason, needle);
         }
+    }
+
+    /// OIDC Discovery §3: the issuer is an https URL without query or
+    /// fragment; the refusal repeats nothing of it.
+    #[test]
+    fn bearer_mode_with_unusable_issuer_refuses_startup() {
+        for issuer in [
+            "http://idp.example.test/realms/voice",
+            "idp.example.test",
+            "https://user:secret@idp.example.test",
+            "https://idp.example.test?x=1",
+        ] {
+            let reason =
+                bearer_auth_err(&[("SBC_AUTH_MODE", "bearer"), ("SBC_OIDC_ISSUER", issuer)]);
+            assert!(reason.contains("SBC_OIDC_ISSUER"), "{reason}");
+            assert!(!reason.contains("idp.example.test"), "{reason}");
+        }
+    }
+
+    /// The identity-provider client takes a redirect as the answer; it does
+    /// not go to the address the redirect names.
+    #[tokio::test]
+    async fn idp_client_follows_no_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let idp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let answer = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{}/\r\nContent-Length: 0\r\n\r\n",
+            target.local_addr().unwrap()
+        );
+        let url = format!("http://{}/keys", idp.local_addr().unwrap());
+        let serve = tokio::spawn(async move {
+            let (mut conn, _) = idp.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let _ = conn.read(&mut buf).await.unwrap();
+            conn.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let client = build_idp_http_client(None).unwrap();
+        let resp = tokio::select! {
+            r = client.get(&url).send() => r.expect("the redirect itself is the answer"),
+            _ = target.accept() => unreachable!("redirect followed"),
+        };
+        assert_eq!(resp.status().as_u16(), 302);
+        serve.await.unwrap();
+    }
+
+    /// The timer loop runs the eviction pass without any REGISTER.
+    #[tokio::test(start_paused = true)]
+    async fn timer_loop_evicts_expired_registrations() {
+        use crate::sip_stack::tests::{routing_bindings, stack_with_lapsed_binding};
+        let stack = Arc::new(stack_with_lapsed_binding().await);
+        assert_eq!(routing_bindings(&stack).await, 1);
+        let ctx = SendCtx {
+            flows: Arc::new(FlowTable::new(4)),
+            stats: Arc::new(ServerStats::default()),
+            sip_stack: Arc::clone(&stack),
+            origin: Origin::None,
+        };
+        let timers = tokio::spawn(Server::transaction_timer_loop(ctx));
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        timers.abort();
+        assert_eq!(routing_bindings(&stack).await, 0);
     }
 
     #[test]

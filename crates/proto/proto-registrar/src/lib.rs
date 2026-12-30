@@ -8,6 +8,9 @@
 //! - **IA-2**: Identification and Authentication (Organizational Users)
 //! - **IA-4**: Identifier Management
 //! - **IA-5**: Authenticator Management
+//! - **SC-5**: Denial-of-Service Protection (bounded contacts and bindings,
+//!   eviction of expired bindings)
+//! - **SI-10**: Information Input Validation (Contact set of a REGISTER)
 //!
 //! ## RFC Compliance
 //!
@@ -104,6 +107,29 @@ pub const MAX_EXPIRES: u32 = 86400; // 24 hours
 
 /// Maximum contacts per AOR.
 pub const MAX_CONTACTS_PER_AOR: usize = 10;
+
+/// Maximum Contacts in one REGISTER; a request with more is refused with 400.
+///
+/// Equal to [`proto_sip::MAX_LIST_ELEMENTS`], the number of elements the
+/// message layer accepts in one list header.
+///
+/// ## NIST 800-53 Rev5: SC-5 (Denial-of-Service Protection)
+pub const MAX_CONTACTS_PER_REGISTER: usize = 64;
+
+/// Maximum AORs whose expired bindings one REGISTER evicts.
+///
+/// At least [`MAX_CONTACTS_PER_REGISTER`]: after the eviction either no
+/// expired binding is left, or as many slots are free as one REGISTER can
+/// use. An expired binding therefore never causes a capacity refusal.
+///
+/// ## NIST 800-53 Rev5: SC-5 (Denial-of-Service Protection)
+pub const EVICT_PER_REGISTER: usize = 64;
+
+const _: () = assert!(EVICT_PER_REGISTER >= MAX_CONTACTS_PER_REGISTER);
+const _: () = assert!(MAX_CONTACTS_PER_REGISTER == proto_sip::MAX_LIST_ELEMENTS);
+
+#[cfg(test)]
+mod register_limits_tests;
 
 #[cfg(test)]
 mod tests {

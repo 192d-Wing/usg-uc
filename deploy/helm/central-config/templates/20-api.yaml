@@ -47,7 +47,12 @@ spec:
               value: "0.0.0.0:{{ .Values.api.listenPort }}"
             {{- include "central-config.dsnEnv" . | nindent 12 }}
             - name: CENTRAL_OIDC_ISSUER
-              value: {{ required "api.oidc.issuer is required" .Values.api.oidc.issuer | quote }}
+              {{- $issuer := toString (required "api.oidc.issuer is required" .Values.api.oidc.issuer) }}
+              {{- /* Same rule as proto_jwt::check_issuer. NIST 800-53 Rev5: SC-8, CM-6 */}}
+              {{- if not (regexMatch `^(?i:https)://[^/?#@:\\\s][^/?#@\\\s]*(/[^?#\\\s]*)?$` $issuer) }}
+              {{- fail "api.oidc.issuer must be an https:// URL with a host and without user information, query or fragment" }}
+              {{- end }}
+              value: {{ $issuer | quote }}
             - name: CENTRAL_OIDC_AUDIENCE
               value: {{ .Values.api.oidc.audience | quote }}
             {{- if .Values.api.oidc.extraCaCert }}

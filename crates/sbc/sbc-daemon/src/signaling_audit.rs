@@ -1,8 +1,8 @@
 //! Rate-limited audit of signaling rejections an attacker can drive at
 //! line rate: digest REGISTER failures (POA&M-236), in-dialog 481/503
 //! rejections (POA&M-252), RFC 3261 §16.4 route-preprocessing failures and
-//! loop detection, and rejects of unauthenticated senders (source admission,
-//! bearer REGISTER failures).
+//! loop detection, refused Contact sets of a REGISTER, and rejects of
+//! unauthenticated senders (source admission, bearer REGISTER failures).
 //!
 //! Each class reuses [`uc_sti::aggregate::FailureAggregator`]: the first
 //! failure per (source IP, reason) per window is audited at once, later
@@ -245,6 +245,10 @@ pub const UNAUTH_METRIC_NAMES: [&str; 2] = [
     METRIC_SOURCE_ADMISSION_REJECTS,
     METRIC_BEARER_REGISTER_FAILURES,
 ];
+
+/// Policy of an audited refusal of a REGISTER's Contact set: too many
+/// contacts, one that cannot be read, or a wrong use of `Contact: *`.
+pub const REGISTER_CONTACTS_POLICY: &str = "register-contacts";
 
 /// Policy of an audited source-admission reject (same as before
 /// aggregation, so SIEM rules keep matching).
@@ -541,6 +545,8 @@ impl LogThrottle {
 
 /// Throttle of the per-INVITE source-admission warning.
 pub static SOURCE_ADMISSION_LOG: LogThrottle = LogThrottle::new();
+/// Throttle of the warning about a refused Contact set.
+pub static REGISTER_CONTACTS_LOG: LogThrottle = LogThrottle::new();
 /// Throttle of the per-REGISTER bearer `Forbidden` warning.
 pub static BEARER_FORBIDDEN_LOG: LogThrottle = LogThrottle::new();
 
@@ -548,8 +554,8 @@ pub static BEARER_FORBIDDEN_LOG: LogThrottle = LogThrottle::new();
 pub struct SignalingAudit {
     /// Digest REGISTER failures, keyed (source IP, reason).
     auth: FailureAggregator,
-    /// In-dialog, route-preprocess and loop rejections, keyed (source IP,
-    /// policy).
+    /// In-dialog, route-preprocess, loop and Contact-set rejections, keyed
+    /// (source IP, policy).
     in_dialog: FailureAggregator,
     /// Source-admission rejects, keyed (source prefix, policy).
     unauth: FailureAggregator,
@@ -795,6 +801,33 @@ impl SignalingAudit {
         self.reject_with_resource(req, source, policy, now, audit_field(&req.uri.to_string()));
     }
 
+    /// Audits a REGISTER whose Contact set was refused with 400 as a denied
+    /// `AuthorizationDecision` (policy [`REGISTER_CONTACTS_POLICY`], resource
+    /// the AOR), rate limited per source IP. `identity` is the subject of
+    /// a verified token, else the AOR if digest verified the request, else
+    /// `unauthenticated:<aor>`: a Contact set may be refused with no
+    /// authentication configured, or before it has run. The From is not
+    /// recorded, since the sender may write any name there.
+    ///
+    /// ## NIST 800-53 Rev5: AU-2, AU-3, AU-12, SC-5; RFC 3261 §10.3
+    pub fn register_contacts_reject(
+        &self,
+        req: &SipRequest,
+        identity: &str,
+        aor: &str,
+        source: SbcSocketAddr,
+        now: Instant,
+    ) {
+        self.reject_as(
+            req,
+            source,
+            REGISTER_CONTACTS_POLICY,
+            now,
+            audit_field(identity),
+            audit_field(aor),
+        );
+    }
+
     /// [`Self::signaling_reject`] with a caller-built (sanitized) resource.
     fn reject_with_resource(
         &self,
@@ -804,9 +837,23 @@ impl SignalingAudit {
         now: Instant,
         resource: String,
     ) {
+        let subject = audit_field(&subject_of(req, source));
+        self.reject_as(req, source, policy, now, subject, resource);
+    }
+
+    /// [`Self::reject_with_resource`] with a sanitized `subject` other than
+    /// the From.
+    fn reject_as(
+        &self,
+        req: &SipRequest,
+        source: SbcSocketAddr,
+        policy: &'static str,
+        now: Instant,
+        subject: String,
+        resource: String,
+    ) {
         let ip = source.ip();
         let key = ip.to_string();
-        let subject = audit_field(&subject_of(req, source));
         let action = audit_field(req.method.as_str());
         let ctx = format!("{action}{CTX_SEP}{subject}{CTX_SEP}{resource}");
         let seen = Seen {
@@ -1975,6 +2022,50 @@ mod tests {
         assert_eq!(
             e[2].failure_reason.as_deref(),
             Some("bearer:forbidden;aor=sip:bob%3Bx%3D1@example.com;count=4;prefix=198.51.100.0/24")
+        );
+    }
+
+    /// The identity of a refused Contact set is the given subject, without
+    /// control characters, in the first record and in the counted one.
+    /// NIST 800-53 Rev5: AU-3
+    #[test]
+    fn refused_contacts_name_the_authorized_subject() {
+        let a = SignalingAudit::new(Duration::from_secs(60));
+        let cap = uc_audit::capture::start();
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            a.register_contacts_reject(
+                &req("k@test"),
+                "cn=bob\r\n",
+                "sip:bob@example.com",
+                src(1),
+                t0,
+            );
+        }
+        a.flush(t0 + Duration::from_secs(61));
+        let records: Vec<_> = cap
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                uc_audit::AuditEvent::AuthorizationDecision(d) => {
+                    Some((d.identity, d.resource, d.policy))
+                }
+                _ => None,
+            })
+            .collect();
+        let record = |policy: &str| {
+            (
+                "cn=bob".to_string(),
+                "sip:bob@example.com".to_string(),
+                policy.to_string(),
+            )
+        };
+        assert_eq!(
+            records,
+            [
+                record("register-contacts"),
+                record("register-contacts;count=2")
+            ]
         );
     }
 
