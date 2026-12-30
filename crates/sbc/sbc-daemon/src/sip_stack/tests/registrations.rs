@@ -409,7 +409,7 @@ async fn expired_contacts_do_not_use_up_the_limit_of_the_aor() {
 /// what is wrong with its Contacts.
 #[tokio::test]
 async fn authentication_comes_before_the_contact_limit() {
-    let stack = digest_stack(&test_secret("a"), &test_secret("b"));
+    let stack = digest_stack(&random_secret(), &random_secret());
     for contacts in [
         vec![contact_list(MAX_CONTACTS_PER_REGISTER + 1)],
         vec!["*".to_string(), contact(0)],
@@ -550,7 +550,7 @@ async fn authenticated_register(
 /// A stack without the daemon's digest verifier, whose registrar checks
 /// digest itself (what is left when the nonce key cannot be set up).
 fn registrar_digest_stack() -> SipStack {
-    let mut stack = digest_stack(&test_secret("a"), &test_secret("b"));
+    let mut stack = digest_stack(&random_secret(), &random_secret());
     stack.digest = None;
     let config = RegistrarConfig {
         realm: "example.com".to_string(),
@@ -569,8 +569,8 @@ fn registrar_digest_stack() -> SipStack {
 #[tokio::test]
 async fn refused_contact_set_of_an_authenticated_user_names_the_aor() {
     for (contacts, expires) in refused_contact_sets() {
-        let pw = test_secret("a");
-        let stack = digest_stack(&pw, &test_secret("b"));
+        let pw = random_secret();
+        let stack = digest_stack(&pw, &random_secret());
         let msg = authenticated_register(&stack, &pw, &contacts, expires).await;
         let capture = uc_audit::capture::start();
         assert_eq!(status(stack.process_message(&msg, bob(), None).await), 400);
@@ -589,7 +589,13 @@ async fn refused_contact_set_of_an_authenticated_user_names_the_aor() {
 /// NIST 800-53 Rev5: AU-3, IA-2
 #[tokio::test]
 async fn contact_set_refused_before_authentication_is_marked() {
-    let auth = sha256_auth("alice", "any", "AAAA", "sip:sbc.local", 1);
+    let auth = sha256_auth(
+        "alice",
+        &random_secret(),
+        &random_secret(),
+        "sip:sbc.local",
+        1,
+    );
     let [too_many, unreadable, wildcard] = refused_contact_sets();
     for ((contacts, expires), refused) in [(too_many, true), (unreadable, true), (wildcard, false)]
     {
@@ -616,8 +622,8 @@ async fn contact_set_refused_before_authentication_is_marked() {
 /// NIST 800-53 Rev5: AU-3
 #[tokio::test]
 async fn capacity_refusal_marks_an_unverified_aor() {
-    let pw = test_secret("a");
-    let mut with_digest = digest_stack(&pw, &test_secret("b"));
+    let pw = random_secret();
+    let mut with_digest = digest_stack(&pw, &random_secret());
     with_digest.config.max_registrations = 0;
     let verified = authenticated_register(&with_digest, &pw, &[contact(0)], 3600).await;
     let open = SipStack::new(SipStackConfig {
