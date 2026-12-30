@@ -15,6 +15,7 @@ use crate::cluster::ClusterManager;
 use crate::digest_credentials::DigestCredentialStore;
 use crate::flow::{Flow, LegFlow};
 use crate::flows::{FlowKey, FlowTable};
+use crate::routing_policy::audit_policy;
 use crate::runtime::RuntimeError;
 use crate::shutdown::ShutdownSignal;
 use crate::sip_stack::{ProcessResult, SipStack, SipStackConfig};
@@ -39,6 +40,9 @@ use uc_transport::websocket::{
     ClientAddressMode, TrustedProxyFn, WebSocketListener, WebSocketListenerOptions,
 };
 use uc_types::address::{SbcSocketAddr, TransportType};
+
+/// Audit policy of the decision in `Server::guard_trunk_calls`.
+const TRUNK_CALL_GUARD: &str = "trunk-calls-unauthenticated";
 
 /// Records a rate-limit event on the audit trail (no-op when auditing is
 /// off). Called for block/unblock state changes and for the per-interval
@@ -669,6 +673,7 @@ impl Server {
             sip_stack.set_bearer_authenticator(bearer);
         }
         Self::warn_if_register_unauthenticated(&sip_stack);
+        Self::guard_trunk_calls(&mut sip_stack, &config);
         Self::warn_if_digest_over_cleartext(&config);
         let sip_stack = Arc::new(sip_stack);
         let udp_rate_limiter = Self::build_rate_limiter(&config, LimiterKind::Udp);
@@ -796,6 +801,7 @@ impl Server {
             sip_stack.set_bearer_authenticator(bearer);
         }
         Self::warn_if_register_unauthenticated(&sip_stack);
+        Self::guard_trunk_calls(&mut sip_stack, &config);
         Self::warn_if_digest_over_cleartext(&config);
         let sip_stack = Arc::new(sip_stack);
 
@@ -958,6 +964,37 @@ impl Server {
             digest_credentials,
             ..SipStackConfig::default()
         }
+    }
+
+    /// Decides whether calls of registered phones to trunks are refused
+    /// ([`SipStack::refuse_unauthenticated_trunk_calls`]). That is the case
+    /// when REGISTER needs neither digest nor a bearer token, the file sets
+    /// up no trunks for normal calls ([`SbcConfig::trunk_calls_need_auth`]),
+    /// and `routing.allow_unauthenticated_trunk_calls` is not set. A site
+    /// whose file does set them up keeps its behaviour, with the
+    /// warning of [`Self::warn_if_register_unauthenticated`]. The only place
+    /// that decides this, once, from the loaded configuration.
+    ///
+    /// ## NIST 800-53 Rev5: AC-3, IA-2, AU-2, CM-6
+    fn guard_trunk_calls(sip_stack: &mut SipStack, config: &SbcConfig) {
+        if sip_stack.register_auth_enabled() || !config.trunk_calls_need_auth() {
+            return;
+        }
+        if config.effective_routing().allow_unauthenticated_trunk_calls {
+            warn!(
+                "REGISTER is not authenticated and routing.allow_unauthenticated_trunk_calls \
+                 is set: registered phones may call out through the saved trunks"
+            );
+            audit_policy(TRUNK_CALL_GUARD, "allowed by configuration", true);
+            return;
+        }
+        sip_stack.refuse_unauthenticated_trunk_calls();
+        error!(
+            "Calls from registered phones to trunks are refused, emergency calls excepted: \
+             REGISTER is not authenticated and the configuration file sets up no trunks for \
+             these calls (an emergency trunk does not count). Require authentication, or set routing.allow_unauthenticated_trunk_calls = true"
+        );
+        audit_policy(TRUNK_CALL_GUARD, "calls from registered phones", false);
     }
 
     /// Logs a prominent warning when nothing authenticates REGISTER: in that
@@ -1314,18 +1351,10 @@ impl Server {
         sip_stack.set_media_security_policy(&config.media.srtp);
         Self::log_config_warnings(config);
 
-        // Initialize router from config (if routing section present)
-        if let Some(ref routing) = config.routing {
-            sip_stack.init_router_from_config(routing, &config.dial_plans, &config.trunk_groups);
-        } else if !config.dial_plans.is_empty() || !config.trunk_groups.is_empty() {
-            // Dial plans or trunk groups defined but no [routing] section — use defaults
-            let default_routing = sbc_config::RoutingConfig::default();
-            sip_stack.init_router_from_config(
-                &default_routing,
-                &config.dial_plans,
-                &config.trunk_groups,
-            );
-        }
+        // There is always a trunk router, so that trunks and dial plans saved
+        // in the database are used. 47 CFR 9.16; NIST 800-53 Rev5: CP-8, CM-6
+        let routing = config.effective_routing();
+        sip_stack.init_router_from_config(&routing, &config.dial_plans, &config.trunk_groups);
 
         // Initialize header manipulation (if configured)
         if let Some(ref manip) = config.header_manipulation {
@@ -4672,7 +4701,7 @@ fn framing_error_response(buf: &[u8], status: proto_sip::StatusCode) -> Option<b
         resp.add_header(proto_sip::Header::new(proto_sip::HeaderName::From, from));
     }
     if let Some(to) = req.headers.get_value(&proto_sip::HeaderName::To) {
-        let to = if to.contains("tag=") {
+        let to = if proto_sip::header_tag(to).is_some() {
             to.to_string()
         } else {
             format!("{to};tag={}", proto_sip::builder::generate_tag())
@@ -5132,6 +5161,9 @@ const BEARER_AUDIT_KEY_ID: &str = "bearer_auth.oidc";
 mod tests {
     // SR-29: CRL revocation wiring (server/tests/revocation.rs).
     mod revocation;
+    // Calls to saved trunks without phone authentication
+    // (server/tests/trunk_call_guard.rs).
+    mod trunk_call_guard;
 
     /// Writes a fresh PKCS#8 EC key with mode 0600 into `dir`.
     #[cfg(unix)]
@@ -5299,6 +5331,32 @@ mod tests {
         let socket_addr: std::net::SocketAddr = "0.0.0.0:5060".parse().unwrap();
         let sbc_addr = SbcSocketAddr::from(socket_addr);
         assert_eq!(sbc_addr.port(), 5060);
+    }
+
+    /// RFC 3261 §8.2.6.2: only a To header parameter counts as a tag.
+    #[test]
+    fn framing_error_response_adds_a_to_tag_unless_there_is_one() {
+        for (to, tagged) in [
+            ("<sip:b@example.mil>", false),
+            ("<sip:b;tag=x@example.mil>", false),
+            ("\"a;tag=x\" <sip:b@example.mil>", false),
+            ("<sip:b@example.mil>;tag=there", true),
+        ] {
+            let msg = format!(
+                "INVITE sip:b@example.mil SIP/2.0\r\n\
+                 Via: SIP/2.0/TCP 192.0.2.1;branch=z9hG4bKx\r\n\
+                 From: <sip:a@example.mil>;tag=1\r\nTo: {to}\r\n\
+                 Call-ID: abc\r\nCSeq: 1 INVITE\r\n\
+                 Content-Length: 0\r\nContent-Length: 40\r\n\r\n"
+            );
+            let resp = framing_error_response(msg.as_bytes(), proto_sip::StatusCode::BAD_REQUEST)
+                .expect("400 for a request");
+            let text = std::str::from_utf8(&resp).unwrap();
+            let line = text.lines().find_map(|l| l.strip_prefix("To: ")).unwrap();
+            assert!(line.starts_with(to), "{line}");
+            assert_eq!(line == to, tagged, "{line}");
+            assert!(proto_sip::header_tag(line).is_some(), "{line}");
+        }
     }
 
     #[test]

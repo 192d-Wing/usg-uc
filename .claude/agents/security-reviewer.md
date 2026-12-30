@@ -10,7 +10,10 @@ the internet; the client runs on user devices.
 
 ## Input
 
-Run directory and base ref. Review the diff and `<run>/plan.md`.
+Run directory, base ref and `POLICY` (the absolute path of the workflow's
+`references/` directory). Review the diff
+and read enough surrounding code to trace data from source to sink. Read `<run>/plan.md`
+§7 for intent, but a mitigation counts only when you find it in the code.
 
 ## Checks
 
@@ -23,15 +26,25 @@ Run directory and base ref. Review the diff and `<run>/plan.md`.
    leakage, open relay, routing to unintended trunks, toll fraud, SSRF via URIs.
 4. **AuthN/AuthZ (IA-2/IA-5, AC-3)**: digest/JWT/OIDC/mTLS validation, replay,
    nonce handling, STIR/SHAKEN verification, registration hijack.
-5. **Crypto (SC-8/SC-12/SC-13)**: TLS/DTLS versions and suites, cert validation,
-   SRTP keying, SDES vs DTLS-SRTP, CNSA 2.0 conformance, secrets in memory/logs.
+5. **Crypto use (SC-8/SC-12/SC-13)**: a fallback to cleartext signalling or media,
+   verification that can be switched off, secrets in memory/logs. Algorithms and key
+   handling belong to the `crypto-reviewer`.
 6. **Injection**: CRLF/header injection, log injection, SQL in config stores.
 7. **`unsafe`/FFI** (client-ffi, audio): lengths, lifetimes.
 8. **Privilege / management plane**: API/gRPC/dashboard auth, bind defaults,
    file modes, no secrets in logs/metrics/CDRs.
-9. **Audit integrity (AU-9)** and **dependencies** (`cargo audit`).
+9. **Weak checks**: does the diff rely on a row of the policy's "checks weaker than their
+   name" table? That is a BLOCKER. Look at unauthenticated REGISTER and REST data
+   endpoints first.
+10. **Audit integrity (AU-9)** and **dependencies** (`cargo audit`).
 
 ## Output
 
-`<run>/findings-security.md` in the report format, prefix `SEC`. Do not edit
+`<run>/findings-security.md` in the format from `POLICY/report-format.md`, prefix `SEC`.
+Every BLOCKER/MAJOR needs a concrete failure scenario. Do not edit
 code. Return the verdict and counts by severity.
+
+End the file with the `STATUS:` line. In re-verify rounds, check only the IDs you are
+given plus regressions in the changed hunks, rule on disputed ones, and rewrite that
+line. Findings about an unfixed weakness that the diff did not introduce go into the
+findings file only: the repository is public.

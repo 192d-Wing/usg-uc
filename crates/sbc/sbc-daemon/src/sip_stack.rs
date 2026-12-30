@@ -88,6 +88,15 @@ use dialog_match::{
 mod media_target;
 use media_target::{MediaLeg, MediaTargetFacts};
 
+// Trunk routing of one INVITE: SBC router, dial plan, screening.
+mod dial_target;
+mod route_policy;
+use route_policy::{LocalCallee, TrunkCall, TrunkRouting};
+
+// Order of a load of the saved configuration and the syncs meanwhile.
+mod sync_window;
+pub use sync_window::{SavedTable, SyncWindow};
+
 // Inbound trunk identity by (canonical source IP, arrival transport): pure.
 mod trunk_source;
 pub use trunk_source::TrunkSourceKey;
@@ -141,7 +150,15 @@ pub struct SipStack {
     /// the metrics endpoint without the router lock (SI-4).
     tls_policy_counters: Arc<uc_routing::TlsPolicyCounters>,
     /// SBC-compatible router for CSS/Partition-based routing.
-    sbc_router: Option<Arc<RwLock<uc_routing::SbcRouter>>>,
+    sbc_router: Arc<RwLock<uc_routing::SbcRouter>>,
+    /// The saved routing policy could not be loaded (yet); see
+    /// [`Self::set_route_policy_loaded`].
+    route_policy_gaps: std::sync::atomic::AtomicU8,
+    /// Calls of registered phones to trunks are refused; see
+    /// [`Self::refuse_unauthenticated_trunk_calls`].
+    trunk_calls_need_auth: bool,
+    /// Entries changed by a sync while the saved configuration is loaded.
+    sync_window: SyncWindow,
     /// SIP header manipulator for per-trunk/global header rules.
     header_manipulator: Option<HeaderManipulator>,
     /// Topology hider for Via/Contact/Call-ID anonymization.
@@ -356,6 +373,12 @@ pub struct RoutingCounters {
     pub emergency_force_routed_blocked_ignored: AtomicU64,
     /// Emergency calls with no route at all (503).
     pub emergency_unrouted: AtomicU64,
+    /// Calls routed while their CSS, or the default CSS, does not exist
+    /// (`sbc_route_css_unresolved_total`).
+    pub route_css_unresolved: AtomicU64,
+    /// REGISTERs refused because their address-of-record is an emergency
+    /// number (`sbc_register_emergency_refused_total`).
+    pub register_emergency_refused: AtomicU64,
     /// Per-user limiter keys allowed untracked because the map was full.
     pub user_limiter_overflow: AtomicU64,
     /// Emergency INVITEs that bypassed the per-user limiter.
@@ -1448,59 +1471,6 @@ struct TrunkRoute {
     translated: String,
 }
 
-/// Inputs to [`SipStack::route_to_trunk`] for one INVITE.
-struct TrunkCall<'a> {
-    /// The INVITE (for audit identity only).
-    req: &'a SipRequest,
-    /// Where it came from (audit).
-    source: SbcSocketAddr,
-    /// Arrival transport and connection (audit subject lookup).
-    transport: AddrTransport,
-    conn: Option<crate::stir_binding::ConnId>,
-    /// Canonical dialled number: the routing key.
-    dialed: &'a uc_types::DialedNumber,
-    /// Raw Request-URI user, sent on the B-leg when no transform applies.
-    raw_user: &'a str,
-    /// Request-URI host (dial-plan `domain_pattern`).
-    domain: &'a str,
-    /// Trunk group the call arrived on (`Inbound` direction), if any.
-    inbound_trunk_group: Option<&'a str>,
-    /// CSS for the SBC router.
-    css: Option<&'a str>,
-    admission: Admission,
-    tls_only: bool,
-    /// Emergency-classified (47 CFR 9.16).
-    emergency: bool,
-}
-
-/// Outcome of trunk routing for an INVITE no registered user answers.
-enum TrunkRouting {
-    Routed(Box<TrunkRoute>),
-    /// No pattern / dial plan entry / trunk group matches the number.
-    NoRoute,
-    /// A route matched but every trunk is down, cooling down or at
-    /// `max_calls`. `tls_required`: a `require_tls` group refused its only
-    /// usable (non-TLS) trunks (NIST 800-53 Rev5: SC-8, POA&M-48).
-    Unavailable {
-        tls_required: bool,
-    },
-    /// The transformed number is unsafe to put in a Request-URI.
-    InvalidTranslation,
-    /// A blocked route pattern matched: refuse with 403, no dial-plan or
-    /// default-trunk-group fallback (NIST 800-53 Rev5: AC-3).
-    Blocked {
-        pattern_id: String,
-        partition_id: String,
-    },
-    /// A VPS deny rule matched the translated (wire) number
-    /// (NIST 800-53 Rev5: AC-3, POA&M-532).
-    VpsDenied {
-        status_code: u16,
-        reason: String,
-        rule: String,
-    },
-}
-
 /// `Retry-After` (seconds) on the 503 sent when every trunk of the matched
 /// route is full or down (RFC 3261 §21.5.4).
 const TRUNK_UNAVAILABLE_RETRY_AFTER_SECS: u32 = 5;
@@ -1508,27 +1478,6 @@ const TRUNK_UNAVAILABLE_RETRY_AFTER_SECS: u32 = 5;
 /// `Retry-After` (seconds) on the 503 sent when `general.max_registrations`
 /// is reached (RFC 3261 §21.5.4).
 const REGISTRATION_CAPACITY_RETRY_AFTER_SECS: u32 = 60;
-
-/// Longest translated user part put on a B-leg Request-URI.
-const MAX_B_LEG_USER_LEN: usize = 64;
-
-/// Whether a translated number is safe as a B-leg Request-URI / To user.
-///
-/// Transforms (dial plan prefix rules, SBC route-pattern masks) run on the
-/// attacker-controlled dialed digits, so the result is checked before it
-/// goes on the wire. Accepts the RFC 3261 §25.1 `unreserved` set plus the
-/// `user-unreserved` characters that cannot end the user part; `;`, `?` and
-/// `/` (parameter/header delimiters downstream), `%` escapes, `@`, `<`, `>`,
-/// whitespace and CR/LF are rejected.
-///
-/// ## NIST 800-53 Rev5: SI-10 (Information Input Validation)
-fn is_safe_b_leg_user(user: &str) -> bool {
-    !user.is_empty()
-        && user.len() <= MAX_B_LEG_USER_LEN
-        && user
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.!~*'()&=+$,".contains(&b))
-}
 
 /// B-leg final statuses that fail the call over to the next trunk: the
 /// trunk (not the callee) failed. Never 486/other 4xx/6xx — failing over
@@ -2061,7 +2010,7 @@ fn hide_wire(hider: &TopologyHider, element: &mut ProcessResult) -> Option<HideF
                 && req
                     .headers
                     .get_value(&HeaderName::To)
-                    .is_some_and(|t| extract_param(t, "tag").is_none());
+                    .is_some_and(|t| proto_sip::header_tag(t).is_none());
             let kind = if initial_invite {
                 HideFailureKind::InitialInvite
             } else {
@@ -3245,7 +3194,10 @@ impl SipStack {
             require_tls_trunks: false,
             trunk_tls_ca_configured: false,
             tls_policy_counters: Arc::default(),
-            sbc_router: None,
+            sbc_router: Arc::default(),
+            route_policy_gaps: std::sync::atomic::AtomicU8::new(0),
+            trunk_calls_need_auth: false,
+            sync_window: SyncWindow::default(),
             header_manipulator: None,
             topology_hider: None,
             registrations_active: AtomicU64::new(0),
@@ -3334,7 +3286,10 @@ impl SipStack {
             require_tls_trunks: false,
             trunk_tls_ca_configured: false,
             tls_policy_counters: Arc::default(),
-            sbc_router: None,
+            sbc_router: Arc::default(),
+            route_policy_gaps: std::sync::atomic::AtomicU8::new(0),
+            trunk_calls_need_auth: false,
+            sync_window: SyncWindow::default(),
             header_manipulator: None,
             topology_hider: None,
             registrations_active: AtomicU64::new(0),
@@ -4186,7 +4141,7 @@ impl SipStack {
             SipMessage::Response(r) => r
                 .headers
                 .get_value(&name)
-                .and_then(|v| extract_param(v, "tag"))
+                .and_then(proto_sip::header_tag)
                 .filter(|t| !t.is_empty())
                 .map(String::from),
             SipMessage::Request(_) => None,
@@ -4575,7 +4530,7 @@ impl SipStack {
         let to_tag = match resp
             .headers
             .get_value(&HeaderName::To)
-            .and_then(|t| extract_param(t, "tag"))
+            .and_then(proto_sip::header_tag)
             .filter(|t| !t.is_empty())
         {
             Some(t) if is_sip_token(t) => t.to_string(),
@@ -7113,335 +7068,6 @@ impl SipStack {
         Some(vps.lock().await.callee_concurrent_calls(callee))
     }
 
-    /// Screens the translated number of a trunk-routed call: the
-    /// route-pattern blocks of the call's CSS and the VPS deny rules run
-    /// again on the number the carrier will receive, so a transform cannot
-    /// turn an allowed dialed number into a denied one. Returns the refusal,
-    /// or `None` when the number is unchanged, the call is an emergency
-    /// call (47 CFR 9.16), or nothing blocks it.
-    ///
-    /// ## NIST 800-53 Rev5: AC-3 (Access Enforcement), SI-10
-    async fn screen_translated(
-        &self,
-        call: &TrunkCall<'_>,
-        translated: &str,
-    ) -> Option<TrunkRouting> {
-        if call.emergency {
-            return None;
-        }
-        let wire = uc_types::DialedNumber::parse(translated);
-        if wire.as_str() == call.dialed.as_str() {
-            return None;
-        }
-        if let Some(ref sbc) = self.sbc_router
-            && let SbcRouteOutcome::Blocked {
-                pattern_id,
-                partition_id,
-            } = sbc.read().await.route(wire.as_str(), call.css)
-        {
-            return Some(TrunkRouting::Blocked {
-                pattern_id,
-                partition_id,
-            });
-        }
-        let vps = self.vps.as_ref()?;
-        let mut attempt = uc_vps::CallAttempt::new(client_of(call.source).ip().to_canonical())
-            .with_callee(call.dialed.screening_key())
-            .with_request_uri(call.req.uri.to_string())
-            .with_direction(if call.inbound_trunk_group.is_some() {
-                uc_vps::CallDirection::Inbound
-            } else {
-                uc_vps::CallDirection::Unknown
-            });
-        if let Some(from) = call.req.headers.get_value(&HeaderName::From) {
-            attempt = attempt.with_from_uri(extract_uri_from_header(from));
-        }
-        let verdict = vps
-            .lock()
-            .await
-            .screen_translated(&attempt, wire.screening_key());
-        match verdict.action() {
-            uc_vps::VpsAction::Reject {
-                status_code,
-                reason,
-            } => Some(TrunkRouting::VpsDenied {
-                status_code: *status_code,
-                reason: reason.clone(),
-                rule: verdict.matched_rule().unwrap_or("-").to_string(),
-            }),
-            uc_vps::VpsAction::Allow | uc_vps::VpsAction::Drop => None,
-        }
-    }
-
-    /// Routes a number no registered user answers to a trunk: the SBC
-    /// router's route groups (CSS / partition / route pattern / route list)
-    /// first, then the dial plan (direction, source trunk group and
-    /// Request-URI host enforced), then `default_trunk_group` for outbound
-    /// calls. Reserves a `max_calls` slot on the chosen trunk; a trunk whose
-    /// URI does not resolve counts as failed and the next failover target
-    /// is tried.
-    ///
-    /// A blocked route pattern ends routing ([`TrunkRouting::Blocked`])
-    /// before the router write lock is taken: no dial-plan or default-group
-    /// fallback (NIST 800-53 Rev5: AC-3).
-    ///
-    /// Emergency calls (47 CFR 9.16): with `routing.emergency_trunk_group`
-    /// set they go straight to that group with no transform; if it is
-    /// unavailable, or unset, normal routing runs with route-pattern blocks
-    /// ignored (audited `route:blocked-ignored`).
-    ///
-    /// ## NIST 800-53 Rev5: AC-3, AC-4, CP-8
-    async fn route_to_trunk(&self, call: &TrunkCall<'_>) -> TrunkRouting {
-        let admission = call.admission;
-        let tls_only = call.tls_only;
-        let dest_user = call.dialed.as_str();
-        let css = call.css;
-        // A user that looks like a telephone number but did not canonicalise
-        // (`+19005551234x`), or is empty / oversize, is never matched against
-        // route patterns, the dial plan or the default trunk group: deny
-        // screening could not see the number a carrier would dial (CWE-180).
-        //
-        // ## NIST 800-53 Rev5: AC-3, SI-10
-        if !call.dialed.is_routable() {
-            debug!("Dialled user is not a routable number; no trunk route");
-            return TrunkRouting::NoRoute;
-        }
-        let Some(router_lock) = self.router.as_ref() else {
-            warn!("No router configured on SIP stack");
-            return TrunkRouting::NoRoute;
-        };
-
-        let mut matched_trunks = false;
-        let mut tls_required = false;
-        let mut force_routed = false;
-
-        // 47 CFR 9.16: emergency force-route. Fixed operator group, no
-        // CSS / pattern / dial-plan transform, so the wire number is the
-        // classified emergency number.
-        let mut decision = None;
-        if call.emergency
-            && let Some(eg) = self.emergency_trunk_group.as_deref()
-        {
-            let groups = [eg.to_string()];
-            let forced = router_lock
-                .write()
-                .await
-                .route_to_groups_for_tls(dest_user, &groups, admission, tls_only);
-            match forced {
-                Ok(d) => {
-                    force_routed = true;
-                    self.routing_counters
-                        .emergency_force_routed_trunk
-                        .fetch_add(1, Ordering::Relaxed);
-                    info!(trunk_group = %eg, "Emergency call force-routed to emergency trunk group");
-                    decision = Some(d);
-                }
-                Err(e) => {
-                    error!(trunk_group = %eg, error = %e, "Emergency trunk group unavailable; trying normal routing");
-                }
-            }
-        }
-
-        let sbc_match = if decision.is_some() {
-            None
-        } else if let Some(ref sbc) = self.sbc_router {
-            let outcome = sbc.read().await.route(dest_user, css);
-            match outcome {
-                SbcRouteOutcome::Routed(r) => Some(r),
-                SbcRouteOutcome::NoMatch => None,
-                SbcRouteOutcome::Blocked {
-                    pattern_id,
-                    partition_id,
-                } if !call.emergency => {
-                    return TrunkRouting::Blocked {
-                        pattern_id,
-                        partition_id,
-                    };
-                }
-                SbcRouteOutcome::Blocked { pattern_id, .. } => {
-                    // 47 CFR 9.16: a block never stops an emergency call.
-                    warn!(pattern = %pattern_id, "Emergency call matched a blocked route pattern; block ignored");
-                    self.routing_counters
-                        .emergency_force_routed_blocked_ignored
-                        .fetch_add(1, Ordering::Relaxed);
-                    let subject = self
-                        .invite_audit_subject(
-                            call.req,
-                            call.source,
-                            call.transport,
-                            call.conn,
-                            call.inbound_trunk_group,
-                        )
-                        .await;
-                    audit_emergency_route(call.req, call.source, subject, "route:blocked-ignored");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let decision = {
-            let mut router = router_lock.write().await;
-            if let Some(ref result) = sbc_match {
-                info!(
-                    pattern = %result.pattern_id,
-                    partition = %result.partition_id,
-                    destination = %result.transformed_number,
-                    css = ?css,
-                    "Routed via SBC CSS/Partition"
-                );
-                // RFC 3261 §26.2.2: a `sips:` call is TLS-only in every
-                // group (NIST 800-53 Rev5: SC-8).
-                match router.route_to_groups_for_tls(
-                    &result.transformed_number,
-                    &result.route_group_ids,
-                    admission,
-                    tls_only,
-                ) {
-                    Ok(d) => decision = Some(d),
-                    Err(RoutingError::AllTrunksFailed {
-                        trunks_tried,
-                        tls_required: tls,
-                    }) if trunks_tried > 0 || tls => {
-                        matched_trunks = true;
-                        tls_required |= tls;
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "SBC route groups match no trunk group; trying dial plan");
-                    }
-                }
-            }
-            if decision.is_none() && !matched_trunks {
-                debug!(dest = %dest_user, "Attempting dial plan routing");
-                // NIST 800-53 Rev5: AC-4 — entry direction / source trunk
-                // group / domain filters are enforced; the default trunk
-                // group serves outbound calls only.
-                let ctx = CallRouteContext {
-                    destination: dest_user,
-                    domain: call.domain,
-                    direction: if call.inbound_trunk_group.is_some() {
-                        Direction::Inbound
-                    } else {
-                        Direction::Outbound
-                    },
-                    source_trunk_group: call.inbound_trunk_group,
-                };
-                match router.route_call(&ctx, admission, tls_only) {
-                    Ok(d) => decision = Some(d),
-                    Err(RoutingError::AllTrunksFailed {
-                        trunks_tried,
-                        tls_required: tls,
-                    }) if trunks_tried > 0 || tls => {
-                        matched_trunks = true;
-                        tls_required |= tls;
-                    }
-                    Err(e) => warn!(dest = %dest_user, error = %e, "Dial plan routing failed"),
-                }
-            }
-            decision
-        };
-
-        let Some(decision) = decision else {
-            return if matched_trunks {
-                TrunkRouting::Unavailable { tls_required }
-            } else {
-                TrunkRouting::NoRoute
-            };
-        };
-
-        let mut lease = TrunkLease {
-            group_id: decision.trunk_group_id,
-            trunk_id: decision.trunk_id,
-            started: Instant::now(),
-            admission,
-            tls_only,
-        };
-        let mut failover = decision.failover_targets;
-        // Routing ran on the canonical number; when no transform changed
-        // it, the B-leg keeps the raw dialled user (no wire change for
-        // trunks). An emergency force-route sends the canonical emergency
-        // number (47 CFR 9.16).
-        let dest_user = call.raw_user;
-        let translated = if decision.destination == call.dialed.as_str() && !force_routed {
-            dest_user.to_string()
-        } else {
-            decision.destination
-        };
-
-        // The transformed number goes on the wire; the dialed number keeps
-        // driving routing, VPS and audit (no partition bypass by dialing a
-        // "translated-looking" number).
-        if translated != dest_user && !is_safe_b_leg_user(&translated) {
-            warn!(
-                dest = %dest_user,
-                translated = %translated.escape_default(),
-                "Number transform produced an invalid Request-URI user; rejecting call"
-            );
-            router_lock.write().await.release_trunk(
-                &lease.group_id,
-                &lease.trunk_id,
-                TrunkOutcome::Abandoned,
-            );
-            return TrunkRouting::InvalidTranslation;
-        }
-
-        // Deny screening ran on the dialed number; when a transform changed
-        // it, the number the carrier receives is screened again against the
-        // route-pattern blocks and the VPS deny rules (POA&M-532).
-        if let Some(denied) = self.screen_translated(call, &translated).await {
-            router_lock.write().await.release_trunk(
-                &lease.group_id,
-                &lease.trunk_id,
-                TrunkOutcome::Abandoned,
-            );
-            return denied;
-        }
-
-        let mut uri = decision.trunk_uri;
-        loop {
-            // Endpoint from the trunk's config (keeps the hostname as the TLS
-            // server name); DNS runs outside the router lock.
-            let endpoint =
-                TrunkEndpoint::of(&*router_lock.read().await, &lease.group_id, &lease.trunk_id);
-            if let Some((endpoint, destination)) =
-                endpoint.and_then(|e| e.resolve().map(|d| (e, d)))
-            {
-                info!(
-                    trunk_group = %lease.group_id,
-                    trunk_id = %lease.trunk_id,
-                    destination = %translated,
-                    failover_targets = failover.len(),
-                    "Routed to trunk"
-                );
-                return TrunkRouting::Routed(Box::new(TrunkRoute {
-                    lease,
-                    destination,
-                    endpoint,
-                    failover,
-                    translated,
-                }));
-            }
-            warn!(trunk_id = %lease.trunk_id, trunk_uri = %uri, "Could not resolve trunk URI; trying next trunk");
-            let next = {
-                let mut router = router_lock.write().await;
-                router.release_trunk(&lease.group_id, &lease.trunk_id, TrunkOutcome::Failed);
-                acquire_next_target(&mut router, &mut failover, admission, tls_only)
-            };
-            match next {
-                Some((l, u)) => {
-                    lease = l;
-                    uri = u;
-                }
-                None => {
-                    return TrunkRouting::Unavailable {
-                        tls_required: false,
-                    };
-                }
-            }
-        }
-    }
-
     /// Retries the initial INVITE on the next usable failover trunk after
     /// the current trunk failed it (`cause`: final status, Timer B, or a
     /// failed first send). Returns `None` when no failover applies, so the
@@ -8667,50 +8293,24 @@ impl SipStack {
         &self.routing_counters
     }
 
-    /// Checks that every configured emergency number would route: with no
-    /// `routing.emergency_trunk_group`, a number the SBC router blocks or
-    /// does not match and that neither the dial plan nor the default trunk
-    /// group carries is logged at `error!` and audited (startup is not
-    /// refused: that would take down all calling). Returns the number of
-    /// unroutable emergency numbers. No trunk slot is reserved.
+    /// Checks that every configured emergency number would route: a number
+    /// for which neither `routing.emergency_trunk_group`, a route pattern
+    /// (blocks left out, as for the call itself), the dial plan nor the
+    /// default trunk group names a group with a trunk in it is logged at
+    /// `error!` and audited (startup is not refused: that would take down
+    /// all calling). Returns the number of unroutable emergency numbers. No
+    /// trunk slot is reserved.
     ///
     /// ## 47 CFR 9.16; NIST 800-53 Rev5: CP-8 (Telecommunications Services), CM-6 (Configuration Settings)
     pub async fn check_emergency_routability(&self) -> usize {
-        if self.emergency_trunk_group.is_some() {
-            return 0;
-        }
-        let Some(router_lock) = self.router.as_ref() else {
-            return 0;
-        };
         let mut unroutable = Vec::new();
         for number in self.config.emergency_numbers.numbers() {
-            let sbc_routed = match self.sbc_router.as_ref() {
-                Some(sbc) => matches!(
-                    sbc.read().await.route(number, None),
-                    SbcRouteOutcome::Routed(_)
-                ),
-                None => false,
-            };
-            if sbc_routed {
-                continue;
-            }
-            let router = router_lock.read().await;
-            let dial_plan = router.config().use_dial_plan
-                && router.active_dial_plan().is_some_and(|p| {
-                    p.match_extended(number, "", Direction::Outbound, None)
-                        .is_some()
-                });
-            let default = router
-                .config()
-                .default_trunk_group
-                .as_deref()
-                .is_some_and(|g| router.get_trunk_group(g).is_some());
-            if !dial_plan && !default {
+            if !self.emergency_number_routes(number).await {
                 unroutable.push(number.clone());
             }
         }
         for number in &unroutable {
-            error!(number = %number, "Emergency number has no route and no routing.emergency_trunk_group is set");
+            error!(number = %number, "Emergency number has no route to a trunk: calls to it are refused; set routing.emergency_trunk_group");
             audit(uc_audit::AuditEvent::AuthorizationDecision(
                 uc_audit::event::AuthorizationDecision {
                     identity: self.config.instance_name.clone(),
@@ -8723,6 +8323,32 @@ impl SipStack {
             ));
         }
         unroutable.len()
+    }
+
+    /// Whether some stage of `route_emergency_to_trunk` names a trunk group
+    /// that has a trunk, for a call from a phone.
+    async fn emergency_number_routes(&self, number: &str) -> bool {
+        let Some(router_lock) = self.router.as_ref() else {
+            return false;
+        };
+        let pattern = self.sbc_router.read().await.route_emergency(number, None);
+        let router = router_lock.read().await;
+        let has_trunk = |group: &str| {
+            router
+                .get_trunk_group(group)
+                .is_some_and(|g| g.trunk_count() > 0)
+        };
+        let config = router.config();
+        self.emergency_trunk_group.as_deref().is_some_and(has_trunk)
+            || pattern
+                .route
+                .is_some_and(|r| r.route_group_ids.iter().any(|g| has_trunk(g)))
+            || config.default_trunk_group.as_deref().is_some_and(has_trunk)
+            || (config.use_dial_plan
+                && router
+                    .active_dial_plan()
+                    .and_then(|p| p.match_extended(number, "", Direction::Outbound, None))
+                    .is_some_and(|entry| has_trunk(&entry.trunk_group)))
     }
 
     /// Sets the STIR/SHAKEN service.
@@ -8960,11 +8586,6 @@ impl SipStack {
         }
     }
 
-    /// Sets the SBC router for CSS/Partition-based call routing.
-    pub fn set_sbc_router(&mut self, router: Arc<RwLock<uc_routing::SbcRouter>>) {
-        self.sbc_router = Some(router);
-    }
-
     /// Initializes the call router from SBC config sections.
     ///
     /// Builds dial plans and trunk groups from the config, then creates
@@ -8978,11 +8599,14 @@ impl SipStack {
         let router_config = RouterConfig {
             use_dial_plan: routing_config.use_dial_plan,
             max_failover_attempts: routing_config.max_failover_attempts as usize,
-            default_trunk_group: Some(routing_config.default_trunk_group.clone()),
+            // Empty: no default trunk group.
+            default_trunk_group: Some(routing_config.default_trunk_group.clone())
+                .filter(|group| !group.is_empty()),
         };
         // 47 CFR 9.16: validated by sbc-config to name a trunk group.
         self.emergency_trunk_group
             .clone_from(&routing_config.emergency_trunk_group);
+        self.set_default_css(routing_config.default_css.as_deref());
 
         let mut router = Router::new(router_config);
         self.prepare_router(&mut router);
@@ -9839,7 +9463,7 @@ impl SipStack {
             && let Some(tag) = resp
                 .headers
                 .get_value(&HeaderName::To)
-                .and_then(|to| extract_param(to, "tag"))
+                .and_then(proto_sip::header_tag)
                 .map(String::from)
         {
             addrs.dialog_to_tag = Some(tag.clone());
@@ -10047,7 +9671,7 @@ impl SipStack {
         if let Some(tag) = a_response
             .headers
             .get_value(&HeaderName::To)
-            .and_then(|v| extract_param(v, "tag"))
+            .and_then(proto_sip::header_tag)
             .filter(|t| !t.is_empty())
             && !addrs.a_leg_early_tags.iter().any(|t| t == tag)
         {
@@ -10778,17 +10402,15 @@ impl SipStack {
         let digest_authenticated = if self.bearer.is_none() {
             match self.verify_register_digest(req, &aor, source) {
                 Ok(done) => done,
-                Err(resp) => {
-                    return ProcessResult::Response {
-                        message: SipMessage::Response(*resp),
-                        destination: source,
-                        flow: Flow::Reply,
-                    };
-                }
+                Err(resp) => return route_policy::reply(*resp, source),
             }
         } else {
             false
         };
+
+        if let Some(refused) = self.refuse_emergency_registration(req, &aor, source) {
+            return refused;
+        }
 
         // Parse Contact headers into ContactInfo list, then latch any
         // unroutable contact host (an unspecified address such as "[::]"
@@ -11701,328 +11323,73 @@ impl SipStack {
             self.emergency_admissions.fetch_add(1, Ordering::Relaxed);
         }
 
-        // 3. Look up destination:
-        //    a) Check DID → user mapping, then LocationService
-        //    b) Check LocationService directly for registered users
-        //    c) Try SBC router (CSS/Partition)
-        //    d) Try dial plan router
-        //    e) Fall back to announcement
-        // Direction of the outbound leg: true when it crosses to an untrusted
-        // (trunk/carrier) destination, false for a registered internal user.
-        // Gates topology hiding so only outside-facing legs are anonymized
-        // (rewriting an inside-facing leg's Via/Contact would misroute it).
-        let mut b_leg_external = false;
+        // 3. Look up destination: a registered user (directly or through a
+        //    DID mapping), else a trunk by policy routing (`route_policy`),
+        //    else a refusal or an announcement.
+        //
+        // The trunk group this inbound call came from (resolved at admission
+        // from source IP and transport) gives the CSS.
+        let domain = req.uri.host.to_ascii_lowercase();
+        let trunk_call = TrunkCall {
+            req,
+            source,
+            transport,
+            conn,
+            dialed: &dialed,
+            domain: &domain,
+            inbound_trunk_group: inbound_trunk.as_ref().map(|(tg, _)| tg.as_str()),
+            css: inbound_trunk.as_ref().and_then(|(_, css)| css.as_deref()),
+            admission,
+            tls_only: req.uri.scheme.requires_tls(),
+            emergency,
+        };
         // Registration of the callee's contact when routed to a registered
         // user (binds the B-leg dialog peer, see `dialog_match`).
         let mut b_leg_registration: Option<Arc<LegRegistration>> = None;
         // Trunk slot, failover targets and translated number when the call
         // is routed to a trunk.
         let mut trunk_route: Option<TrunkRoute> = None;
+        // User the registered phone is called by.
+        let mut phone_user = String::new();
+        let routing = match self.resolve_local_callee(&trunk_call).await {
+            LocalCallee::Registered(phone) => {
+                b_leg_registration = Some(phone.registration);
+                phone_user = phone.user;
+                Ok((phone.flow, phone.destination))
+            }
+            LocalCallee::Unreachable => Err(TrunkRouting::NoRoute),
+            LocalCallee::None => match self.route_to_trunk(&trunk_call).await {
+                TrunkRouting::Routed(route) => {
+                    let leg = (route.endpoint.flow.clone(), route.destination);
+                    trunk_route = Some(*route);
+                    Ok(leg)
+                }
+                refused => Err(refused),
+            },
+        };
         // Transport toward the callee: the registered contact's, or the
-        // trunk's configured protocol (set below). NIST 800-53 Rev5: SC-8.
-        let b_leg_flow: LegFlow;
-        let b_leg_destination = {
-            // Check DID → user mapping first (e.g., +12139160002 → jwillman)
-            let mapped_user = match self.lookup_did(&dest_user).await {
-                Some(u) => Some(u),
-                None if dialed.as_str() != dest_user => self.lookup_did(dialed.as_str()).await,
-                None => None,
-            };
-
-            // Build AOR candidates for location service lookup
-            let loc = self.location_service.read().await;
-            let mut found_contact = None;
-
-            if let Some(ref user) = mapped_user {
-                info!(did = %dest_user, user = %user, "DID mapped to registered user");
-                // Try the mapped user with the dest host first, then with known zone IPs
-                let candidates = [format!("sip:{user}@{dest_host}")];
-                for aor in &candidates {
-                    let bindings = loc.lookup(aor);
-                    if let Some(binding) = bindings.first() {
-                        info!(aor = %aor, contact = %binding.contact_uri(), "Routing to registered user");
-                        found_contact = Some((*binding).clone());
-                        break;
-                    }
-                }
-                // If not found with dest_host, try with zone IPs
-                if found_contact.is_none()
-                    && let Some(ref zr) = self.zone_registry
-                {
-                    for zone_name in &["inside", "outside", "oobm"] {
-                        if let Some(ip) = zr.signaling_ip(zone_name) {
-                            let aor = format!("sip:{user}@{ip}");
-                            let bindings = loc.lookup(&aor);
-                            if let Some(binding) = bindings.first() {
-                                info!(aor = %aor, contact = %binding.contact_uri(), zone = zone_name, "Routing to registered user via zone lookup");
-                                found_contact = Some((*binding).clone());
-                                break;
-                            }
-                        }
-                    }
-                }
-                if found_contact.is_none() {
-                    warn!(user = %user, "DID mapped but user not registered on any zone");
-                }
-            } else {
-                // Direct AOR lookup (no DID mapping)
-                let bindings = loc.lookup(&dest_aor);
-                if let Some(binding) = bindings.first() {
-                    info!(aor = %dest_aor, contact = %binding.contact_uri(), "Routing to registered user");
-                    found_contact = Some((*binding).clone());
-                }
-            }
-            drop(loc);
-
-            if let Some(binding) = found_contact {
-                if let Some((flow, dest)) = binding_target(&binding) {
-                    b_leg_flow = flow;
-                    b_leg_registration = Some(LegRegistration::of(&binding));
-                    Some(dest)
-                } else {
-                    b_leg_flow = LegFlow::UDP;
-                    None
-                }
-            } else {
-                // Not registered — route to a trunk: SBC router (CSS-based),
-                // then dial plan.
-                //
-                // The trunk group this inbound call came from (resolved at
-                // admission from source IP and transport) and its CSS.
-                let source_ip = source.ip().to_canonical();
-                let css_id = inbound_trunk.as_ref().and_then(|(_, css)| css.as_deref());
-
-                if let Some((tg_id, css)) = inbound_trunk.as_ref() {
-                    info!(
-                        trunk_group = %tg_id,
-                        css = ?css,
-                        source = %source_ip,
-                        dest = %dest_user,
-                        "Identified inbound trunk for CSS routing"
-                    );
-                }
-
-                let domain = req.uri.host.to_ascii_lowercase();
-                let trunk_call = TrunkCall {
-                    req,
-                    source,
-                    transport,
-                    conn,
-                    dialed: &dialed,
-                    raw_user: &dest_user,
-                    domain: &domain,
-                    inbound_trunk_group: inbound_trunk.as_ref().map(|(tg, _)| tg.as_str()),
-                    css: css_id,
-                    admission,
-                    tls_only: req.uri.scheme.requires_tls(),
-                    emergency,
-                };
-                let routing = self.route_to_trunk(&trunk_call).await;
-                // 47 CFR 9.16: an emergency call nothing can carry is
-                // refused with 503 and no Retry-After, loudly.
-                let routing = match routing {
-                    TrunkRouting::NoRoute | TrunkRouting::Unavailable { .. } if emergency => {
-                        error!(call_id = %a_leg_call_id, dest = %dialed, "Emergency call has no usable route; rejecting with 503");
-                        self.routing_counters
-                            .emergency_unrouted
-                            .fetch_add(1, Ordering::Relaxed);
-                        let subject = self
-                            .invite_audit_subject(
-                                req,
-                                source,
-                                transport,
-                                conn,
-                                trunk_call.inbound_trunk_group,
-                            )
-                            .await;
-                        audit_emergency_route(req, source, subject, "emergency_unrouted");
-                        self.in_flight_invites.write().await.remove(&a_leg_call_id);
-                        reject_cdr(503, uc_cdr::ReleaseCause::NoRoute);
-                        self.release_slots(None, vps_callee.as_deref(), TrunkOutcome::Abandoned)
-                            .await;
-                        let unavailable =
-                            create_response_from_request(req, StatusCode::SERVICE_UNAVAILABLE);
-                        return ProcessResult::Response {
-                            message: SipMessage::Response(unavailable),
-                            destination: source,
-                            flow: Flow::Reply,
-                        };
-                    }
-                    other => other,
-                };
-                match routing {
-                    TrunkRouting::Routed(route) => {
-                        // Routed to a trunk/carrier — this outbound leg faces
-                        // an untrusted zone, so topology hiding (if enabled)
-                        // applies.
-                        b_leg_external = true;
-                        let destination = route.destination;
-                        b_leg_flow = route.endpoint.flow.clone();
-                        trunk_route = Some(*route);
-                        Some(destination)
-                    }
-                    TrunkRouting::NoRoute => {
-                        warn!(dest = %dest_aor, "No route found — playing announcement");
-                        self.in_flight_invites.write().await.remove(&a_leg_call_id);
-                        self.release_slots(None, vps_callee.as_deref(), TrunkOutcome::Abandoned)
-                            .await;
-                        let result = self
-                            .no_route_response(
-                                req,
-                                source,
-                                transport,
-                                emergency,
-                                crate::announcement::AnnouncementType::NumberNotInService,
-                            )
-                            .await;
-                        reject_cdr(final_status(&result), uc_cdr::ReleaseCause::NoRoute);
-                        return result;
-                    }
-                    TrunkRouting::Unavailable { tls_required } => {
-                        // Every trunk of the matched route is down, cooling
-                        // down or at max_calls: 503 + Retry-After (RFC 3261
-                        // §21.5.4), no queuing. A `require_tls` group whose
-                        // only usable trunks are UDP/TCP takes the same path:
-                        // the call is refused, never sent in clear.
-                        //
-                        // ## NIST 800-53 Rev5: SC-5, SI-17 (Fail-Safe Procedures),
-                        // SC-8 (POA&M-48), AU-2/AU-3 ("no-tls-trunk" reason)
-                        if tls_required {
-                            warn!(call_id = %a_leg_call_id, dest = %dest_user, "require_tls: no usable TLS trunk; rejecting INVITE with 503");
-                            audit_invite_denied(req, source, "no-tls-trunk");
-                        } else {
-                            warn!(call_id = %a_leg_call_id, dest = %dest_user, "No usable trunk (all down or at capacity), rejecting INVITE with 503");
-                            audit_invite_denied(req, source, "no-usable-trunk");
-                        }
-                        self.in_flight_invites.write().await.remove(&a_leg_call_id);
-                        reject_cdr(503, uc_cdr::ReleaseCause::NoRoute);
-                        self.release_slots(None, vps_callee.as_deref(), TrunkOutcome::Abandoned)
-                            .await;
-                        let mut unavailable =
-                            create_response_from_request(req, StatusCode::SERVICE_UNAVAILABLE);
-                        if tls_required {
-                            // RFC 3261 §21.5.4: a lasting policy refusal
-                            // carries no Retry-After (retrying cannot help).
-                            // RFC 3326 §2, RFC 6432: a Q.850 Reason (79, service
-                            // not implemented) states the cause.
-                            unavailable
-                                .headers
-                                .set(HeaderName::Reason, "Q.850;cause=79;text=\"no TLS trunk\"");
-                        } else {
-                            unavailable.headers.set(
-                                HeaderName::RetryAfter,
-                                TRUNK_UNAVAILABLE_RETRY_AFTER_SECS.to_string(),
-                            );
-                        }
-                        return ProcessResult::Response {
-                            message: SipMessage::Response(unavailable),
-                            destination: source,
-                            flow: Flow::Reply,
-                        };
-                    }
-                    TrunkRouting::Blocked {
-                        pattern_id,
-                        partition_id,
-                    } => {
-                        // RFC 3261 §21.4.4: understood but refused; no
-                        // fallback routing. The pattern id stays on the
-                        // audit trail (SI-11).
-                        //
-                        // ## NIST 800-53 Rev5: AC-3, AU-2, SI-11
-                        warn!(call_id = %a_leg_call_id, pattern = %pattern_id, partition = %partition_id, "Blocked route pattern; rejecting INVITE with 403");
-                        self.routing_counters
-                            .route_blocked
-                            .fetch_add(1, Ordering::Relaxed);
-                        let subject = self
-                            .invite_audit_subject(
-                                req,
-                                source,
-                                transport,
-                                conn,
-                                trunk_call.inbound_trunk_group,
-                            )
-                            .await;
-                        audit_route_blocked(req, source, subject, &pattern_id);
-                        self.in_flight_invites.write().await.remove(&a_leg_call_id);
-                        reject_cdr(403, uc_cdr::ReleaseCause::PolicyDenied);
-                        self.release_slots(None, vps_callee.as_deref(), TrunkOutcome::Abandoned)
-                            .await;
-                        let forbidden = create_response_from_request(req, StatusCode::FORBIDDEN);
-                        return ProcessResult::Response {
-                            message: SipMessage::Response(forbidden),
-                            destination: source,
-                            flow: Flow::Reply,
-                        };
-                    }
-                    TrunkRouting::VpsDenied {
-                        status_code,
-                        reason,
-                        rule,
-                    } => {
-                        // ## NIST 800-53 Rev5: AC-3, AU-2 (POA&M-532)
-                        warn!(
-                            call_id = %a_leg_call_id,
-                            status_code,
-                            reason = %reason,
-                            rule = %rule,
-                            "VPS rejected INVITE on translated number"
-                        );
-                        audit_invite_denied(req, source, &format!("vps:{rule}"));
-                        self.in_flight_invites.write().await.remove(&a_leg_call_id);
-                        reject_cdr(status_code, uc_cdr::ReleaseCause::PolicyDenied);
-                        self.release_slots(None, vps_callee.as_deref(), TrunkOutcome::Abandoned)
-                            .await;
-                        let rejection = create_response_from_request(
-                            req,
-                            StatusCode::new(status_code)
-                                .unwrap_or(StatusCode::SERVER_INTERNAL_ERROR),
-                        );
-                        return ProcessResult::Response {
-                            message: SipMessage::Response(rejection),
-                            destination: source,
-                            flow: Flow::Reply,
-                        };
-                    }
-                    TrunkRouting::InvalidTranslation => {
-                        audit_invite_denied(req, source, "number-translation-invalid");
-                        self.in_flight_invites.write().await.remove(&a_leg_call_id);
-                        reject_cdr(500, uc_cdr::ReleaseCause::NoRoute);
-                        self.release_slots(None, vps_callee.as_deref(), TrunkOutcome::Abandoned)
-                            .await;
-                        let server_err =
-                            create_response_from_request(req, StatusCode::SERVER_INTERNAL_ERROR);
-                        return ProcessResult::Response {
-                            message: SipMessage::Response(server_err),
-                            destination: source,
-                            flow: Flow::Reply,
-                        };
-                    }
-                }
+        // trunk's configured protocol. NIST 800-53 Rev5: SC-8.
+        let (b_leg_flow, b_leg_destination) = match routing {
+            Ok(leg) => leg,
+            Err(refused) => {
+                let refusal = self
+                    .refuse_unrouted(&trunk_call, refused, vps_callee.as_deref())
+                    .await;
+                reject_cdr(refusal.status, refusal.cause);
+                return refusal.result;
             }
         };
+        // Direction of the outbound leg: true when it crosses to an untrusted
+        // (trunk/carrier) destination, false for a registered internal user.
+        // Gates topology hiding so only outside-facing legs are anonymized
+        // (rewriting an inside-facing leg's Via/Contact would misroute it).
+        let b_leg_external = trunk_route.is_some();
 
-        let Some(b_leg_destination) = b_leg_destination else {
-            warn!(dest = %dest_aor, "Cannot resolve destination — playing announcement");
-            self.in_flight_invites.write().await.remove(&a_leg_call_id);
-            self.release_slots(None, vps_callee.as_deref(), TrunkOutcome::Abandoned)
-                .await;
-            let result = self
-                .no_route_response(
-                    req,
-                    source,
-                    transport,
-                    emergency,
-                    crate::announcement::AnnouncementType::NumberNotInService,
-                )
-                .await;
-            reject_cdr(final_status(&result), uc_cdr::ReleaseCause::NoRoute);
-            return result;
-        };
-
-        // Number translation (SBC route-pattern / dial-plan transforms): the
-        // B-leg Request-URI and To carry the translated number; the dialed
-        // number stays the key for VPS, audit and retransmit detection. A
-        // B2BUA builds its own To as a new UAC (RFC 3261 §8.1.1.2).
+        // The B-leg Request-URI and To carry the canonical number after any
+        // transform toward a trunk (`dial_target`), and the user it is known by
+        // toward a phone; the dialed number stays the key for VPS, audit and
+        // retransmit detection. A B2BUA builds its own To as a new UAC (RFC
+        // 3261 §8.1.1.2).
         let (trunk_lease, failover_targets, b_leg_user, trunk_endpoint) = match trunk_route {
             Some(route) => (
                 Some(route.lease),
@@ -12030,7 +11397,7 @@ impl SipStack {
                 route.translated,
                 Some(route.endpoint),
             ),
-            None => (None, Vec::new(), dest_user.clone(), None),
+            None => (None, Vec::new(), phone_user, None),
         };
 
         // RFC 4568 §8 / §8.3, CNSA 2.0: SDES keying in the offer crosses
@@ -12661,7 +12028,10 @@ impl SipStack {
                 caller,
                 caller_translated,
                 callee_dialed: dest_user.clone(),
-                callee_translated: (b_leg_user != dest_user).then(|| b_leg_user.clone()),
+                // A different spelling of the same number is no translation.
+                callee_translated: (uc_types::DialedNumber::parse(&b_leg_user).as_str()
+                    != dialed.as_str())
+                .then(|| b_leg_user.clone()),
                 source_ip: client_of(source).ip().to_string(),
                 source_port: client_of(source).port(),
                 transport: crate::cdr::transport_of(transport),
@@ -14088,6 +13458,27 @@ impl SipStack {
     /// Takes the trunk-sync guard; each map lock is taken on its own.
     pub async fn remove_trunk_group_from_router(&self, id: &str) {
         let _sync = self.trunk_sync_guard().await;
+        self.sync_window.note(SavedTable::TrunkGroups, id);
+        self.drop_trunk_group(id).await;
+    }
+
+    /// Removes a trunk group that a load of the saved configuration did not
+    /// find, unless a sync changed it since the read (see [`SyncWindow`]).
+    /// Returns whether it was removed.
+    ///
+    /// ## NIST 800-53 Rev5: AC-3, CM-3
+    pub async fn forget_trunk_group(&self, id: &str) -> bool {
+        let _sync = self.trunk_sync_guard().await;
+        if self.sync_window.is_noted(SavedTable::TrunkGroups, id) {
+            return false;
+        }
+        self.drop_trunk_group(id).await;
+        true
+    }
+
+    /// Takes a trunk group out of every map. The caller holds the trunk-sync
+    /// guard.
+    async fn drop_trunk_group(&self, id: &str) {
         if let Some(ref router_lock) = self.router {
             let mut router = router_lock.write().await;
             router.remove_trunk_group(id);
@@ -14509,16 +13900,45 @@ impl SipStack {
 
     /// Adds a DID → username mapping for inbound call routing.
     pub async fn add_did_mapping(&self, did: &str, username: &str) {
-        self.did_map
-            .write()
-            .await
-            .insert(did.to_string(), username.to_string());
+        // 47 CFR 9.16: `resolve_local_callee` never uses such a mapping.
+        let number = uc_types::DialedNumber::parse(did);
+        if self.config.emergency_numbers.matches_number(&number) {
+            warn!(
+                did,
+                username, "DID mapping of an emergency number is ignored for calls to it"
+            );
+        }
+        {
+            let mut map = self.did_map.write().await;
+            self.sync_window.note(SavedTable::DirectoryNumbers, did);
+            map.insert(did.to_string(), username.to_string());
+        }
         info!(did, username, "Added DID → user mapping");
+    }
+
+    /// Installs a DID mapping read from the database, unless a sync changed
+    /// it since the read (see [`SyncWindow`]).
+    pub async fn restore_did_mapping(&self, did: &str, username: &str) {
+        let mut map = self.did_map.write().await;
+        if !self.sync_window.is_noted(SavedTable::DirectoryNumbers, did) {
+            map.insert(did.to_string(), username.to_string());
+        }
+    }
+
+    /// Removes a DID mapping that a load of the saved configuration did not
+    /// find, unless a sync changed it since the read (see [`SyncWindow`]).
+    pub async fn forget_did_mapping(&self, did: &str) {
+        let mut map = self.did_map.write().await;
+        if !self.sync_window.is_noted(SavedTable::DirectoryNumbers, did) {
+            map.remove(did);
+        }
     }
 
     /// Removes a DID mapping.
     pub async fn remove_did_mapping(&self, did: &str) {
-        self.did_map.write().await.remove(did);
+        let mut map = self.did_map.write().await;
+        self.sync_window.note(SavedTable::DirectoryNumbers, did);
+        map.remove(did);
     }
 
     /// Looks up a username by DID.
@@ -14530,8 +13950,41 @@ impl SipStack {
     pub async fn add_dial_plan_to_router(&self, plan: DialPlan) {
         if let Some(ref router_lock) = self.router {
             let mut router = router_lock.write().await;
+            self.sync_window.note(SavedTable::DialPlans, plan.id());
             router.add_dial_plan(plan);
         }
+    }
+
+    /// Installs a dial plan read from the database, unless a sync changed it
+    /// since the read (see [`SyncWindow`]).
+    pub async fn restore_dial_plan(&self, plan: DialPlan) {
+        if let Some(ref router_lock) = self.router {
+            let mut router = router_lock.write().await;
+            if !self.sync_window.is_noted(SavedTable::DialPlans, plan.id()) {
+                router.add_dial_plan(plan);
+            }
+        }
+    }
+
+    /// Removes a dial plan from the router. Returns whether there is one.
+    pub async fn remove_dial_plan_from_router(&self, id: &str) -> bool {
+        let Some(ref router_lock) = self.router else {
+            return false;
+        };
+        let mut router = router_lock.write().await;
+        self.sync_window.note(SavedTable::DialPlans, id);
+        router.remove_dial_plan(id);
+        true
+    }
+
+    /// Entries changed by a sync while the saved configuration is loaded.
+    pub const fn sync_window(&self) -> &SyncWindow {
+        &self.sync_window
+    }
+
+    /// The CSS ids that trunk groups name.
+    pub async fn inbound_css_ids(&self) -> std::collections::BTreeSet<String> {
+        self.inbound_trunk_map.read().await.css_ids()
     }
 
     /// Answers a call, plays an announcement via RTP, then sends BYE.
@@ -15127,9 +14580,10 @@ fn create_response_from_request(
         response.add_header(Header::new(HeaderName::From, from));
     }
 
-    // Copy To header (add tag if not present for non-100 responses)
+    // Copy To header; a non-100 response gets a tag when the request had
+    // none (RFC 3261 §8.2.6.2).
     if let Some(to) = req.headers.get_value(&HeaderName::To) {
-        let to_value = if status.code() != 100 && !to.contains("tag=") {
+        let to_value = if status.code() != 100 && proto_sip::header_tag(to).is_none() {
             format!("{};tag={}", to, generate_tag())
         } else {
             to.to_string()
@@ -15168,7 +14622,9 @@ fn generate_tag() -> String {
 /// Appends a tag parameter to a From/To header value if not present.
 fn with_tag(header_value: &str, tag: Option<&str>) -> String {
     match tag {
-        Some(t) if !header_value.contains("tag=") => format!("{header_value};tag={t}"),
+        Some(t) if proto_sip::header_tag(header_value).is_none() => {
+            format!("{header_value};tag={t}")
+        }
         _ => header_value.to_string(),
     }
 }
@@ -16003,12 +15459,15 @@ pub mod tests {
     // Dialog and CANCEL matching (RFC 3261 §9.2, §12.2.2, §13.2.2.4, §15).
     mod dialog_binding;
     // SR-42a: aggregated audit of unauthenticated rejects (QA).
-    mod unauth_audit;
+    pub mod unauth_audit;
     // INVITE source admission by exact flow; trunk identity by transport (SR-04).
     mod source_admission;
     // Transaction-table bound, admission scaling, trunk resolution off the
     // admission lock (SR-20, SR-21, SR-24).
     mod load_bounds;
+    // Trunk routing policy: blocks, default CSS, emergency order, the number
+    // sent to a trunk, REGISTER for emergency numbers.
+    pub mod route_policy;
 
     /// For server tests: a stack with trunks t1 (127.0.0.2:5061) and t2
     /// (127.0.0.3:5061), both TLS, and a placed call's primary B-leg INVITE
@@ -17597,7 +17056,7 @@ pub mod tests {
             use_dial_plan: true,
             max_failover_attempts: 2,
             default_trunk_group: "default".to_string(),
-            emergency_trunk_group: None,
+            ..Default::default()
         };
 
         let dial_plans = vec![sbc_config::DialPlanConfig {
@@ -19290,7 +18749,7 @@ pub mod tests {
             use_dial_plan: true,
             max_failover_attempts: 3,
             default_trunk_group: "carriers".to_string(),
-            emergency_trunk_group: None,
+            ..Default::default()
         };
         let dial_plans = vec![sbc_config::DialPlanConfig {
             id: "plan".to_string(),
@@ -19477,7 +18936,7 @@ pub mod tests {
 
     /// SBC router whose default CSS walks one partition holding the given
     /// blocked prefixes.
-    fn blocking_sbc_router(blocked: &[&str]) -> Arc<RwLock<uc_routing::SbcRouter>> {
+    fn blocking_sbc_router(blocked: &[&str]) -> uc_routing::SbcRouter {
         let mut sbc = uc_routing::SbcRouter::new();
         sbc.add_partition(uc_routing::Partition::new("pt", "Pt"));
         for (i, prefix) in blocked.iter().enumerate() {
@@ -19494,7 +18953,7 @@ pub mod tests {
         css.add_partition("pt");
         sbc.add_css(css);
         sbc.set_default_css("css");
-        Arc::new(RwLock::new(sbc))
+        sbc
     }
 
     /// Carrier routing plus a catch-all (`any`) dial-plan entry, the
@@ -19538,7 +18997,7 @@ pub mod tests {
         }
         stack.init_router_from_config(&routing, &dial_plans, &groups);
         stack.set_vps_engine(vps_with_callee_cap(5));
-        stack.set_sbc_router(blocking_sbc_router(blocked));
+        *stack.sbc_router().write().await = blocking_sbc_router(blocked);
         stack
             .register_inbound_trunk(
                 "pbx",
@@ -19850,16 +19309,16 @@ pub mod tests {
     #[tokio::test]
     async fn translated_number_hits_partition_block() {
         // `+15551234567` → strip 2 → `5551234567` on the wire.
-        let mut stack = trunk_stack(10, ("strip_prefix", "2"), None).await;
-        stack.set_sbc_router(blocking_sbc_router(&["555"]));
+        let stack = trunk_stack(10, ("strip_prefix", "2"), None).await;
+        *stack.sbc_router().write().await = blocking_sbc_router(&["555"]);
         let results = place_call(&stack, "xlate-block@test").await;
         assert!(forwarded(&results, &Method::Invite).is_none(), "not routed");
         assert_eq!(reject_status(&results), Some(403));
         assert_all_released(&stack).await;
 
         // A block that matches neither form leaves the call routed.
-        let mut stack = trunk_stack(10, ("strip_prefix", "2"), None).await;
-        stack.set_sbc_router(blocking_sbc_router(&["1900"]));
+        let stack = trunk_stack(10, ("strip_prefix", "2"), None).await;
+        *stack.sbc_router().write().await = blocking_sbc_router(&["1900"]);
         let results = place_call(&stack, "xlate-ok@test").await;
         assert!(forwarded(&results, &Method::Invite).is_some());
     }
@@ -19915,11 +19374,11 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn b_leg_keeps_raw_dialled_user_without_transform() {
+    async fn b_leg_carries_the_canonical_number_without_transform() {
         let stack = trunk_stack(10, ("none", ""), None).await;
         let results = invite_user(&stack, "+1-555-123-4567", "raw@test").await;
         let (b_invite, _) = forwarded(&results, &Method::Invite).expect("routed");
-        assert_eq!(b_invite.uri.user.as_deref(), Some("+1-555-123-4567"));
+        assert_eq!(b_invite.uri.user.as_deref(), Some("+15551234567"));
     }
 
     #[tokio::test]
@@ -19975,35 +19434,6 @@ pub mod tests {
             assert!(forwarded(&results, &Method::Invite).is_none());
             assert!(responded(&results, 500).is_some(), "500 for {prefix:?}");
             assert_all_released(&stack).await;
-        }
-    }
-
-    #[test]
-    fn safe_b_leg_user_charset() {
-        for ok in [
-            "5551234567",
-            "+15551234567",
-            "*67",
-            "user.name",
-            "a-b_c!~'()&=+$,",
-        ] {
-            assert!(is_safe_b_leg_user(ok), "{ok}");
-        }
-        for bad in [
-            "",
-            "a@b",
-            "a;b",
-            "a?b",
-            "a/b",
-            "a>b",
-            "a<b",
-            "a b",
-            "a\r\nb",
-            "a%40b",
-            "#123",
-            &"9".repeat(65),
-        ] {
-            assert!(!is_safe_b_leg_user(bad), "{bad:?}");
         }
     }
 
@@ -22065,7 +21495,7 @@ pub mod tests {
             use_dial_plan: true,
             max_failover_attempts: 3,
             default_trunk_group: "carriers".to_string(),
-            emergency_trunk_group: None,
+            ..Default::default()
         };
         let entry = |prefix: &str, priority: u32| sbc_config::DialPlanEntryConfig {
             direction: "both".to_string(),

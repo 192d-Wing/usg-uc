@@ -512,6 +512,10 @@ fn qa_helm_rendered_sbc_config_validates() {
         ("{{ .Values.sbcDaemon.cdr.attemptsRetentionFiles }}", "372"),
         ("{{ .Values.sbcDaemon.grpcMtls.enabled }}", "true"),
         (
+            "{{ .Values.sbcDaemon.config.default_css | quote }}",
+            "\"css-phones\"",
+        ),
+        (
             "{{ .Values.sbcDaemon.revocation.checkDepth | quote }}",
             "\"chain\"",
         ),

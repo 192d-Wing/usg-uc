@@ -12,18 +12,26 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+# In-memory rows for the config stores, so the daemon's start-up and sync
+# paths and the site API's writes can be tested without a database. Enabled
+# only from [dev-dependencies]; never part of a shipped binary.
+test-support = []
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror.workspace = true
 tracing.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "time"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "migrate"] }
 uuid = { version = "1", features = ["v4"] }
 # Phone model lives in uc-phone-mgmt; we reuse the typed struct rather
 # than redefining 30+ fields. Pulling it in keeps PostgresPhoneStore's
 # upsert/get signatures match what handlers already construct.
 uc-phone-mgmt.workspace = true
+# `route_policy` parses documents into the types the router installs.
+uc-routing = { workspace = true }
 # Shared actor-id cap with the audit records (`mgmt_audit::actor_field`).
 sbc-http-util = { workspace = true }
 

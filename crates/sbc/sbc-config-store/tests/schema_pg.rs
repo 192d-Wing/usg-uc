@@ -21,6 +21,7 @@ use sbc_config_store::sbc::SbcJsonStore;
 use sbc_config_store::{
     ConfigStoreError, DirectoryNumber, PostgresDialPlanStore, PostgresDirectoryNumberStore,
     PostgresPartitionStore, PostgresPhoneStore, PostgresTrunkGroupStore, ensure_schema,
+    migrate_trunk_groups_json_to_postgres, open_pool,
 };
 use uc_phone_mgmt::model::{Phone, PhoneModel};
 
@@ -604,4 +605,59 @@ async fn updated_by_is_capped() {
             .len()
             <= 256
     );
+}
+
+/// An import that is cut off leaves the table empty and the file in place,
+/// and the next one imports all of it.
+#[tokio::test]
+async fn a_cut_off_import_is_repeated_from_the_start() {
+    let Some(admin) = admin_dsn() else {
+        eprintln!("SBC_CONFIG_STORE_TEST_DSN unset; skipping");
+        return;
+    };
+    let pool = scratch_db(&admin, "sbc_config_store_import_test").await;
+    let store = PostgresTrunkGroupStore::from_pool(pool.clone())
+        .await
+        .expect("store");
+    let dir = std::env::temp_dir().join(format!("sbc-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let json = dir.join("trunk_groups.json");
+    let doc = serde_json::json!({"a": {"id": "a"}, "b": {"id": "b"}});
+    std::fs::write(&json, doc.to_string()).expect("write file");
+
+    // Another session holds row "b", so the import stops after "a".
+    let mut other = pool.begin().await.expect("begin");
+    sqlx::query("INSERT INTO trunk_groups (id, data) VALUES ('b', '{}')")
+        .execute(&mut *other)
+        .await
+        .expect("hold b");
+    let import = migrate_trunk_groups_json_to_postgres(&json, &store);
+    let cut_off = tokio::time::timeout(std::time::Duration::from_secs(1), import).await;
+    assert!(cut_off.is_err());
+    other.rollback().await.expect("release b");
+
+    let imported = migrate_trunk_groups_json_to_postgres(&json, &store).await;
+    assert_eq!(imported.expect("second import"), 2);
+    assert_eq!(store.list().await.expect("list").len(), 2);
+    assert!(!json.exists());
+    std::fs::remove_dir_all(&dir).expect("remove temp dir");
+}
+
+/// The server ends a statement of an [`open_pool`] connection at the limit.
+#[tokio::test]
+async fn a_bounded_pool_ends_long_statements() {
+    let Some(admin) = admin_dsn() else {
+        eprintln!("SBC_CONFIG_STORE_TEST_DSN unset; skipping");
+        return;
+    };
+    let limit = std::time::Duration::from_millis(200);
+    let pool = open_pool(&admin, limit).await.expect("pool");
+    let slept = sqlx::query("SELECT pg_sleep(30)").execute(&pool).await;
+    let error = slept.expect_err("cancelled");
+    let code = error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code);
+    assert_eq!(code.as_deref(), Some("57014"));
+    // The connection is still usable.
+    sqlx::query("SELECT 1").execute(&pool).await.expect("query");
 }

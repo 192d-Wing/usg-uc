@@ -828,8 +828,9 @@ impl SignalingAudit {
         );
     }
 
-    /// [`Self::signaling_reject`] with a caller-built (sanitized) resource.
-    fn reject_with_resource(
+    /// [`Self::signaling_reject`] with a caller-built resource, already
+    /// passed through [`audit_field`].
+    pub fn reject_with_resource(
         &self,
         req: &SipRequest,
         source: SbcSocketAddr,

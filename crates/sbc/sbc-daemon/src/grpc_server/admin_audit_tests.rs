@@ -19,7 +19,7 @@ use sbc_grpc_api::sbc::trunk_health_service_server::TrunkHealthService;
 use sbc_grpc_api::sbc::trunk_sync_service_server::TrunkSyncService;
 use sbc_grpc_api::sbc::{
     DeleteRegistrationRequest, RegisterTrunkRequest, ReloadTlsRequest, RemoveRoutePatternRequest,
-    RemoveTrunkGroupRequest, ShutdownRequest, TerminateCallRequest,
+    RemoveTrunkGroupRequest, ShutdownRequest, SyncRoutePatternRequest, TerminateCallRequest,
 };
 use tonic::Request;
 use uc_audit::event::{ConfigChangeType, ConfigurationChange};
@@ -44,8 +44,8 @@ fn state() -> Arc<AppState> {
 /// A state with a live `SbcRouter`, so removals are applied (`outcome=ok`).
 fn state_with_router() -> Arc<AppState> {
     let mut state = AppState::new(SbcMetrics::standard(), Arc::new(ServerStats::default()));
-    state.sbc_router = Some(Arc::new(tokio::sync::RwLock::new(
-        uc_routing::SbcRouter::new(),
+    state.sip_stack = Some(Arc::new(crate::sip_stack::SipStack::new(
+        crate::sip_stack::SipStackConfig::default(),
     )));
     Arc::new(state)
 }
@@ -98,6 +98,61 @@ async fn qa_remove_route_pattern_audited_with_cert_principal() {
     assert_eq!(c.change_type, ConfigChangeType::Modified);
     assert!(c.description.contains("target=rp-42"), "{c:?}");
     assert!(c.description.contains("outcome=ok"), "{c:?}");
+}
+
+/// A stored row the router refuses is an error to the caller, not
+/// `synced: true`, and is recorded as a failed change.
+#[tokio::test]
+async fn a_refused_route_pattern_sync_is_an_audited_error() {
+    let state = state_with_router();
+    let tables = sbc_config_store::memory::MemoryTables::default();
+    let stores = crate::config_stores::ConfigStores::in_memory(&tables).unwrap();
+    let row = |pattern_type: &str| {
+        serde_json::json!({
+            "id": "rp-1", "partition_id": "pt", "pattern": "1900",
+            "pattern_type": pattern_type, "blocked": false,
+        })
+    };
+    state.set_config_stores(stores.clone());
+    let stores = stores.routing;
+    let svc = SbcSyncServiceImpl::new(state);
+    let sync = || {
+        svc.sync_route_pattern(with_cert(SyncRoutePatternRequest {
+            pattern_id: "rp-1".into(),
+        }))
+    };
+
+    let absent = sync().await.unwrap().into_inner();
+    assert!(!absent.synced, "no such row");
+    let save = async |row| stores.route_patterns.upsert("rp-1", &row, "test").await;
+    save(row("unheard-of")).await.unwrap();
+    let capture = uc_audit::capture::start();
+    let refused = sync().await.expect_err("refused");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    let c = one_record(&capture, "SbcSyncService/SyncRoutePattern");
+    assert!(c.admin.contains("rel-sbc-api"), "{c:?}");
+    assert!(!c.description.contains("outcome=ok"), "{c:?}");
+
+    save(row("prefix")).await.unwrap();
+    assert!(sync().await.unwrap().into_inner().synced);
+
+    tables.set_unavailable(true);
+    let failed = sync().await.expect_err("no database");
+    assert_eq!(failed.code(), tonic::Code::Internal);
+}
+
+/// Without a database, a sync has nothing to read.
+#[tokio::test]
+async fn a_route_pattern_sync_without_stores_is_a_failed_precondition() {
+    let svc = SbcSyncServiceImpl::new(state_with_router());
+    let request = SyncRoutePatternRequest {
+        pattern_id: "rp-1".into(),
+    };
+    let refused = svc.sync_route_pattern(with_cert(request)).await;
+    assert_eq!(
+        refused.expect_err("no stores").code(),
+        tonic::Code::FailedPrecondition
+    );
 }
 
 #[tokio::test]
@@ -265,4 +320,34 @@ async fn reload_tls_records_caller() {
     assert!(c.admin.starts_with("cert:"), "{c:?}");
     // TLS is not configured in this state: nothing was reloaded.
     assert!(c.description.contains("outcome=noop"), "{c:?}");
+}
+
+/// QA-006: a synced trunk group is in force under the id of its row, so the
+/// removal of the row takes it out.
+#[tokio::test]
+async fn a_synced_trunk_group_has_the_id_of_its_row() {
+    let f = crate::routing_policy::tests::fixture(true);
+    let group = serde_json::json!({
+        "id": "other", "name": "G", "strategy": "priority",
+        "trunks": [{"id": "t1", "host": "192.0.2.1", "port": 5060, "protocol": "udp"}],
+    });
+    let stores = f.state.config_stores().unwrap();
+    stores
+        .trunk_groups
+        .upsert("row", &group, "t")
+        .await
+        .unwrap();
+    let svc = TrunkSyncServiceImpl::new(Arc::clone(&f.state));
+    let request = sbc_grpc_api::sbc::SyncTrunkGroupRequest {
+        group_id: "row".into(),
+    };
+    let answer = svc.sync_trunk_group(with_cert(request)).await.unwrap();
+    assert!(answer.into_inner().synced);
+    assert!(f.stack().has_trunk_group("row").await);
+    assert!(!f.stack().has_trunk_group("other").await);
+    let request = RemoveTrunkGroupRequest {
+        group_id: "row".into(),
+    };
+    svc.remove_trunk_group(with_cert(request)).await.unwrap();
+    assert!(!f.stack().has_trunks().await);
 }

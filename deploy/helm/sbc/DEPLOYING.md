@@ -200,7 +200,7 @@ sbcDaemon:
 | `image` + `<component>.image` | Image refs | Model A: `localhost/*:local` + `Never`; Model B: `ghcr.io/192d-wing/*:<tag>` + `IfNotPresent` |
 | `auth` | Mgmt-plane admin | Fail-closed: `sbc-api`/`sbc-provision` won't start without a credential. Prefer `adminPasswordHash` (argon2 PHC) to keep plaintext out of values |
 | `sbcPostgres` | Config store | `enabled: true` for the in-chart StatefulSet (set `password`), or `enabled: false` + `existingSecret.name` (key `dsn`) for managed Postgres |
-| `sbcDaemon.config` | SIP tuning | `max_calls`, `max_registrations`, `max_connections_per_listener` / `max_connections_total` (stream connection caps, default 6000 / 8000; see "Sizing the connection caps" below), `media_mode`, `srtp_required`, listen addrs (`metrics_listen` is reserved and not rendered; the daemon rejects a `[monitoring]` table). The `-metrics` Service (`services.metrics`, port 9090) is off by default and has no listener behind it: no metrics exporter exists (POA&M-195) |
+| `sbcDaemon.config` | SIP tuning | `max_calls`, `max_registrations`, `max_connections_per_listener` / `max_connections_total` (stream connection caps, default 6000 / 8000; see "Sizing the connection caps" below), `default_css` (calling search space of calls that have none; see "Blocked route patterns" below), `allow_unauthenticated_trunk_calls` (default `false`; see "Calls from phones to trunks" below), `media_mode`, `srtp_required`, listen addrs (`metrics_listen` is reserved and not rendered; the daemon rejects a `[monitoring]` table). The `-metrics` Service (`services.metrics`, port 9090) is off by default and has no listener behind it: no metrics exporter exists (POA&M-195) |
 | `sbcDaemon.cdr` | Call Detail Records | Own volume (`persistence.size`, default `8Gi`). `rotateInterval` `6h`, `retentionDays` 90 (authoritative), `retentionFiles` 372 (safety cap; must cover `retentionDays` at `rotateInterval` or the daemon refuses the config). `separateAttempts` puts every unanswered attempt in its own files with `attemptsRotateSizeMb` (4) / `attemptsRetentionFiles` / `attemptsRetentionDays`. Size the volume by traffic: worst case `(retentionFiles + 1) x rotateSizeMb + (attemptsRetentionFiles + 1) x attemptsRotateSizeMb`, plus about 5 %. See "Upgrading to the CDR retention release" in §8 |
 | `sbcDaemon.dtlsTerminate` | DTLS-SRTP termination (off by default) | `enabled` adds the Go DTLS sidecar to the daemon pod and sets `media.srtp.mode = Terminate`. `maxSessions` (`0` = 2 x `config.max_calls`) is the sidecar's session limit; `goMemLimit` (default `920MiB`) sets its `GOMEMLIMIT`; `resources.limits.memory` defaults to `1Gi`. Size the memory limit with `max_calls`: see "Upgrading to the client DTLS-SRTP release" in section 8 |
 | `sbcDaemon.sipTls` | SIP-over-TLS | `secretName` of a `kubernetes.io/tls` Secret covering the registrar domain; empty = UDP/TCP only |
@@ -213,6 +213,166 @@ Store the file at `deploy/helm/sites/sbc/<site-id>/values.yaml` (see
 [../sites/README.md](../sites/README.md) for the layout convention). Render these
 from a CSV/YAML inventory + template for many sites — the only
 per-site differences are `site.*` and `bgp.upstream.ip`.
+
+---
+
+### Blocked route patterns
+
+Saved partitions, calling search spaces (CSS), route lists and route patterns
+are in force from the start of the daemon; there is no switch to turn them on.
+The daemon logs how many patterns, and how many blocks, are active.
+
+- A blocked pattern refuses a call to a trunk with 403. It does not apply to
+  emergency calls or to calls a registered phone answers.
+- A call without a CSS of its own, which is every call from a registered
+  phone, is refused when a blocked pattern in **any** partition matches. Set
+  `sbcDaemon.config.default_css` to the ID of a CSS to use the blocks and
+  routes of that CSS instead. An ID that does not exist keeps every block in
+  force and is logged as an error. Changing the value restarts the daemon.
+- Write a block **without** a leading `+`. A block on `1900` also refuses
+  `+1900...`; a block on `+1900` does not refuse `1900...`.
+- A block is compared with the digits as they are dialled. A number dialled
+  after a service code, such as `*67` followed by the number, starts with that
+  code: if your carrier accepts service codes, add a block for each code with
+  the blocked prefix, for example `*671900` next to `1900`.
+- If several patterns match equally well, the one with the lower priority
+  number is used.
+- A pattern saved through the site API is in force at once, unless the answer
+  says `applied: false`. A pattern saved in the central configuration is
+  written to the site's database but, in this chart, is in force only after
+  the daemon restarts (POA&M-382). After saving a block centrally, restart the
+  daemon.
+- If the database cannot be read at start, calls to trunks get
+  `500` with `Retry-After: 30` until it can; the daemon tries again every 30
+  seconds and then loads everything it could not load before. The gauge
+  `sbc_route_policy_unavailable` is 1 meanwhile. Calls to registered phones go
+  through. **Emergency calls go through only if the daemon has a trunk for
+  them**, see "Emergency calls while the database is away" below.
+- While any saved part (DIDs, dial plans, trunk groups, routing policy) is
+  missing, a call without a route also gets `500` with `Retry-After: 30`
+  instead of the announcement, because its route may be in the missing part.
+- Calls to trunks are also refused with `500` and `Retry-After: 30` while a
+  seed file (`SBC_SEED_CONFIG`, default `/etc/sbc/seed.json`) is there but
+  cannot be read or parsed. This lasts until the file is corrected **and** the
+  daemon restarted. No seed file is normal; this chart does not mount one.
+- Before an upgrade to the first release with this behaviour, review the saved
+  patterns of the site: they start to route and block live calls.
+
+### Saved trunk groups and dial plans
+
+The daemon uses the trunk groups and dial plans saved in the database also
+when `sbc.toml` has no `[routing]` section, which is what this chart renders
+unless `default_css` or `allow_unauthenticated_trunk_calls` is set. Earlier
+releases ignored them in that case. There is no default trunk group in this
+chart: a call that no dial plan and no route pattern matches does not go to a
+trunk. **This includes emergency calls**: make sure a saved dial plan or route
+pattern matches every emergency number. The daemon logs an error at start for
+each one without a route. Review the saved trunk groups and dial plans before
+the upgrade.
+
+A saved trunk group or dial plan that cannot be used is left out with a
+warning, and the number left out is in the audit record
+`saved-config-rejected`. DIDs are different: if one saved DID cannot be read,
+**no DID is loaded**, and the daemon reports `saved-config-unavailable` until
+the row is corrected.
+
+### Emergency calls while the database is away
+
+With this chart the trunks are **only in the database**. When the daemon
+starts and cannot read it, there is no trunk: **no call reaches a trunk, and
+that includes 911 and every other emergency number**, which get `503`. This
+lasts until the trunk groups have been read; the daemon tries every 30 seconds
+and logs an error that says so. A daemon that is already running keeps its
+trunks when the database goes away.
+
+- This chart has no value for a trunk in the daemon's configuration file, and
+  it mounts no seed file. The way out is therefore operational: keep the
+  database available before you restart or upgrade the daemon (with
+  `sbcPostgres.enabled: false`, a managed database with failover), and keep a
+  way to place emergency calls that does not need this SBC.
+- Where you maintain `sbc.toml` yourself, put the emergency trunk there, as a
+  `[[trunk_groups]]` entry that `routing.emergency_trunk_group` names. It is in
+  force without a database. Give the trunk an **IP address** as `host`: a name
+  is looked up at start and for the call, and a name server that does not
+  answer can delay the start until the startup probe fails. The refusal in the
+  next section stays as it is.
+- Trunk groups and DIDs in JSON files of an earlier single-pod installation
+  (`/var/lib/sbc/trunk_groups.json`, `directory_numbers.json`) are used while
+  the database cannot be read, and while their own import into it fails. After
+  an import the daemon renames the file to `*.json.migrated.bak` and no longer
+  reads it. A file that kept its old name, for example because the table
+  already had rows, is used again in the next outage. As soon as the database
+  has been read, only what it holds (and a seed file) is in force. An entry
+  that was deleted in the database but is still in such a leftover file is
+  therefore **in force again during an outage**: remove leftover files once
+  their content is in the database.
+- A trunk that comes only from such a JSON file or from a seed file **does not
+  carry 911 by itself** while the database is away: the saved dial plans are
+  missing too, and there is no default trunk group. The seed file also needs a
+  route pattern that sends every emergency number to the trunk group, and the
+  pattern's partition and calling search space; `default_css` must name that
+  calling search space.
+  `routing.emergency_trunk_group` cannot name such a group, only one in
+  `sbc.toml`. The daemon logs an error at start for each emergency number
+  without a route.
+- A call to a phone's DID needs the DID mappings of the database. Until they
+  have been read, it does not reach the phone, unless a seed or JSON file has
+  the DID. Calls to the phone's own number or name do. Such a call is treated
+  as a call to a trunk meanwhile: if a blocked pattern matches the DID, the
+  answer is a final `403` instead of the temporary `500`. The same holds while
+  one unreadable DID keeps all of them from being loaded.
+
+### Calls from phones to trunks
+
+In this chart the SBC authenticates REGISTER only when `sbcDaemon.oidc.enabled`
+is `true`. The chart has no value for digest authentication. **While phones are
+not authenticated, their calls to a trunk are refused with 403.** The daemon
+logs an error at start and writes the audit record
+`trunk-calls-unauthenticated`. Emergency calls, calls between phones and calls
+that arrive from a trunk are not affected.
+
+To let phones call out, do one of these:
+
+1. Set `sbcDaemon.oidc.enabled: true` with an identity provider (see
+   `sbcDaemon.oidc` and `sbcClientConfig.oidc`). Phones must be able to send a
+   bearer token (RFC 8898) in REGISTER.
+2. Set `sbcDaemon.config.allow_unauthenticated_trunk_calls: true`. Do this only
+   where the network lets nobody but your phones reach the SIP ports: every
+   device that can register can then place calls that you pay for. The daemon
+   logs a warning and audits the decision at start.
+
+Setting `default_css` does not lift the refusal. Both settings are read at
+start only.
+
+Where you maintain `sbc.toml` yourself:
+
+- The refusal does not apply when the file has trunk groups, dial plans or
+  other `[routing]` keys. The daemon warns that REGISTER is unauthenticated, as
+  before. An **empty** `[routing]` section counts as routing of its own too and
+  lifts the refusal: remove the section if you do not want that.
+- An emergency trunk does not count as that. When the file's only trunk group
+  is the one `routing.emergency_trunk_group` names, and there is no dial plan
+  and no `[routing]` key besides it, `default_css` and
+  `allow_unauthenticated_trunk_calls`, calls from phones that are not
+  authenticated stay refused. Emergency calls go through. If the same group is
+  also the default trunk group (`default_trunk_group` names it, or its ID is
+  `default`), phones use it for normal calls, and the refusal does not apply.
+- An unknown key in `[routing]` is ignored, with a warning that names it. It
+  does not lift the refusal.
+
+Earlier releases placed no calls through saved trunks with this chart (see
+"Saved trunk groups and dial plans"), so the refusal takes nothing away at an
+upgrade. A site that expects its phones to call out from now on needs one of
+the two settings.
+
+### Emergency numbers and extensions
+
+A phone cannot register as a number on the daemon's emergency list (`[vps]
+emergency_numbers`), so that a call to that number always goes to the
+emergency route. A phone whose extension is on the list no longer registers
+after the upgrade and cannot make calls. Give the phone another extension, or
+change the list where you maintain `sbc.toml` yourself; this chart has no
+value for it.
 
 ---
 

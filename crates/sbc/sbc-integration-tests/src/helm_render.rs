@@ -497,6 +497,53 @@ fn qa_helm_render_connection_caps() {
     assert_eq!(cfg.transport.max_connections_per_listener, 1_000_000);
 }
 
+// ── routing.default_css ────────────────────────────────────────
+
+/// Unset, the chart renders no `[routing]`; set, the daemon config names the
+/// CSS and still has no default trunk group.
+#[test]
+#[ignore = "requires the helm binary; run with --ignored"]
+fn helm_render_default_css() {
+    let out = must_render(sbc(&[SBC_ISSUER]), "no default_css");
+    let cfg = sbc_config::load_from_str(&daemon_config(&out)).expect("rendered config loads");
+    assert!(cfg.routing.is_none());
+
+    let out = must_render(
+        sbc(&[SBC_ISSUER, "sbcDaemon.config.default_css=css-phones"]),
+        "default_css",
+    );
+    let cfg = sbc_config::load_from_str(&daemon_config(&out)).expect("rendered config loads");
+    let routing = cfg.routing.as_ref().expect("[routing] rendered");
+    assert_eq!(routing.default_css.as_deref(), Some("css-phones"));
+    assert_eq!(cfg.effective_routing().default_trunk_group, "");
+}
+
+/// D-9: the trunk calls of phones stay refused without authentication, also
+/// with a default CSS, until the values allow them explicitly.
+#[test]
+#[ignore = "requires the helm binary; run with --ignored"]
+fn helm_render_unauthenticated_trunk_calls_need_the_setting() {
+    let css = "sbcDaemon.config.default_css=css-phones";
+    let allow = "sbcDaemon.config.allow_unauthenticated_trunk_calls=true";
+    for (values, allowed) in [
+        (&[SBC_ISSUER][..], false),
+        (&[SBC_ISSUER, css], false),
+        (&[SBC_ISSUER, allow], true),
+        (&[SBC_ISSUER, css, allow], true),
+    ] {
+        let out = must_render(sbc(values), "trunk calls without authentication");
+        let cfg = sbc_config::load_from_str(&daemon_config(&out)).expect("rendered config loads");
+        // What the daemon decides by, next to REGISTER authentication.
+        assert!(cfg.saved_trunks_only(), "{values:?}");
+        let routing = cfg.effective_routing();
+        assert_eq!(
+            routing.allow_unauthenticated_trunk_calls, allowed,
+            "{values:?}"
+        );
+        assert!(!cfg.digest_auth.require_auth, "{values:?}");
+    }
+}
+
 // ── trusted proxies, provisioning secret, nginx real IP ────────
 
 /// An edge peer for the frontend policy (ingress controller namespace).

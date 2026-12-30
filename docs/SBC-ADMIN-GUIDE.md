@@ -704,11 +704,14 @@ The Helm chart does not yet render `[digest_auth]` or deliver the credentials fi
 
 When an INVITE arrives, the SBC routes it through this pipeline:
 
-1. **Location Service lookup** — check if the destination is a registered user
-2. **Dial plan matching** — match the Request-URI against dial plan entries
-3. **Trunk selection** — select the best trunk from the matched trunk group
-4. **Number transformation** — apply prefix strip/add/replace transforms
-5. **Failover** — if the selected trunk fails, try the next trunk in order
+1. **Location Service lookup** — check if the destination is a registered user, directly or through a DID mapping (skipped for emergency calls)
+2. **Route patterns** — blocked patterns refuse the call; a routing pattern of the call's calling search space selects trunk groups (see [Route Pattern Reference](route-patterns.md))
+3. **Dial plan matching** — if no route pattern matched, match the Request-URI against dial plan entries, then use the default trunk group, if there is one
+4. **Trunk selection** — select the best trunk from the matched trunk group
+5. **Number transformation** — apply prefix strip/add/replace transforms and screen the result again
+6. **Failover** — if the selected trunk fails, try the next trunk in order
+
+Emergency calls take their own path, see `emergency_trunk_group` below.
 
 ### Routing Configuration
 
@@ -725,11 +728,24 @@ default_trunk_group = "us-domestic"
 
 # Trunk group that emergency calls are force-routed to (optional)
 emergency_trunk_group = "psap"
+
+# Calling search space of calls to trunks that have none: every call from a
+# registered phone, and from a trunk group without css_id (optional)
+# default_css = "css-phones"
+
+# Let phones call out through trunks although REGISTER is not authenticated,
+# where this file sets up no trunks for normal calls. Default: false
+# allow_unauthenticated_trunk_calls = false
 ```
 
 - `default_trunk_group` applies only to calls whose direction is not inbound. A call arriving from a configured trunk (inbound) that matches no dial-plan entry gets no default fallback and is answered as no route. **Behaviour change (2026-11-06):** earlier builds used the default group for inbound misses too. Test: `uc-routing/src/router.rs::qa_default_trunk_group_is_outbound_only_and_both_matches_inbound`.
-- `emergency_trunk_group` must name a `[[trunk_groups]]` id, or config load fails (`sbc-config/src/validate.rs`, test `emergency_trunk_group_must_exist`). When set, a call whose canonical dialled number is an emergency number (for example `911`, `9-1-1`, `%39%311`) is sent to this group with the canonical number in the R-URI user, ignoring route-pattern blocks. If the group cannot take the call, normal routing runs. An emergency call with no route at all gets **503 without Retry-After**, an `error!` log, an `emergency_unrouted` audit event and `sbc_emergency_unrouted_total`. At startup the daemon logs and audits each emergency number that has no route (`SipStack::check_emergency_routability`). This check runs at startup only, not on each gRPC router sync. Tests: `sip_stack.rs::emergency_call_force_routed_to_emergency_trunk_group`, `unroutable_emergency_call_gets_503_without_retry_after`.
-- Dialled numbers are canonicalised before routing, blocking and VPS screening (`uc-types::DialedNumber`). An R-URI user that looks numeric but is malformed (for example `+19005551234x`), empty, or over 256 bytes is not routed (404).
+- `emergency_trunk_group` must name a `[[trunk_groups]]` id, or config load fails (`sbc-config/src/validate.rs`, test `emergency_trunk_group_must_exist`). When set, a call whose canonical dialled number is an emergency number (for example `911`, `9-1-1`, `%39%311`) is sent to this group with the canonical number in the R-URI user, ignoring route-pattern blocks. If the group cannot take the call, or the key is not set, the route patterns with blocks left out, the dial plan and the default trunk group are tried in that order. A registered phone or a DID mapping never receives an emergency call. An emergency call with no route at all gets **503 without Retry-After**, an `error!` log, an `emergency_unrouted` audit event and `sbc_emergency_unrouted_total`. At startup, and after each later load that brings a missing part of the saved configuration, the daemon logs and audits each emergency number that has no route (`SipStack::check_emergency_routability`). This check does not run on each gRPC router sync. Tests: `sip_stack.rs::emergency_call_force_routed_to_emergency_trunk_group`, `unroutable_emergency_call_gets_503_without_retry_after`.
+- Dialled numbers are canonicalised before routing, blocking and VPS screening (`uc-types::DialedNumber`). An R-URI user that looks numeric but is malformed (for example `+19005551234x`), empty, over 256 bytes, or that has characters not allowed toward a trunk, is not routed to a trunk. The caller gets the same answer as for a number without a route (an announcement, or 480 where SRTP is required), audited as `dialled-user-invalid`.
+- **`default_css`**: without it, a blocked route pattern in **any** partition refuses a call to a trunk that has no calling search space, and no route pattern routes it. With it, the blocks and routes of that calling search space apply. If the ID does not exist, every block stays in force; the daemon logs an error, writes the audit record `default-css-unknown` and sets `sbc_route_default_css_unknown` to 1. Read at startup only.
+- **`allow_unauthenticated_trunk_calls`**: where REGISTER is not authenticated (neither digest nor bearer) and this file has no trunk groups, dial plans or `[routing]` section for normal calls, calls from phones to the saved trunks are refused with 403. Emergency calls, calls from trunks and calls between phones are not affected. An emergency trunk group in this file does not lift the refusal; an empty `[routing]` section does. Require authentication, or set this key to `true` where nobody but your phones can reach the SIP ports. Elsewhere the key has no effect and gives a warning. Read at startup only.
+- A file whose only trunk group is the one `emergency_trunk_group` names loads, and has no default trunk group unless it names one. An unknown key in `[routing]` is ignored with a warning that names it.
+- **Saved configuration not loaded.** If the database cannot be read at startup, the daemon tries again every 30 seconds. Until the saved route patterns are loaded, non-emergency calls to trunks get 500 with `Retry-After: 30`; while any saved part is missing, a call without a route gets the same. A seed file that cannot be read or parsed refuses all non-emergency calls to trunks in the same way until it is corrected and the daemon restarted. With trunks only in the database, no call, 911 included, reaches a trunk after a start until the database has been read (POA&M-536). An emergency trunk group in this file, with an IP address as `host`, works without the database.
+- Gauges: `sbc_route_patterns_active`, `sbc_route_patterns_blocked`, `sbc_route_blocks_unenforceable`, `sbc_route_policy_unavailable`, `sbc_route_default_css_unknown`, `sbc_route_css_unresolved_total`, `sbc_register_emergency_refused_total`. Alert when `sbc_route_policy_unavailable`, `sbc_route_default_css_unknown` or `sbc_route_blocks_unenforceable` is above 0.
 
 ### Dial Plans
 
@@ -1051,11 +1067,11 @@ Notes on `[[vps.rules]]` and the VPS blocklists (full schema: [VPS-ARCHITECTURE.
 
 - **`source_ip`** takes an exact IPv4 or IPv6 address (`203.0.113.5`), a CIDR network (`198.51.100.0/24`, `2001:db8::/32`) or `*` (any source). An exact address matches only that address. A CIDR matches every address in the network; host bits are ignored. An IPv4-mapped IPv6 source (`::ffff:198.51.100.7`) matches IPv4 rules. Anything else, including partial wildcards such as `198.51.100.*`, fails config validation and the SBC does not start. Rewrite `198.51.100.*` as `198.51.100.0/24`. Before this release the value was compared as a substring, so CIDR and wildcard rules never matched and an exact-IP rule also matched any address containing it. Check allow rules under `default_action = "deny"`: they now admit only the listed address or network.
 - **Caller number** (`blocked_caller_prefixes`, `caller_prefix`) comes from the From URI. The URI scheme is matched case-insensitively (`SIP:`, `Sips:`, `TEL:`).
-- **Translated numbers.** VPS deny rules and route-pattern blocks first run on the dialed number. When a route-pattern or dial-plan transform changes the number, they run again on the translated number before the call goes to the trunk. A match refuses the call with 403 (or the deny rule's `status_code`) and is audited like a block on the dialed number. Example: with a `callee_prefix = "1900"` deny rule and a dial-plan entry that adds a leading `1` to 10-digit numbers, a call to `9005551234` is refused. On the second pass only an explicit deny rule refuses a call. `default_action = "deny"` applies once, to the dialed number. An allow rule written for the dialed form does not need a copy for the translated form. Emergency calls are not screened again.
+- **Translated numbers.** VPS deny rules and route-pattern blocks first run on the dialed number. When a route-pattern or dial-plan transform changes the number, they run again on the translated number before the call goes to the trunk. A match refuses the call with 403 (or the deny rule's `status_code`) and is audited like a block on the dialed number. This includes the blocks for calls without a calling search space. Example: with a `callee_prefix = "1900"` deny rule and a dial-plan entry that adds a leading `1` to 10-digit numbers, a call to `9005551234` is refused. On the second pass only an explicit deny rule refuses a call. `default_action = "deny"` applies once, to the dialed number. An allow rule written for the dialed form does not need a copy for the translated form. Emergency calls are not screened again.
 
 ### Emergency Calls
 
-Emergency numbers are set in the VPS section and apply whether or not the VPS is enabled. If `[vps]` is absent or disabled, the default list is used.
+Emergency numbers are set in the VPS section and apply whether or not the VPS is enabled. The default list (`911`, `933`, `112`) is used only when `[vps]` is absent or does not set `emergency_numbers`; a list set there applies also with `enabled = false`.
 
 ```toml
 [vps]
@@ -1070,6 +1086,8 @@ emergency_numbers = ["911", "933", "112"]
 For an emergency call the SBC skips the VPS caller-prefix blocklist, rate limits, `per_callee_max_concurrent`, STIR/SHAKEN screening and deny rules. It can use the emergency reserve above `general.max_calls` and above each trunk's `max_calls`. Past `max_calls + emergency_reserve_calls` it gets 503 like any other call; that 503 carries no `Retry-After`.
 
 Still enforced for emergency calls: operator source-IP block entries in the VPS, source admission (ACL; see below), authentication, the per-source-IP flood limiter, draining, Max-Forwards, trunk reachability and trunk cooldown.
+
+A phone cannot register as a number on this list: the REGISTER gets 403, after authentication where that is required, audited as `emergency-number-registration`. If one of the numbers is an extension at your site, change the extension or the list; calls to a number taken off the list are no longer emergency calls.
 
 Each admitted emergency call is audited as an `AuthorizationDecision` with `policy = "emergency-bypass"` and the source IP, and counted in `sbc_emergency_calls_admitted`.
 
@@ -1093,7 +1111,7 @@ A trunk that the OPTIONS monitor (or, in agent mode, a gRPC `PublishTrunkStatus`
 
 ### Number Translation
 
-The translated number from the SBC router (`transformed_number`) or the dial plan (`destination`) is written to the user part of the B-leg Request-URI and To header (also on failover attempts). The per-callee concurrency limit (`per_callee_max_concurrent`) is keyed on the dialed number, before translation. A translated number longer than 64 characters or containing characters outside the RFC 3261 unreserved/user-unreserved set (for example `;`, `?`, `%`, `@`, `<`, `>`, spaces or line breaks) is rejected: the caller gets 500 and nothing is sent to the trunk. The Request-URI host is still taken from the A-leg Request-URI, not from the trunk.
+The translated number from the SBC router (`transformed_number`) or the dial plan (`destination`) is written to the user part of the B-leg Request-URI and To header (also on failover attempts). The per-callee concurrency limit (`per_callee_max_concurrent`) is keyed on the dialed number, before translation. A trunk always receives the canonical form of the number, translated or not: visual separators, escapes and user parameters (`;ext`, `;phone-context` and others) are not passed on (POA&M-100). A translated number longer than 64 characters or containing characters outside the RFC 3261 unreserved/user-unreserved set (for example `;`, `?`, `%`, `@`, `<`, `>`, spaces or line breaks) is rejected: the caller gets 500 and nothing is sent to the trunk. The Request-URI host is still taken from the A-leg Request-URI, not from the trunk.
 
 ---
 
@@ -2056,7 +2074,7 @@ and `per_ip_rps_suppressed` (sum beyond the per-interval cap; `threshold`
 level = "info"                   # trace, debug, info, warn, error
 format = "json"                  # json or text
 output = "stdout"                # stdout, stderr, or a file path (appended)
-audit_enabled = false            # NIST AU-2 audit trail (uc-audit, SHA-384 hash-chained records)
+audit_enabled = true             # default; NIST AU-2 audit trail (uc-audit, SHA-384 hash-chained records)
 audit_path = "/var/log/sbc/audit.log"   # JSON lines; omit to emit audit records on the log (target "audit")
 audit_max_file_mb = 64           # 1..=4096; rotate before the file exceeds this
 audit_max_files = 16             # 1..=1024 rotated files kept
@@ -2532,7 +2550,7 @@ enable_reflection = false        # requires --features grpc-reflection
 
 **Listener policy.** With `enabled = true`, a `listen_addr` that is not a loopback address (`0.0.0.0` and `[::]` included) requires `require_mtls = true` and a non-empty `allowed_client_names`, and `require_mtls = true` requires all three of `tls_cert_path`, `tls_key_path` and `tls_ca_path`. Any violation is a config error: the daemon does not start, and a reload that introduces it is rejected. A plaintext listener is therefore always loopback-only, and an off-loopback listener checks an allow-listed client certificate on every RPC of every service. **Behaviour change (2026-11-17):** the default `listen_addr` moved from `0.0.0.0:9090` to `127.0.0.1:9091`, and a plaintext non-loopback listener was previously accepted.
 
-**Admin RPC audit.** `SbcSyncService.Remove{Partition,CallingSearchSpace,RoutePattern,RouteList}`, `TrunkSyncService.RemoveTrunkGroup`, `DialPlanSyncService.RemoveDialPlan`, `DidMappingSyncService.RemoveDirectoryNumber`, `RegistrationService.DeleteRegistration`, `CallService.TerminateCall`, `SystemService.Shutdown`, `SystemService.ReloadTls`, `TrunkHealthService.RegisterTrunk` and (with `--features cluster`) `ClusterService.DrainNode` each emit a `ConfigurationChange` record: `admin` is `cert:<name>@<peer>` (or `unauthenticated@<peer>` on the loopback listener) and `description` is `grpc <Service>/<Rpc> target=<id> outcome=<ok|noop|gRPC code>`, with the target stripped of control characters and capped at 256 bytes. `ok` means the change was applied; `noop` means the RPC was accepted but nothing changed (no router or SIP stack on this daemon, unknown trunk, TLS not enabled). The operation is identified by the description; `ReloadTls` also keeps its `CryptoKeyOperation` record.
+**Admin RPC audit.** `SbcSyncService.Remove{Partition,CallingSearchSpace,RoutePattern,RouteList}`, `TrunkSyncService.RemoveTrunkGroup`, `DialPlanSyncService.RemoveDialPlan`, `DidMappingSyncService.RemoveDirectoryNumber`, `RegistrationService.DeleteRegistration`, `CallService.TerminateCall`, `SystemService.Shutdown`, `SystemService.ReloadTls`, `TrunkHealthService.RegisterTrunk` and (with `--features cluster`) `ClusterService.DrainNode` each emit a `ConfigurationChange` record: `admin` is `cert:<name>@<peer>` (or `unauthenticated@<peer>` on the loopback listener) and `description` is `grpc <Service>/<Rpc> target=<id> outcome=<ok|noop|gRPC code>`, with the target stripped of control characters and capped at 256 bytes. `ok` means the change was applied; `noop` means the RPC was accepted but nothing changed (no router or SIP stack on this daemon, unknown trunk, TLS not enabled). The operation is identified by the description; `ReloadTls` also keeps its `CryptoKeyOperation` record. A `Sync*` call is not recorded, except when the daemon refuses the partition, calling search space, route pattern or route list.
 
 Available gRPC services and their wiring state:
 
@@ -2763,7 +2781,7 @@ See [CNSA-2-COMPLIANCE.md](CNSA-2-COMPLIANCE.md) for details.
 The SBC implements controls from NIST 800-53 Rev5 (wiring state in parentheses):
 
 - **AC-3/AC-4**: Source admission (trunk IP and transport, or the exact flow of a live registration) and routing / topology hiding (wired)
-- **AU-2/AU-3/AU-5**: Audit logging (wired, opt-in via `logging.audit_enabled`; non-blocking writer, drops counted and exposed in health and metrics)
+- **AU-2/AU-3/AU-5**: Audit logging (wired, on by default, `logging.audit_enabled`; non-blocking writer, drops counted and exposed in health and metrics)
 - **AU-14**: Call recording as a SIPREC recording client (wired, off by default, partial; fail closed by default; see "Call Recording (SIPREC)")
 - **CM-2/CM-6**: Configuration management (wired)
 - **AC-7**: Per-username failure backoff for REGISTER digest (wired, partial, only with `[digest_auth]`; fixed thresholds, per node)

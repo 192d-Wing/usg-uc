@@ -125,6 +125,10 @@ name = "stream_framer"
 harness = false
 
 [dev-dependencies]
+proptest.workspace = true
+# In-memory routing-policy stores (start-up, retry and sync tests). A
+# dev-dependency feature: resolver 2+ keeps it out of the shipped binary.
+sbc-config-store = { workspace = true, features = ["test-support"] }
 # Recording MediaController in the T.38 switchover tests.
 async-trait.workspace = true
 # PEM output for the CNSA syslog TLS handshake test CA.

@@ -12,6 +12,11 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+# A store without a database, for tests of the API. Never enabled by a
+# shipped binary.
+test-support = []
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

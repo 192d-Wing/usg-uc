@@ -447,6 +447,21 @@ tls_ca_path = "/etc/sbc/grpc-tls/ca.crt"
 # the trunk-agent CN when sbcTrunkAgent is enabled (NIST 800-53 Rev5: AC-3, IA-3).
 allowed_client_names = {{ include "sbc.grpcAllowedClientNames" . }}
 {{- end }}
+{{- if or .Values.sbcDaemon.config.default_css .Values.sbcDaemon.config.allow_unauthenticated_trunk_calls }}
+
+# Only these two keys. Any other key here tells the daemon that this file sets
+# up trunk routing of its own: it would then pick a default trunk group, and,
+# except for emergency_trunk_group, no longer refuse the trunk calls of phones
+# it does not authenticate.
+[routing]
+{{- if .Values.sbcDaemon.config.default_css }}
+# Calling search space of calls that have none (NIST 800-53 Rev5: AC-3).
+default_css = {{ .Values.sbcDaemon.config.default_css | quote }}
+{{- end }}
+{{- if .Values.sbcDaemon.config.allow_unauthenticated_trunk_calls }}
+allow_unauthenticated_trunk_calls = true
+{{- end }}
+{{- end }}
 
 # Phone provisioning HTTP server. Without this section the daemon leaves
 # AppState::provisioning = None and /provision/<MAC>.{cfg,xml} returns 503.

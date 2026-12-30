@@ -1591,8 +1591,9 @@ pub fn build_response_from_request(
         let to_value = to_tag.map_or_else(
             || to.to_string(),
             |tag| {
-                // Add or replace tag
-                if to.contains(";tag=") {
+                // RFC 3261 §8.2.6.2: a tag is added only when the request had
+                // none in the header parameters.
+                if proto_sip::header_tag(to).is_some() {
                     to.to_string()
                 } else {
                     format!("{to};tag={tag}")
@@ -1817,6 +1818,43 @@ fn parse_pem_certificates(pem_data: &str) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 3261 §8.2.6.2: only a To header parameter counts as a tag.
+    #[test]
+    fn a_response_gets_a_to_tag_unless_the_request_has_one() -> AppResult<()> {
+        for (to, tagged) in [
+            ("<sip:bob@example.com>", false),
+            ("<sip:bob;tag=x@example.com>", false),
+            ("\"a;tag=x\" <sip:bob@example.com>", false),
+            ("<sip:bob@example.com>;tag=there", true),
+        ] {
+            let msg = format!(
+                "BYE sip:bob@example.com SIP/2.0\r\n\
+                 Via: SIP/2.0/TLS 192.0.2.1:5061;branch=z9hG4bK-1\r\n\
+                 From: <sip:alice@example.com>;tag=a\r\nTo: {to}\r\n\
+                 Call-ID: tag@test\r\nCSeq: 1 BYE\r\nContent-Length: 0\r\n\r\n"
+            );
+            let Ok(SipMessage::Request(request)) =
+                SipMessage::parse(&bytes::Bytes::from(msg.into_bytes()))
+            else {
+                return Err(crate::AppError::Sip(
+                    "the test request did not parse".into(),
+                ));
+            };
+            let response =
+                build_response_from_request(&request, proto_sip::StatusCode::OK, Some("new"));
+            let want = if tagged {
+                to.to_string()
+            } else {
+                format!("{to};tag=new")
+            };
+            let got = response
+                .headers
+                .get_value(&proto_sip::header::HeaderName::To);
+            assert_eq!(got, Some(want.as_str()));
+        }
+        Ok(())
+    }
 
     /// NIST 800-53 Rev5: SC-13 — the soft-client TLS config must carry exactly
     /// the shared CNSA 2.0 provider (no AES-128, no X25519).

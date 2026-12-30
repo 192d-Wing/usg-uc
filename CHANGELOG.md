@@ -142,6 +142,164 @@ No operator action.
   `evict_expired` on `LocationService` and `AuthenticatedRegistrar`,
   `Binding::expires_at` and `Binding::set_lifetime_from`.
 
+### Upgrade notes: saved call routing goes live (SBC operators)
+
+Read these before upgrading `sbc-daemon`. There is no switch to keep the old
+behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
+
+1. **Review saved trunk groups, dial plans, partitions, calling search spaces
+   (CSS), route lists and route patterns first.** They route and block live
+   calls from the first start. Route patterns had no effect on live calls
+   before. Trunk groups and dial plans saved in the database were ignored when
+   `sbc.toml` had no `[routing]`, `[[trunk_groups]]` or `[[dial_plans]]`,
+   which is every Helm installation; they are used now.
+2. **Where a block applies.** A blocked pattern refuses a call to a trunk with
+   403. Emergency calls and calls a registered phone answers are exempt. A call
+   without a CSS (every call from a registered phone, and from a trunk group
+   without `css_id`) is refused by a block in **any** partition, and no route
+   pattern routes it, unless `routing.default_css` names a CSS. Calls from a
+   trunk group with a CSS now follow that CSS, also to another trunk. Write
+   blocks without a leading `+`: `1900` also stops `+1900...`, not the reverse.
+   A number dialled after a service code needs its own block (POA&M-535).
+3. **Check stored patterns against the new rules** (see "Changed" below).
+   Patterns with separators, `[0-9]` ranges or no `partition_id` are refused.
+   After the start, `sbc_route_blocks_unenforceable` must be 0 and the log line
+   "Route patterns in force for calls to trunks" must show the expected counts.
+4. **Phones that need no authentication cannot call out through saved trunks.**
+   Where REGISTER needs neither digest nor a bearer token and the configuration
+   file sets up no trunks for normal calls (every Helm installation without
+   `sbcDaemon.oidc.enabled`), non-emergency calls from phones to a trunk get
+   403. Enable OIDC, the only phone authentication the chart offers, or set
+   `sbcDaemon.config.allow_unauthenticated_trunk_calls: true`
+   (`routing.allow_unauthenticated_trunk_calls` in `sbc.toml`) where only your
+   phones can reach the SIP ports. Files with their own trunk groups for normal
+   calls, dial plans or other `[routing]` keys are not affected.
+5. **911 needs a route.** Give every emergency number an emergency trunk group,
+   a route pattern in `default_css`, or a dial plan. A site whose trunks are
+   only in the database has no default trunk group unless the file names one.
+   The daemon logs and audits each emergency number without a route at start.
+6. **911 after a restart.** Where all trunks are in the database, **no call
+   reaches a trunk after a start until the database has been read, 911
+   included** (emergency calls then get 503). Make sure the database is up
+   before you restart or upgrade the daemon, and keep another way to place
+   emergency calls. In a self-maintained `sbc.toml`, an emergency trunk with an
+   IP address as `host`, named by `routing.emergency_trunk_group`, works
+   without the database. The chart has no value for that yet (POA&M-536).
+7. **Emergency numbers cannot be extensions.** REGISTER for a number in `[vps]
+   emergency_numbers` gets 403; without that key the list is 911, 933 and 112,
+   also when the VPS is disabled. Give such a phone another extension before
+   upgrading. Changing the list needs a restart, and calls to a number taken
+   off it are no longer treated as emergency calls. The chart has no value for
+   the list.
+8. **Central configuration.** In the Helm chart, a route pattern or block saved
+   centrally reaches the site database, but the daemon applies it only after a
+   restart (POA&M-382). Patterns saved through the site API apply at once,
+   unless the answer says `applied: false`.
+9. **Leftover JSON files.** An imported `/var/lib/sbc/trunk_groups.json` or
+   `directory_numbers.json` is renamed to `*.json.migrated.bak`. One that still
+   has its old name, for example because the table already had rows, stands in
+   while the database cannot be read, deleted entries included. Remove such
+   files once their content is in the database.
+10. **Rollback.** There is no database schema change. 0.11.0 does not load a
+    file whose only trunk group is the emergency one, and does not apply saved
+    route patterns.
+
+### Security
+
+- serde_json 1.0.152 → 1.0.157 (lock only), fixing RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+- zbus 4.4.0 leaves the lock file (RUSTSEC-2026-0724). It was an optional
+  dependency of `keyring` 3 that no build compiled.
+- **SBC: saved route-pattern blocks are enforced on live calls.** In 0.9.0 to
+  0.11.0 the daemon accepted and stored blocked patterns but did not apply them
+  to calls, so numbers an operator had blocked could still be called. The API,
+  the gRPC sync and the call path now use one router (POA&M-192, POA&M-532).
+- **SBC: a malformed block is never read as "allowed".** A stored pattern meant
+  as a block stays in force where its number pattern is usable; otherwise it is
+  counted, logged and audited. No refused row is reported as applied.
+- **SBC: trunks receive the number that was screened**, in canonical form,
+  without separators and user parameters (`;ext`, `;phone-context` and others).
+- **SBC: calls to trunks fail closed** while the saved routing policy is not
+  loaded, and for unauthenticated phones (upgrade note 4).
+- **SBC: an emergency call always goes to a trunk**, never to a registration or
+  a DID mapping. A REGISTER for an emergency number is refused.
+
+### Added
+
+- **SBC:** `routing.default_css` (Helm `sbcDaemon.config.default_css`): the CSS
+  of calls that have none. A CSS that does not exist keeps every block in force
+  and is logged and audited. Read at start only.
+- **SBC:** `routing.allow_unauthenticated_trunk_calls` (Helm
+  `sbcDaemon.config.allow_unauthenticated_trunk_calls`), default `false`. Read
+  at start only; a warning says when it has no effect.
+- **SBC:** a configuration file whose only trunk group is the one
+  `routing.emergency_trunk_group` names is accepted. It did not load before, so
+  no existing site is newly refused. Upgrade note 4 applies to such a site, and
+  it has no default trunk group.
+- **SBC:** metrics `sbc_route_patterns_active`, `sbc_route_patterns_blocked`,
+  `sbc_route_blocks_unenforceable`, `sbc_route_policy_unavailable`,
+  `sbc_route_default_css_unknown`, `sbc_route_css_unresolved_total` and
+  `sbc_register_emergency_refused_total`, served by the site API at
+  `/api/v1/system/metrics`. Alert on
+  `sbc_route_policy_unavailable` = 1 and `sbc_route_blocks_unenforceable` > 0.
+- **SBC dashboard:** a "Block matching calls" checkbox for route patterns. The
+  priority hint is corrected: the lower number is used first.
+
+### Changed (BREAKING for SBC operators, API clients and SIEM parsers)
+
+- **500 with `Retry-After: 30`** answers non-emergency calls to trunks while
+  the saved routing policy is not loaded, and calls without a route while any
+  saved part (DIDs, dial plans, trunk groups, routing policy) is missing. The
+  daemon retries every 30 s and recovers without a restart. A seed file
+  (`SBC_SEED_CONFIG`) that exists but cannot be read or parsed has the same
+  effect on all non-emergency calls to trunks, until it is corrected and the
+  daemon restarted.
+- **Unknown keys in `[routing]` give a warning** that names them.
+- **Routing documents are validated alike** by the site API, the central API and
+  the daemon; the APIs answer 400. A route pattern needs `partition_id`;
+  `blocked`, if present, must be a boolean; and its pattern may hold only
+  `0-9 * # A-D`, one leading `+` and, for `wildcard`, `X` and one trailing `.`. A CSS needs `partitions`
+  (`[]` for none). IDs are at most 128 bytes, a CSS has at most 256 partitions
+  and a route list at most 256 members.
+- **Site API:** saving a route pattern answers with `applied`. `false` comes
+  with a `message` and a 2xx status: the row is stored but not known to be in
+  force. Partition, CSS and route-list writes and all deletes do not report this
+  yet (POA&M-533). Storage errors have a fixed text; the detail is in the log.
+- **Central API:** the upload answer has a new field `invalid`, the routing rows
+  the SBC refuses. They are stored all the same (POA&M-537).
+- **More than one daemon:** a change through the site API reaches one daemon;
+  others apply it at their next start (POA&M-534).
+- **Audit, existing records:** a route-pattern save can now be `outcome=failed`
+  with reason `rejected`, `invalid`, `not_confirmed` or another daemon reason
+  although the HTTP status is 2xx. An uploaded row the SBC refuses is
+  `outcome=failed reason=invalid`. Routing `Sync*` calls the daemon refuses are
+  recorded. `emergency_unrouted` with action `ROUTE_CHECK` is also written after
+  a later load, and when the emergency trunk group has no trunk.
+- **Audit, new `policy` values:** `trunk-calls-unauthenticated`,
+  `no-trunk-in-force`, `route-policy-unavailable`, `route-policy-loaded`,
+  `route-policy-rejected`, `saved-config-unavailable`, `saved-config-loaded`,
+  `saved-config-rejected`, `default-css-unknown`, `dialled-user-invalid` and
+  `emergency-number-registration`; new action `ROUTE_POLICY`.
+- **CDR:** the schema is unchanged. Calls refused by a block, by upgrade note 4
+  or while the routing policy is not loaded have release cause `policy_denied`.
+
+### Changed
+
+- The soft client stores digest passwords and refresh tokens through
+  `keyring-core` and one store crate per platform in place of `keyring` 3.
+  The entries are the same, so saved secrets stay readable.
+
+### Fixed
+
+- **CDR:** a file name that retention has freed is not used again in the same
+  second. The newest file could sort as the oldest, so `sbc-cli cdrs verify`
+  failed in name order and retention deleted it first. This needs more file
+  rotations in one second than `retention_files`.
+- **SBC:** each legacy JSON file is imported into Postgres in one transaction;
+  an interrupted import is rolled back and repeated.
+- **SBC and soft client:** the To tag is read only from the header parameter
+  (RFC 3261 §8.2.6.2, §12.1.2), not from the display name or the URI.
+
 ## [0.11.0] — 2026-11-29
 
 SBC release with the BLOCKER and MAJOR fixes of the whole-project security

@@ -17,6 +17,8 @@ use sqlx::Row;
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 
 use crate::error::{ConfigStoreError, ConfigStoreResult};
+#[cfg(feature = "test-support")]
+use crate::memory::{MemoryTable, MemoryTables};
 use crate::schema;
 
 /// Generic JSONB-by-id store. One physical table per SBC entity type,
@@ -25,6 +27,9 @@ use crate::schema;
 pub struct SbcJsonStore {
     pool: PgPool,
     table: &'static str,
+    /// Rows of an in-memory store, used instead of `pool`.
+    #[cfg(feature = "test-support")]
+    memory: Option<MemoryTable>,
 }
 
 impl SbcJsonStore {
@@ -42,7 +47,7 @@ impl SbcJsonStore {
             .connect(database_url)
             .await?;
         schema::ensure_schema(&pool).await?;
-        Ok(Self { pool, table })
+        Ok(Self::over(pool, table))
     }
 
     /// Construct from an existing pool (no extra connections).
@@ -51,7 +56,27 @@ impl SbcJsonStore {
     /// Returns `ConfigStoreError::Storage` on schema bootstrap failure.
     pub async fn from_pool(pool: PgPool, table: &'static str) -> ConfigStoreResult<Self> {
         schema::ensure_schema(&pool).await?;
-        Ok(Self { pool, table })
+        Ok(Self::over(pool, table))
+    }
+
+    const fn over(pool: PgPool, table: &'static str) -> Self {
+        Self {
+            pool,
+            table,
+            #[cfg(feature = "test-support")]
+            memory: None,
+        }
+    }
+
+    /// A store over `tables`. Its pool never connects.
+    ///
+    /// # Errors
+    /// Never in practice: the placeholder URL is constant.
+    #[cfg(feature = "test-support")]
+    pub fn in_memory(tables: &MemoryTables, table: &'static str) -> ConfigStoreResult<Self> {
+        let mut store = Self::over(crate::memory::unused_pool()?, table);
+        store.memory = Some(MemoryTable::new(tables, table));
+        Ok(store)
     }
 
     /// Expose the underlying pool for cross-store reuse.
@@ -72,6 +97,10 @@ impl SbcJsonStore {
         data: &serde_json::Value,
         actor: &str,
     ) -> ConfigStoreResult<()> {
+        #[cfg(feature = "test-support")]
+        if let Some(memory) = &self.memory {
+            return memory.upsert(id, data.clone());
+        }
         let sql = format!(
             "INSERT INTO {} (id, data, updated_by)
              VALUES ($1, $2, $3)
@@ -101,6 +130,10 @@ impl SbcJsonStore {
     /// `actor` is the writer's principal; the row's `updated_by` becomes
     /// `local:<actor>` ([`crate::origin::local_updated_by`]).
     pub async fn delete(&self, id: &str, actor: &str) -> ConfigStoreResult<()> {
+        #[cfg(feature = "test-support")]
+        if let Some(memory) = &self.memory {
+            return memory.delete(id);
+        }
         let sql = format!(
             "UPDATE {}
              SET deleted = TRUE, revision = 0, updated_by = $2, updated_at = NOW()
@@ -123,6 +156,10 @@ impl SbcJsonStore {
     /// # Errors
     /// Returns `ConfigStoreError::NotFound` if absent.
     pub async fn get(&self, id: &str) -> ConfigStoreResult<serde_json::Value> {
+        #[cfg(feature = "test-support")]
+        if let Some(memory) = &self.memory {
+            return memory.get(id);
+        }
         let sql = format!(
             "SELECT data FROM {} WHERE id = $1 AND NOT deleted",
             self.table
@@ -140,14 +177,28 @@ impl SbcJsonStore {
     /// # Errors
     /// Returns `ConfigStoreError::Storage` for DB errors.
     pub async fn list(&self) -> ConfigStoreResult<Vec<serde_json::Value>> {
+        let rows = self.list_rows().await?;
+        Ok(rows.into_iter().map(|(_, data)| data).collect())
+    }
+
+    /// List every row as `(id, body)`, ordered by ID. The id is the row's
+    /// key, which a malformed body may lack.
+    ///
+    /// # Errors
+    /// Returns `ConfigStoreError::Storage` for DB errors.
+    pub async fn list_rows(&self) -> ConfigStoreResult<Vec<(String, serde_json::Value)>> {
+        #[cfg(feature = "test-support")]
+        if let Some(memory) = &self.memory {
+            return memory.list();
+        }
         let sql = format!(
-            "SELECT data FROM {} WHERE NOT deleted ORDER BY id",
+            "SELECT id, data FROM {} WHERE NOT deleted ORDER BY id",
             self.table
         );
         let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            out.push(Self::row_to_data(row)?);
+            out.push((row.try_get("id")?, Self::row_to_data(row)?));
         }
         Ok(out)
     }
@@ -183,6 +234,15 @@ macro_rules! sbc_store {
             /// See [`SbcJsonStore::from_pool`].
             pub async fn from_pool(pool: PgPool) -> ConfigStoreResult<Self> {
                 Ok(Self(SbcJsonStore::from_pool(pool, $table).await?))
+            }
+
+            /// A store over in-memory rows, for tests.
+            ///
+            /// # Errors
+            /// See [`SbcJsonStore::in_memory`].
+            #[cfg(feature = "test-support")]
+            pub fn in_memory(tables: &MemoryTables) -> ConfigStoreResult<Self> {
+                Ok(Self(SbcJsonStore::in_memory(tables, $table)?))
             }
 
             /// Expose the underlying pool.
@@ -226,6 +286,14 @@ macro_rules! sbc_store {
             /// See [`SbcJsonStore::list`].
             pub async fn list(&self) -> ConfigStoreResult<Vec<serde_json::Value>> {
                 self.0.list().await
+            }
+
+            /// List all rows as `(id, body)`, ordered by ID.
+            ///
+            /// # Errors
+            /// See [`SbcJsonStore::list_rows`].
+            pub async fn list_rows(&self) -> ConfigStoreResult<Vec<(String, serde_json::Value)>> {
+                self.0.list_rows().await
             }
         }
     };
