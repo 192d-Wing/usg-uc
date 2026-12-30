@@ -515,6 +515,14 @@ fn qa_helm_rendered_sbc_config_validates() {
             "{{ .Values.sbcDaemon.config.default_css | quote }}",
             "\"css-phones\"",
         ),
+        // values.yaml sbcDaemon.emergencyTrunks; helm_render.rs has the real
+        // renders.
+        ("{{- include \"sbc.emergencyTrunksPreflight\" . -}}", ""),
+        (
+            "{{ include \"sbc.emergencyTrunkGroup\" . }}",
+            "[[trunk_groups]]\nid = \"helm-emergency\"\n\
+             [[trunk_groups.trunks]]\nid = \"helm-emergency-1\"\nhost = \"203.0.113.20\"",
+        ),
         (
             "{{ .Values.sbcDaemon.revocation.checkDepth | quote }}",
             "\"chain\"",

@@ -777,7 +777,6 @@ struct Finding {
 /// trunk is in force all the same, from a file.
 ///
 /// ## NIST 800-53 Rev5: AU-2, SI-4, CP-8; 47 CFR 9.16
-// POAM: POA&M-536 (CP-8, SC-24) the Helm chart has no value for a trunk that needs no database.
 fn start_findings(pending: &BTreeSet<Part>, retried: bool, has_trunks: bool) -> Vec<Finding> {
     let until = if retried {
         let retry_secs = RETRY_INTERVAL.as_secs();
