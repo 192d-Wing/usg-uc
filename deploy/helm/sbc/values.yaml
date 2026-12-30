@@ -617,6 +617,29 @@ sbcDaemon:
     # Needs caConfigMap/caSecretName.
     crlConfigMap: ""
     crlSecretName: ""
+  # Trunks for emergency calls (911, 933, 112) that work without the database.
+  # All other trunks are only in the database, so without an entry here no
+  # emergency call reaches a trunk after a start until the database has been
+  # read. A call tries the trunks in this order, before any saved route. One
+  # that is sent and not answered goes on to the next trunk here, NOT to the
+  # saved routes: list at least two, at most four.
+  # Other calls do not go to them, but calls from these addresses are taken
+  # as calls from a trunk. A change restarts the daemon and ends calls in
+  # progress. Needs a daemon newer than 0.11.0, which does not start with it.
+  # See DEPLOYING.md "Emergency calls while the database is away".
+  #
+  #   emergencyTrunks:
+  #     - host: "203.0.113.20"  # required; an IP address, never a name
+  #       protocol: tls         # tls (default), tcp or udp. tls needs
+  #                             # trunkTls.caConfigMap or caSecretName. With
+  #                             # tcp or udp, 911 from a phone that uses SDES
+  #                             # keys or sips: is refused
+  #       port: 5061            # default 5061 for tls, else 5060
+  #       tlsServerName: "sip.carrier.example"  # name in the trunk's
+  #                             # certificate; default: host
+  #       tlsClientCert: false  # present the sipTls certificate
+  #       maxCalls: 100         # default 100, plus a reserve of 10%
+  emergencyTrunks: []
   # [security.revocation]: policy for every TLS path with a CRL (SR-29).
   # Rendered only when a CRL is configured or require is true.
   revocation:
@@ -739,14 +762,13 @@ sbcDaemon:
     # and sets sbc_route_default_css_unknown. Emergency calls and calls to
     # registered phones are never refused by a block. Read at start only.
     default_css: ""
-    # The trunks of this chart are only in the database. While the SBC does
+    # The trunks for normal calls are only in the database. While the SBC does
     # not authenticate REGISTER (oidc.enabled: false above), it refuses calls
     # from registered phones to a trunk with 403. Emergency calls, calls
     # between phones and calls from trunks go through. Enable oidc to let
     # phones call out. true = let them call out without authentication: only
     # where nobody but your phones can reach the SIP ports. Setting
-    # default_css does not change this, and neither does an emergency trunk
-    # (routing.emergency_trunk_group) in an sbc.toml you maintain yourself.
+    # default_css does not change this, and neither does emergencyTrunks.
     # Read at start only.
     allow_unauthenticated_trunk_calls: false
     media_mode: Relay

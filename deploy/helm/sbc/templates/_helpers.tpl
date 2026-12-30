@@ -283,6 +283,118 @@ app.kubernetes.io/component: config-sync
 {{ include "sbc.fullname" . }}
 {{- end }}
 
+{{/* "true" when the string is an IPv4 address, or an IPv6 address without
+     brackets or zone. Addresses no trunk can have do not count:
+     unspecified, loopback, multicast, broadcast. */}}
+{{- define "sbc.isIpAddress" -}}
+{{- $v4 := "^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$" -}}
+{{- $v6 := "^(([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|([0-9A-Fa-f]{1,4}:){1,7}:|([0-9A-Fa-f]{1,4}:){1,6}(:[0-9A-Fa-f]{1,4}){1,1}|([0-9A-Fa-f]{1,4}:){1,5}(:[0-9A-Fa-f]{1,4}){1,2}|([0-9A-Fa-f]{1,4}:){1,4}(:[0-9A-Fa-f]{1,4}){1,3}|([0-9A-Fa-f]{1,4}:){1,3}(:[0-9A-Fa-f]{1,4}){1,4}|([0-9A-Fa-f]{1,4}:){1,2}(:[0-9A-Fa-f]{1,4}){1,5}|([0-9A-Fa-f]{1,4}:){1,1}(:[0-9A-Fa-f]{1,4}){1,6}|:(:[0-9A-Fa-f]{1,4}){1,7})$" -}}
+{{- $unusable := "^(0\\.|127\\.|22[4-9]\\.|23[0-9]\\.|255\\.255\\.255\\.255$|[fF][fF][0-9A-Fa-f]{2}:|[0:]+1?$)" -}}
+{{- if and (or (regexMatch $v4 .) (regexMatch $v6 .)) (not (regexMatch $unusable .)) -}}true{{- end -}}
+{{- end }}
+
+{{/* Render-time checks for sbcDaemon.emergencyTrunks (included from
+     sbc.config). The daemon does not start with a trunk it
+     refuses, and a site that does not start has no 911 either, so what it
+     would refuse fails here (47 CFR 9.16; NIST 800-53 Rev5: CM-6, CP-8,
+     SC-8, SI-10). */}}
+{{- define "sbc.emergencyTrunksPreflight" -}}
+{{- $d := .Values.sbcDaemon -}}
+{{- $trunks := $d.emergencyTrunks -}}
+{{- if kindIs "invalid" $trunks -}}{{- $trunks = list -}}{{- end -}}
+{{- if not (kindIs "slice" $trunks) -}}
+{{- fail "sbcDaemon.emergencyTrunks must be a list" -}}
+{{- end -}}
+{{- /* routing.max_failover_attempts is 3 and must not be rendered: it would
+       lift the refusal of unauthenticated phones' trunk calls. */ -}}
+{{- if gt (len $trunks) 4 -}}
+{{- fail "sbcDaemon.emergencyTrunks can have at most 4 entries: a call tries no more" -}}
+{{- end -}}
+{{- $known := list "host" "port" "protocol" "tlsServerName" "tlsClientCert" "maxCalls" -}}
+{{- range $i, $t := $trunks -}}
+{{- $at := printf "sbcDaemon.emergencyTrunks[%d]" $i -}}
+{{- if not (kindIs "map" $t) -}}
+{{- fail (printf "%s must be a map with at least host" $at) -}}
+{{- end -}}
+{{- range $key := keys $t | sortAlpha -}}
+{{- if not (has $key $known) -}}
+{{- fail (printf "%s.%s is not a known key; known keys: %s" $at $key (join ", " $known)) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (include "sbc.isIpAddress" (toString $t.host)) -}}
+{{- fail (printf "%s.host must be an IP address (IPv6 without brackets), not a name: emergency calls must not depend on DNS" $at) -}}
+{{- end -}}
+{{- $protocol := $t.protocol | default "tls" -}}
+{{- if or (and (hasKey $t "protocol") (not (kindIs "string" $t.protocol))) (not (has $protocol (list "udp" "tcp" "tls"))) -}}
+{{- fail (printf "%s.protocol must be tls, tcp or udp" $at) -}}
+{{- end -}}
+{{- if hasKey $t "port" -}}
+{{- if not (and (regexMatch "^[1-9][0-9]{0,4}$" (toString $t.port)) (le (int $t.port) 65535)) -}}
+{{- fail (printf "%s.port must be 1-65535" $at) -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $t "maxCalls" -}}
+{{- if not (regexMatch "^[1-9][0-9]{0,4}$" (toString $t.maxCalls)) -}}
+{{- fail (printf "%s.maxCalls must be 1-99999" $at) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (hasKey $t "tlsClientCert") (not (kindIs "bool" $t.tlsClientCert)) -}}
+{{- fail (printf "%s.tlsClientCert must be a boolean (true or false)" $at) -}}
+{{- end -}}
+{{- if eq $protocol "tls" -}}
+{{- if not (or $d.trunkTls.caConfigMap $d.trunkTls.caSecretName) -}}
+{{- fail (printf "%s uses TLS (the default protocol), which needs sbcDaemon.trunkTls.caConfigMap or caSecretName: the CAs that issue the trunk's certificate. Set protocol: tcp or udp only if the carrier offers no TLS" $at) -}}
+{{- end -}}
+{{- if and $t.tlsClientCert (not $d.sipTls.secretName) -}}
+{{- fail (printf "%s.tlsClientCert needs sbcDaemon.sipTls.secretName, the certificate it presents" $at) -}}
+{{- end -}}
+{{- with $t.tlsServerName -}}
+{{- $label := "[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?" -}}
+{{- /* The TLS library takes no name whose last label is a number. */ -}}
+{{- $numeric := "(^|\\.)([0-9]+|0[xX][0-9A-Fa-f]*)$" -}}
+{{- $dns := printf "^(%s\\.)*%s$" $label $label -}}
+{{- if not (or (include "sbc.isIpAddress" (toString .)) (and (regexMatch $dns (toString .)) (le (len (toString .)) 253) (not (regexMatch $numeric (toString .))))) -}}
+{{- fail (printf "%s.tlsServerName must be a DNS name or an IP address, without a port" $at) -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- if $d.trunkTls.requireTlsTrunks -}}
+{{- fail (printf "%s.protocol must be tls: with sbcDaemon.trunkTls.requireTlsTrunks the daemon sends no call to another trunk" $at) -}}
+{{- end -}}
+{{- if or $t.tlsServerName $t.tlsClientCert -}}
+{{- fail (printf "%s.tlsServerName and tlsClientCert need protocol: tls" $at) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/* The trunk group of sbcDaemon.emergencyTrunks. A call tries the
+     trunks in the order of the list. */}}
+{{- define "sbc.emergencyTrunkGroup" -}}
+[[trunk_groups]]
+id = "helm-emergency"
+name = "Emergency calls (Helm values)"
+{{- range $i, $t := .Values.sbcDaemon.emergencyTrunks }}
+{{- $protocol := $t.protocol | default "tls" }}
+
+[[trunk_groups.trunks]]
+id = "helm-emergency-{{ add1 $i }}"
+host = {{ $t.host | quote }}
+port = {{ $t.port | default (ternary 5061 5060 (eq $protocol "tls")) | int }}
+protocol = {{ $protocol | quote }}
+priority = {{ add1 $i }}
+{{- if $t.maxCalls }}
+max_calls = {{ $t.maxCalls | int }}
+{{- end }}
+{{- if $t.tlsServerName }}
+tls_server_name = {{ $t.tlsServerName | quote }}
+{{- end }}
+{{- if $t.tlsClientCert }}
+tls_client_cert = true
+{{- end }}
+{{- end }}
+{{- end }}
+
 {{/*
 Render the sbc-daemon config.toml. All three zones share the SBC's pinned
 pod IP — the daemon binds once to 0.0.0.0:5060 and classifies zone post-
@@ -290,6 +402,7 @@ receive (trunk-peer match, dial-plan match) rather than by which local IP
 the packet hit. external_ip is the same as signaling for SDP c=/Via/Contact.
 */}}
 {{- define "sbc.config" -}}
+{{- include "sbc.emergencyTrunksPreflight" . -}}
 [general]
 instance_name = {{ .Values.site.name | quote }}
 max_calls = {{ .Values.sbcDaemon.config.max_calls }}
@@ -447,12 +560,11 @@ tls_ca_path = "/etc/sbc/grpc-tls/ca.crt"
 # the trunk-agent CN when sbcTrunkAgent is enabled (NIST 800-53 Rev5: AC-3, IA-3).
 allowed_client_names = {{ include "sbc.grpcAllowedClientNames" . }}
 {{- end }}
-{{- if or .Values.sbcDaemon.config.default_css .Values.sbcDaemon.config.allow_unauthenticated_trunk_calls }}
+{{- if or .Values.sbcDaemon.config.default_css .Values.sbcDaemon.config.allow_unauthenticated_trunk_calls .Values.sbcDaemon.emergencyTrunks }}
 
-# Only these two keys. Any other key here tells the daemon that this file sets
-# up trunk routing of its own: it would then pick a default trunk group, and,
-# except for emergency_trunk_group, no longer refuse the trunk calls of phones
-# it does not authenticate.
+# Only these three keys. Any other key here tells the daemon that this file sets
+# up trunk routing of its own: it would then pick a default trunk group, and no
+# longer refuse the trunk calls of phones it does not authenticate.
 [routing]
 {{- if .Values.sbcDaemon.config.default_css }}
 # Calling search space of calls that have none (NIST 800-53 Rev5: AC-3).
@@ -460,6 +572,13 @@ default_css = {{ .Values.sbcDaemon.config.default_css | quote }}
 {{- end }}
 {{- if .Values.sbcDaemon.config.allow_unauthenticated_trunk_calls }}
 allow_unauthenticated_trunk_calls = true
+{{- end }}
+{{- if .Values.sbcDaemon.emergencyTrunks }}
+# Emergency calls go to this group first, also while the database is away
+# (47 CFR 9.16; NIST 800-53 Rev5: CP-8, SC-24).
+emergency_trunk_group = "helm-emergency"
+
+{{ include "sbc.emergencyTrunkGroup" . }}
 {{- end }}
 {{- end }}
 
