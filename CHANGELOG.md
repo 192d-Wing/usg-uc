@@ -47,9 +47,10 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
    reaches a trunk after a start until the database has been read, 911
    included** (emergency calls then get 503). Make sure the database is up
    before you restart or upgrade the daemon, and keep another way to place
-   emergency calls. In a self-maintained `sbc.toml`, an emergency trunk with an
-   IP address as `host`, named by `routing.emergency_trunk_group`, works
-   without the database. The chart has no value for that yet (POA&M-536).
+   emergency calls. **Helm sites: set `sbcDaemon.emergencyTrunks`**, a trunk
+   that works without the database. In a self-maintained `sbc.toml`, add an
+   emergency trunk with an IP address as `host`, named by
+   `routing.emergency_trunk_group`.
 7. **Emergency numbers cannot be extensions.** REGISTER for a number in `[vps]
    emergency_numbers` gets 403; without that key the list is 911, 933 and 112,
    also when the VPS is disabled. Give such a phone another extension before
@@ -67,7 +68,8 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
    files once their content is in the database.
 10. **Rollback.** There is no database schema change. 0.11.0 does not load a
     file whose only trunk group is the emergency one, and does not apply saved
-    route patterns.
+    route patterns. Remove `sbcDaemon.emergencyTrunks` from the Helm values
+    before a rollback to a 0.11.0 daemon image.
 
 ### Security
 
@@ -97,6 +99,13 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
 - **SBC:** `routing.allow_unauthenticated_trunk_calls` (Helm
   `sbcDaemon.config.allow_unauthenticated_trunk_calls`), default `false`. Read
   at start only; a warning says when it has no effect.
+- **SBC Helm chart:** `sbcDaemon.emergencyTrunks`, a list of trunks for
+  emergency calls that work while the database cannot be read (POA&M-536).
+  Empty by default; the install notes then warn. `host` must be an IP address,
+  `protocol` defaults to `tls`, and the chart does not render with a value the
+  daemon would refuse. These trunks come before the saved routes, and a call
+  sent to one that does not answer does not go on to the saved routes: list
+  two or more and test each. Needs a daemon newer than 0.11.0.
 - **SBC:** a configuration file whose only trunk group is the one
   `routing.emergency_trunk_group` names is accepted. It did not load before, so
   no existing site is newly refused. Upgrade note 4 applies to such a site, and

@@ -572,6 +572,215 @@ fn helm_render_unauthenticated_trunk_calls_need_the_setting() {
     }
 }
 
+// ── sbcDaemon.emergencyTrunks ──────────────────────────────────
+
+const TRUNK_CA: &str = "sbcDaemon.trunkTls.caConfigMap=trunk-ca";
+
+/// POA&M-536, 47 CFR 9.16: the values give the daemon an emergency trunk
+/// group that needs no database, in the order of the list. It is no default
+/// trunk group, and phones that are not authenticated stay refused.
+#[test]
+#[ignore = "requires the helm binary; run with --ignored"]
+fn helm_render_emergency_trunks() {
+    let trunks = r#"json:sbcDaemon.emergencyTrunks=[
+        {"host":"2001:db8::20","tlsServerName":"sip.carrier.example"},
+        {"host":"203.0.113.21","protocol":"udp","maxCalls":20},
+        {"host":"203.0.113.22","protocol":"tcp","port":5070}]"#;
+    let css = "sbcDaemon.config.default_css=css-phones";
+    for extra in [&[][..], &[css]] {
+        let sets: Vec<&str> = [SBC_ISSUER, TRUNK_CA, trunks]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .collect();
+        let out = must_render(sbc(&sets), "emergency trunks");
+        let rendered = daemon_config(&out);
+        let cfg = sbc_config::load_from_str(&rendered)
+            .unwrap_or_else(|e| panic!("rendered config must validate: {e}\n{rendered}"));
+        let [group] = cfg.trunk_groups.as_slice() else {
+            panic!("one trunk group expected:\n{rendered}");
+        };
+        let got: Vec<_> = group
+            .trunks
+            .iter()
+            .map(|t| {
+                (
+                    t.host.as_str(),
+                    t.port,
+                    t.protocol.as_str(),
+                    t.priority,
+                    t.max_calls,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("2001:db8::20", 5061, "tls", 1, 100),
+                ("203.0.113.21", 5060, "udp", 2, 20),
+                ("203.0.113.22", 5070, "tcp", 3, 100),
+            ]
+        );
+        assert_eq!(
+            group.trunks[0].tls_server_name.as_deref(),
+            Some("sip.carrier.example")
+        );
+        // The chart does not turn on OPTIONS monitoring.
+        assert!(group.trunks.iter().all(|t| !t.options_ping_enabled));
+        let routing = cfg.effective_routing();
+        assert_eq!(routing.emergency_trunk_group.as_deref(), Some(&*group.id));
+        assert_eq!(routing.default_trunk_group, "");
+        assert!(cfg.trunk_calls_need_auth(), "{rendered}");
+    }
+}
+
+/// Without the value the chart renders no trunk group.
+#[test]
+#[ignore = "requires the helm binary; run with --ignored"]
+fn helm_render_no_emergency_trunks() {
+    let out = must_render(sbc(&[SBC_ISSUER]), "no emergency trunks");
+    let cfg = sbc_config::load_from_str(&daemon_config(&out)).expect("rendered config loads");
+    assert!(cfg.trunk_groups.is_empty() && cfg.routing.is_none());
+}
+
+/// What the daemon would refuse at start fails at render time: a daemon that
+/// does not start carries no emergency call.
+/// NIST 800-53 Rev5: CM-6, SC-8, SI-10
+#[test]
+#[ignore = "requires the helm binary; run with --ignored"]
+fn helm_render_emergency_trunks_refuses_bad_values() {
+    let tls_only = "sbcDaemon.trunkTls.requireTlsTrunks=true";
+    for (trunks, extra, needle) in [
+        (r#"{"host":"203.0.113.20"}"#, "", "must be a list"),
+        (r#"["203.0.113.20"]"#, "", "must be a map"),
+        (r#"[{"protocol":"udp"}]"#, "", "[0].host"),
+        (r#"[{"host":"sip.x.example"}]"#, TRUNK_CA, "[0].host"),
+        (r#"[{"host":"203.0.113.256"}]"#, TRUNK_CA, "[0].host"),
+        (r#"[{"host":"0.0.0.0"}]"#, TRUNK_CA, "[0].host"),
+        (r#"[{"host":"::"}]"#, TRUNK_CA, "[0].host"),
+        (r#"[{"host":"0:0:0:0:0:0:0:0"}]"#, TRUNK_CA, "[0].host"),
+        (r#"[{"host":"::1"}]"#, TRUNK_CA, "[0].host"),
+        (r#"[{"host":"127.0.0.1"}]"#, TRUNK_CA, "[0].host"),
+        (r#"[{"host":"224.0.0.1"}]"#, TRUNK_CA, "[0].host"),
+        (r#"[{"host":"ff02::1"}]"#, TRUNK_CA, "[0].host"),
+        (r#"[{"host":"255.255.255.255"}]"#, TRUNK_CA, "[0].host"),
+        ("0", "", "must be a list"),
+        ("true", "", "must be a list"),
+        ("[{},{},{},{},{}]", "", "at most 4"),
+        (
+            r#"[{"host":"203.0.113.20","protocol":false}]"#,
+            TRUNK_CA,
+            "[0].protocol",
+        ),
+        (
+            r#"[{"host":"203.0.113.20","tlsServerName":"203.0.113.256"}]"#,
+            TRUNK_CA,
+            "tlsServerName",
+        ),
+        (
+            r#"[{"host":"203.0.113.20","tlsServerName":12345}]"#,
+            TRUNK_CA,
+            "tlsServerName",
+        ),
+        (
+            r#"[{"host":"203.0.113.20","tlsServerName":"sip.0x1f"}]"#,
+            TRUNK_CA,
+            "tlsServerName",
+        ),
+        (r#"[{"host":"[2001:db8::1]"}]"#, TRUNK_CA, "[0].host"),
+        (r#"[{"host":"2001:db8::1::2"}]"#, TRUNK_CA, "[0].host"),
+        (r#"[{"host":"203.0.113.20"}]"#, "", "trunkTls.caConfigMap"),
+        (
+            r#"[{"host":"203.0.113.20","protocl":"udp"}]"#,
+            TRUNK_CA,
+            "[0].protocl",
+        ),
+        (
+            r#"[{"host":"203.0.113.20","protocol":"UDP"}]"#,
+            "",
+            "[0].protocol",
+        ),
+        (
+            r#"[{"host":"203.0.113.20","protocol":"udp"}]"#,
+            tls_only,
+            "requireTlsTrunks",
+        ),
+        (
+            r#"[{"host":"203.0.113.20","protocol":"udp","port":70000}]"#,
+            "",
+            "[0].port",
+        ),
+        (
+            r#"[{"host":"203.0.113.20","protocol":"udp","port":0}]"#,
+            "",
+            "[0].port",
+        ),
+        (
+            r#"[{"host":"203.0.113.20","protocol":"udp","maxCalls":0}]"#,
+            "",
+            "[0].maxCalls",
+        ),
+        (
+            r#"[{"host":"203.0.113.20","protocol":"udp","tlsServerName":"x"}]"#,
+            "",
+            "tlsServerName",
+        ),
+        (
+            r#"[{"host":"203.0.113.20","tlsServerName":"x.example:5061"}]"#,
+            TRUNK_CA,
+            "tlsServerName",
+        ),
+        (
+            r#"[{"host":"203.0.113.20","tlsClientCert":"false"}]"#,
+            TRUNK_CA,
+            "must be a boolean",
+        ),
+        (
+            r#"[{"host":"203.0.113.20","tlsClientCert":true}]"#,
+            TRUNK_CA,
+            "sipTls.secretName",
+        ),
+    ] {
+        let set = format!("json:sbcDaemon.emergencyTrunks={trunks}");
+        let mut sets = vec![SBC_ISSUER, set.as_str()];
+        sets.extend(Some(extra).filter(|e| !e.is_empty()));
+        must_fail(sbc(&sets), needle, trunks);
+    }
+}
+
+/// The address check takes every form of an address the daemon parses.
+#[test]
+#[ignore = "requires the helm binary; run with --ignored"]
+fn helm_render_emergency_trunk_addresses() {
+    let hosts = [
+        "192.0.2.1",
+        "223.255.255.254",
+        "2001:db8:1:2:3:4:5:6",
+        "2001:db8::",
+        "64:ff9b::1",
+        "::1:1",
+        "2001:db8::6",
+        "2001:db8:1::5:6",
+        "2001:db8:1:2:3:4::6",
+        "2001:db8:1:2:3:4:5::",
+    ];
+    // The list takes at most four entries.
+    for hosts in hosts.chunks(4) {
+        let list: Vec<String> = hosts
+            .iter()
+            .map(|h| format!(r#"{{"host":"{h}","protocol":"udp"}}"#))
+            .collect();
+        let set = format!("json:sbcDaemon.emergencyTrunks=[{}]", list.join(","));
+        let out = must_render(sbc(&[SBC_ISSUER, &set]), "address forms");
+        let cfg = sbc_config::load_from_str(&daemon_config(&out)).expect("rendered config loads");
+        let trunks = &cfg.trunk_groups[0].trunks;
+        assert_eq!(trunks.len(), hosts.len());
+        for (trunk, host) in trunks.iter().zip(hosts) {
+            assert_eq!(trunk.host, *host);
+            assert!(host.parse::<std::net::IpAddr>().is_ok(), "{host}");
+        }
+    }
+}
+
 // ── trusted proxies, provisioning secret, nginx real IP ────────
 
 /// An edge peer for the frontend policy (ingress controller namespace).

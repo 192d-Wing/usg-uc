@@ -86,6 +86,17 @@ CONFIG STORE:
   DIDs into Postgres (required for the sbc-api pod split in PR3).
 {{- end }}
 
+EMERGENCY CALLS (911):
+{{- include "sbc.emergencyTrunksPreflight" . }}
+{{- if .Values.sbcDaemon.emergencyTrunks }}
+  Emergency trunks that work without the database: {{ len .Values.sbcDaemon.emergencyTrunks }}
+  Place a test call as agreed with the carrier.
+{{- else }}
+  WARNING: sbcDaemon.emergencyTrunks is empty. After every start of the daemon
+  no emergency call reaches a trunk until the database has been read. See
+  DEPLOYING.md "Emergency calls while the database is away".
+{{- end }}
+
 PROVISIONING URL (TEO TSG / Polycom / Cisco MPP — all accept FQDN):
   {{ if or .Values.edge.insecureLabHttp .Values.edge.traefik.allowHttpProvisioning }}http{{ else }}https{{ end }}://{{ $dashHost }}/provision/<mac>.<ext>
 
