@@ -103,9 +103,8 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
   emergency calls that work while the database cannot be read (POA&M-536).
   Empty by default; the install notes then warn. `host` must be an IP address,
   `protocol` defaults to `tls`, and the chart does not render with a value the
-  daemon would refuse. These trunks come before the saved routes, and a call
-  sent to one that does not answer does not go on to the saved routes: list
-  two or more and test each. Needs a daemon newer than 0.11.0.
+  daemon would refuse. These trunks come before the saved routes: list two or
+  more and test each. Needs a daemon newer than 0.11.0.
 - **SBC:** a configuration file whose only trunk group is the one
   `routing.emergency_trunk_group` names is accepted. It did not load before, so
   no existing site is newly refused. Upgrade note 4 applies to such a site, and
@@ -159,6 +158,15 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
 
 ### Changed
 
+- **SBC:** an emergency call that its first route does not carry goes on to the
+  later ones: after the trunks of `routing.emergency_trunk_group` come the
+  route patterns, the dial plan and the default trunk group. Before, it failed
+  after the last trunk of the first route. While there is another trunk to
+  try, an emergency call leaves a trunk that has sent nothing for 4 seconds;
+  before, it waited 32 seconds. `routing.max_failover_attempts` counts for
+  each of these routes, with at most 8 INVITEs in all. An emergency call never
+  goes from a TLS trunk to a later route without TLS. Its recording trigger
+  covers the trunk groups of the later routes too. Other calls are unchanged.
 - The soft client stores digest passwords and refresh tokens through
   `keyring-core` and one store crate per platform in place of `keyring` 3.
   The entries are the same, so saved secrets stay readable.

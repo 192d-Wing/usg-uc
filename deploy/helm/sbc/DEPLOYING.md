@@ -315,12 +315,26 @@ sbcDaemon:
   chart does not render with a value the daemon would refuse,
   or with an unknown key.
 - Emergency calls go to these trunks **first, always**, also when the database
-  is available and has a route of its own for the number. **The saved routes
-  are tried only when every trunk of this list is already known to be full or
-  down.** A call that was sent to a trunk that does not answer goes on to the
-  next trunk of the list, after up to 32 seconds, and fails after the last one.
-  A wrong or outdated address here therefore breaks 911 at a site whose saved
-  routes work: list at least two trunks (at most four) and test each of them.
+  is available and has a route of its own for the number. A call goes on to
+  the next trunk of the list, and after the last one **to the saved routes**
+  (route patterns, then the dial plan), when a trunk sends nothing for 4
+  seconds, cannot be reached, or answers 408, 500, 502, 503 or 504. The last
+  trunk that can take the call has 32 seconds. Each wrong or outdated address
+  here still delays 911 by up to 4 seconds: list at least two trunks (at most
+  four) and test each of them.
+- **The saved routes do not help in these cases:**
+  - The trunks here use `tls` (the default) and the saved trunks `tcp` or
+    `udp`. An emergency call does not go from a TLS trunk to a saved one
+    without TLS. (Within this list it does: do not mix protocols here.) Save a route to a TLS trunk, or list trunks of two carriers here.
+  - The trunk answers, but does not connect the call: it sends `100 Trying`
+    and then nothing, or refuses the call with another code, such as 403 or
+    404.
+  - The saved routes are not loaded, because the database is away.
+  - A saved trunk has a name as `host` and the name server does not answer
+    within 2 seconds.
+- If a trunk is so slow that it takes the call after those 4 seconds, the SBC
+  ends that call. The emergency centre may then see a dropped call besides the
+  one that goes on.
 - The trunk receives the emergency
   number as it is, without a prefix: a carrier that expects another form is
   not suitable here.

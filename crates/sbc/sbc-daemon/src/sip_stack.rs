@@ -90,7 +90,9 @@ use media_target::{MediaLeg, MediaTargetFacts};
 
 // Trunk routing of one INVITE: SBC router, dial plan, screening.
 mod dial_target;
+mod emergency_failover;
 mod route_policy;
+use emergency_failover::{AcquiredTarget, FailoverTarget};
 use route_policy::{LocalCallee, TrunkCall, TrunkRouting};
 
 // Order of a load of the saved configuration and the syncs meanwhile.
@@ -629,6 +631,12 @@ struct ClientInviteState {
     /// §9.1); sent with it, dropped on a final response, gone with the
     /// transaction (Timer B bounds the wait).
     pending_cancel: Option<SipMessage>,
+    /// When an emergency call stops waiting for a trunk that has sent
+    /// nothing (`emergency_failover`). `None` for every other INVITE.
+    give_up_at: Option<Instant>,
+    /// Set when the call left this trunk without waiting for Timer B:
+    /// `(trunk group, trunk)`, which counts as failed if Timer B fires.
+    given_up: Option<(String, String)>,
 }
 
 /// Slots in [`FirstSendLedger`]; bounded (SC-5), independent of load.
@@ -1070,6 +1078,15 @@ impl ReleasedCalls {
         self.by_call_id.insert(entry.call_id.clone(), entry);
     }
 
+    /// Keeps the record of `call_id` for its full time from `now` on: the
+    /// INVITE it is about was still open until now (RFC 3261 §13.2.2.4).
+    fn renew(&mut self, call_id: &str, now: Instant) {
+        if let Some(mut entry) = self.by_call_id.get(call_id).cloned() {
+            entry.released_at = now;
+            self.insert(entry, now);
+        }
+    }
+
     fn len(&self) -> usize {
         self.by_call_id.len()
     }
@@ -1230,9 +1247,9 @@ struct CallAddresses {
     /// SBC's local SIP address (`host:port` of the B-leg transport's
     /// listener) for B-leg Via/Contact headers.
     local_addr: String,
-    /// Remaining failover targets `(trunk_group_id, trunk_id)`, in try
-    /// order, for retrying the initial INVITE when the B-leg trunk fails.
-    failover_targets: Vec<(String, String)>,
+    /// Remaining failover targets, in try order, for retrying the initial
+    /// INVITE when the B-leg trunk fails.
+    failover_targets: Vec<FailoverTarget>,
     /// Per-trunk `max_calls` slot this call holds. Released exactly once,
     /// by whoever removes this record from `call_correlation.addresses`.
     trunk_lease: Option<TrunkLease>,
@@ -1461,7 +1478,7 @@ struct TrunkRoute {
     destination: SbcSocketAddr,
     /// The trunk's Request-URI host/port and flow.
     endpoint: TrunkEndpoint,
-    failover: Vec<(String, String)>,
+    failover: Vec<FailoverTarget>,
     /// Destination number after SBC-router / dial-plan transforms.
     translated: String,
 }
@@ -1496,6 +1513,9 @@ enum FailoverCause {
     Status(u16, Option<std::time::Duration>),
     /// Timer B (RFC 3261 §17.1.1.2).
     Timeout,
+    /// The trunk of an emergency call sent no response at all within
+    /// [`emergency_failover::ANSWER_WAIT`]. Reported as a timeout.
+    Silent,
     /// The first send of the INVITE failed (RFC 3261 §8.1.3.1).
     TransportError,
 }
@@ -1505,7 +1525,7 @@ impl FailoverCause {
     const fn cdr_outcome(self) -> uc_cdr::TrunkOutcome {
         match self {
             Self::Status(code, _) => uc_cdr::TrunkOutcome::Status(code),
-            Self::Timeout => uc_cdr::TrunkOutcome::Timeout,
+            Self::Timeout | Self::Silent => uc_cdr::TrunkOutcome::Timeout,
             Self::TransportError => uc_cdr::TrunkOutcome::TransportError,
         }
     }
@@ -1513,7 +1533,7 @@ impl FailoverCause {
     fn audit_reason(self) -> uc_audit::event::FailoverReason {
         match self {
             Self::Status(code, _) => uc_audit::event::FailoverReason::Status(code),
-            Self::Timeout => uc_audit::event::FailoverReason::Timeout,
+            Self::Timeout | Self::Silent => uc_audit::event::FailoverReason::Timeout,
             Self::TransportError => uc_audit::event::FailoverReason::TransportError,
         }
     }
@@ -1710,20 +1730,22 @@ fn replace_header_param(header_value: &str, name: &str, value: &str) -> String {
 }
 
 /// Takes a slot on the first still-usable failover target, dropping the
-/// targets tried. Returns the lease and the trunk's SIP URI.
+/// targets tried.
 fn acquire_next_target(
     router: &mut Router,
-    targets: &mut Vec<(String, String)>,
+    targets: &mut Vec<FailoverTarget>,
     admission: Admission,
     tls_only: bool,
-) -> Option<(TrunkLease, String)> {
+) -> Option<AcquiredTarget> {
     let mut consumed = 0;
     let mut found = None;
-    for (group_id, trunk_id) in targets.iter() {
+    for target in targets.iter() {
         consumed += 1;
+        let tls_only = tls_only || target.tls_only;
+        let (group_id, trunk_id) = (&target.group_id, &target.trunk_id);
         if let Some(uri) = router.acquire_trunk_for_tls(group_id, trunk_id, admission, tls_only) {
-            found = Some((
-                TrunkLease {
+            found = Some(AcquiredTarget {
+                lease: TrunkLease {
                     group_id: group_id.clone(),
                     trunk_id: trunk_id.clone(),
                     started: Instant::now(),
@@ -1731,7 +1753,8 @@ fn acquire_next_target(
                     tls_only,
                 },
                 uri,
-            ));
+                target: target.clone(),
+            });
             break;
         }
     }
@@ -2576,16 +2599,25 @@ fn audit_emergency_bypass(req: &SipRequest, source: SbcSocketAddr) {
 ///
 /// ## 47 CFR 9.16; NIST 800-53 Rev5: AU-2, AU-3, AU-12
 fn audit_emergency_route(req: &SipRequest, source: SbcSocketAddr, subject: String, policy: &str) {
-    audit(uc_audit::AuditEvent::AuthorizationDecision(
-        uc_audit::event::AuthorizationDecision {
-            identity: subject,
-            resource: req.uri.to_string(),
-            action: "INVITE".to_string(),
-            granted: policy != "emergency_unrouted",
-            policy: policy.to_string(),
-            source_ip: Some(client_of(source).ip()),
-        },
-    ));
+    let decision = emergency_route_decision(req, source, subject, policy);
+    audit(uc_audit::AuditEvent::AuthorizationDecision(decision));
+}
+
+/// The record [`audit_emergency_route`] writes.
+fn emergency_route_decision(
+    req: &SipRequest,
+    source: SbcSocketAddr,
+    subject: String,
+    policy: &str,
+) -> uc_audit::event::AuthorizationDecision {
+    uc_audit::event::AuthorizationDecision {
+        identity: subject,
+        resource: req.uri.to_string(),
+        action: "INVITE".to_string(),
+        granted: policy != "emergency_unrouted",
+        policy: policy.to_string(),
+        source_ip: Some(client_of(source).ip()),
+    }
 }
 
 /// `AuthorizationDecision` (denied, `route:blocked`) for an INVITE refused
@@ -4035,18 +4067,22 @@ impl SipStack {
         let Some(branch) = req.headers.via_branch() else {
             return;
         };
-        let call = {
+        let now = Instant::now();
+        let (call, give_up_at) = {
             let corr = self.call_correlation.read().await;
             let id = req.headers.call_id().unwrap_or("");
             // A recording session request belongs to the recorded call.
-            corr.b_leg
+            let call = corr
+                .b_leg
                 .get(id)
                 .or_else(|| corr.a_leg.get(id))
                 .or_else(|| corr.rs_leg.get(id))
-                .cloned()
+                .cloned();
+            let addrs = call.as_ref().and_then(|c| corr.addresses.get(c));
+            let give_up_at = addrs.and_then(|a| emergency_failover::give_up_at(a, &branch, now));
+            (call, give_up_at)
         };
         let key = TransactionKey::client(&branch, req.method.to_string());
-        let now = Instant::now();
         let mut txns = self.transactions.write().await;
         txns.sweep_if_needed();
         if req.method == Method::Invite {
@@ -4071,6 +4107,8 @@ impl SipStack {
                     initial_send_pending: true,
                     retransmitted: false,
                     pending_cancel,
+                    give_up_at,
+                    given_up: None,
                 });
         } else {
             txns.client_non_invite
@@ -4179,12 +4217,15 @@ impl SipStack {
         // transaction here (Timer E/F, RFC 3261 §17.1.2) and go out through
         // the same dispatch as every other SBC-originated request.
         let deferred = std::mem::take(&mut lock_leaf(&self.deferred_sends).queue);
-        lock_leaf(&self.released_invites).prune(Instant::now());
+        let now = Instant::now();
+        lock_leaf(&self.released_invites).prune(now);
         for r in &deferred {
             self.track_result(r).await;
         }
         let mut out = deferred;
         let mut timed_out: Vec<(String, CallId)> = Vec::new();
+        let mut silent: Vec<(String, CallId)> = Vec::new();
+        let mut dead = Vec::new();
         {
             let mut txns = self.transactions.write().await;
             for (key, st) in &mut txns.client_invite {
@@ -4201,9 +4242,13 @@ impl SipStack {
                         });
                     }
                     Some(TimerType::TimerB) => {
+                        dead.extend(st.take_given_up());
                         timed_out.push((key.branch.clone(), st.call.clone()));
                     }
                     _ => {}
+                }
+                if st.take_silence(now) {
+                    silent.push((key.branch.clone(), st.call.clone()));
                 }
             }
             for (key, st) in &mut txns.client_non_invite {
@@ -4245,15 +4290,22 @@ impl SipStack {
             txns.prune_terminated();
         }
 
+        self.count_dead_trunks(dead, now).await;
         let mut timeouts = Vec::new();
-        for (branch, call) in timed_out {
+        let timed_out = timed_out.into_iter().map(|(b, c)| (b, c, false));
+        let silent = silent.into_iter().map(|(b, c)| (b, c, true));
+        for (branch, call, silent) in timed_out.chain(silent) {
             // C2 (POA&M-155): snapshot first, the failure releases the call.
             let snapshot = if self.topology_hider.is_some() {
                 self.leg_hiding_of(&call).await
             } else {
                 None
             };
-            let mut failed = self.fail_timed_out_request(&branch, &call).await;
+            let mut failed = if silent {
+                self.leave_silent_trunk(&branch, &call).await
+            } else {
+                self.fail_timed_out_request(&branch, &call).await
+            };
             for r in &mut failed {
                 self.apply_egress_topology(r, None, snapshot.as_slice())
                     .await;
@@ -7048,6 +7100,27 @@ impl SipStack {
         addrs: &CallAddresses,
         cause: FailoverCause,
     ) -> Option<ProcessResult> {
+        let retry = self.failover_attempt(internal_id, addrs, cause).await;
+        // An emergency call may have left the failed trunk already
+        // (`leave_silent_trunk`). Then this failure does not end the call.
+        if retry.is_none()
+            && addrs.emergency
+            && !self
+                .is_current_attempt(internal_id, &addrs.b_leg_branch)
+                .await
+        {
+            return Some(ProcessResult::NoAction);
+        }
+        retry
+    }
+
+    /// [`Self::try_failover`] as far as the snapshot `addrs` goes.
+    async fn failover_attempt(
+        &self,
+        internal_id: &CallId,
+        addrs: &CallAddresses,
+        cause: FailoverCause,
+    ) -> Option<ProcessResult> {
         if addrs.b_leg_answered || addrs.early_media_committed {
             return None;
         }
@@ -7059,7 +7132,7 @@ impl SipStack {
         }
 
         let mut remaining = addrs.failover_targets.clone();
-        let (lease, new_dest, endpoint) = loop {
+        let (lease, target, new_dest, endpoint) = loop {
             let (next, endpoint) = {
                 let mut router = router_lock.write().await;
                 let next = acquire_next_target(
@@ -7068,17 +7141,23 @@ impl SipStack {
                     old_lease.admission,
                     old_lease.tls_only,
                 )?;
-                let endpoint = TrunkEndpoint::of(&router, &next.0.group_id, &next.0.trunk_id);
+                let endpoint =
+                    TrunkEndpoint::of(&router, &next.lease.group_id, &next.lease.trunk_id);
                 (next, endpoint)
             };
             // DNS (if any) runs outside the router lock.
-            if let Some((endpoint, dest)) = endpoint.and_then(|e| e.resolve().map(|d| (e, d))) {
-                break (next.0, dest, endpoint);
+            let resolved = match endpoint {
+                Some(e) if addrs.emergency => e.resolve_in_time().await.map(|d| (e, d)),
+                Some(e) => e.resolve().map(|d| (e, d)),
+                None => None,
+            };
+            if let Some((endpoint, dest)) = resolved {
+                break (next.lease, next.target, dest, endpoint);
             }
-            warn!(trunk_id = %next.0.trunk_id, trunk_uri = %next.1, "Could not resolve failover trunk URI");
+            warn!(trunk_id = %next.lease.trunk_id, trunk_uri = %next.uri, "Could not resolve failover trunk URI");
             router_lock.write().await.release_trunk(
-                &next.0.group_id,
-                &next.0.trunk_id,
+                &next.lease.group_id,
+                &next.lease.trunk_id,
                 TrunkOutcome::Failed,
             );
         };
@@ -7092,17 +7171,21 @@ impl SipStack {
         // The wire format follows the *next* trunk, not the template's:
         // Request-URI scheme/host/port/transport, Via transport and sent-by
         // port, Contact scheme (RFC 3261 §18.1.1, §19.1.1, §26.2; RFC 3263
-        // §4.1). The user part (translated number) is kept.
+        // §4.1). The user part (translated number) is kept, unless the
+        // target belongs to another route with a number form of its own.
         //
         // NIST 800-53 Rev5: SC-8 — a sips/TLS trunk is reached only over TLS.
         let new_flow = endpoint.flow.clone();
         let sent_by_port = self.signaling_port(new_flow.transport);
-        request.uri = leg_request_uri(
-            template.uri.user.as_deref(),
-            &endpoint.host,
-            endpoint.port,
-            &new_flow,
-        );
+        let user = target.user.as_deref().or(template.uri.user.as_deref());
+        request.uri = leg_request_uri(user, &endpoint.host, endpoint.port, &new_flow);
+        if let Some(user) = target.user.as_deref()
+            && template.uri.user.as_deref() != Some(user)
+            && let Some(to) = request.headers.get_value(&HeaderName::To)
+            && let Some(to) = emergency_failover::to_with_user(to, user)
+        {
+            request.headers.set(HeaderName::To, to);
+        }
         if let Some(contact) = request.headers.get_value(&HeaderName::Contact) {
             let contact = retarget_contact(contact, &new_flow, sent_by_port);
             request.headers.set(HeaderName::Contact, contact);
@@ -7129,7 +7212,8 @@ impl SipStack {
         let new_template = Arc::new(request.clone());
         // STIR for this trunk on the wire copy only (the template stays
         // pre-STIR): fresh iat, or no Identity/PAI if it does not sign.
-        let stir_signed = match (self.stir.as_ref(), addrs.stir_egress.as_deref()) {
+        let stir_egress = addrs.stir_egress.as_deref().map(|e| target.stir_egress(e));
+        let stir_signed = match (self.stir.as_ref(), stir_egress.as_deref()) {
             (Some(stir), Some(e)) => {
                 stir.apply_egress(&mut request.headers, Some(&lease.trunk_id), e)
             }
@@ -7161,13 +7245,23 @@ impl SipStack {
 
         // Swap the lease in place only if the call is still on the attempt
         // that failed; otherwise (torn down, or another failover won) give
-        // the new slot back.
+        // the new slot back. A trunk given up as silent keeps the call if it
+        // responded in the meantime (a name lookup above can take seconds).
+        let silent = cause == FailoverCause::Silent;
+        let kept = silent && !self.is_invite_unanswered(&addrs.b_leg_branch).await;
+        if target.ignored_block.is_some() {
+            // Reported below, once per call.
+            for later in &mut remaining {
+                later.ignored_block = None;
+            }
+        }
         let swapped = {
             let mut corr = self.call_correlation.write().await;
-            let current = corr
-                .addresses
-                .get(internal_id)
-                .is_some_and(|e| e.b_leg_branch == addrs.b_leg_branch);
+            let current = !kept
+                && corr.addresses.get(internal_id).is_some_and(|e| {
+                    e.b_leg_branch == addrs.b_leg_branch
+                        && !(silent && (e.b_leg_answered || e.b_leg_answer_claimed))
+                });
             if current {
                 corr.b_leg.remove(&addrs.b_leg_sip_call_id);
                 corr.b_leg.insert(new_call_id.clone(), internal_id.clone());
@@ -7193,6 +7287,9 @@ impl SipStack {
                     entry
                         .cdr
                         .record_failover(cause.cdr_outcome(), &lease.trunk_id, &new_call_id);
+                    if let Some(user) = target.user.as_deref() {
+                        entry.cdr.record_route(&lease.group_id, user);
+                    }
                     entry.trunk_lease.replace(lease.clone())
                 })
             } else {
@@ -7216,7 +7313,14 @@ impl SipStack {
         };
         {
             let mut router = router_lock.write().await;
-            router.release_trunk(&failed.group_id, &failed.trunk_id, TrunkOutcome::Failed);
+            // A silent trunk may only be slow: it has failed when Timer B
+            // fires (`count_dead_trunks`).
+            let outcome = if silent {
+                TrunkOutcome::Abandoned
+            } else {
+                TrunkOutcome::Failed
+            };
+            router.release_trunk(&failed.group_id, &failed.trunk_id, outcome);
             if let FailoverCause::Status(503, retry_after) = cause {
                 router.cooldown_trunk(&failed.group_id, &failed.trunk_id, retry_after);
             }
@@ -7229,6 +7333,7 @@ impl SipStack {
             transport = new_flow.name(),
             "Trunk failover: retrying INVITE on next trunk"
         );
+        self.report_ignored_block(&target);
         // NIST 800-53 Rev5: AU-2, CP-8 — no lock is held here; the audit
         // hand-off is a non-blocking queue push.
         audit(uc_audit::AuditEvent::TrunkFailover(
@@ -9181,6 +9286,10 @@ impl SipStack {
                         if status_code < 200
                             && let Some(cancel) = st.pending_cancel.take()
                         {
+                            if st.given_up.is_some() {
+                                let mut released = lock_leaf(&self.released_invites);
+                                released.renew(sip_call_id, Instant::now());
+                            }
                             return ControlFlow::Break(ProcessResult::Forward {
                                 message: cancel,
                                 destination: st.destination,
@@ -9413,7 +9522,10 @@ impl SipStack {
         {
             addrs.dialog_to_tag = Some(tag.clone());
             let mut corr = self.call_correlation.write().await;
-            if let Some(entry) = corr.addresses.get_mut(&internal_id) {
+            // Not onto the next attempt, if the call failed over meanwhile.
+            if let Some(entry) = corr.addresses.get_mut(&internal_id)
+                && entry.b_leg_branch == addrs.b_leg_branch
+            {
                 entry.dialog_to_tag = Some(tag);
             }
         }
@@ -9599,7 +9711,9 @@ impl SipStack {
                 .any(|h| h.name.as_str().eq_ignore_ascii_case("RSeq"))
         {
             let mut corr = self.call_correlation.write().await;
-            if let Some(a) = corr.addresses.get_mut(internal_id) {
+            if let Some(a) = corr.addresses.get_mut(internal_id)
+                && a.b_leg_branch == addrs.b_leg_branch
+            {
                 a.early_media_committed = true;
             }
         }
@@ -9741,11 +9855,13 @@ impl SipStack {
         // under the correlation write lock. A call the CANCEL already
         // claimed gets the released-INVITE treatment (ACK and BYE toward
         // the callee), never a 200 toward the caller after its 487
-        // (RFC 3261 §9.2, §13.2.2.4; NIST 800-53 Rev5: SC-23).
+        // (RFC 3261 §9.2, §13.2.2.4; NIST 800-53 Rev5: SC-23). So does the
+        // answer to an attempt that the call has left meanwhile.
         let taken = {
             let mut corr = self.call_correlation.write().await;
             corr.addresses
                 .get_mut(internal_id)
+                .filter(|a| a.b_leg_branch == addrs.b_leg_branch)
                 .map(|a| !std::mem::replace(&mut a.b_leg_answer_claimed, true))
         };
         match taken {
@@ -11394,6 +11510,10 @@ impl SipStack {
         let mut recording = if self.recording.is_some() {
             let ingress_group = inbound_trunk.as_ref().map(|(g, _)| g.clone());
             let egress_zone = self.egress_media_zone(receiving_zone, b_leg_external);
+            let failover_groups: Vec<&str> = failover_targets
+                .iter()
+                .map(|t| t.group_id.as_str())
+                .collect();
             let may_terminate = self.dtls_fingerprint_source.is_some()
                 && offer_body.is_some_and(|body| {
                     crate::sdp_dtls::parse_peer_dtls(&String::from_utf8_lossy(body)).is_some()
@@ -11405,7 +11525,7 @@ impl SipStack {
                     egress_trunk_group: trunk_lease.as_ref().map(|l| l.group_id.as_str()),
                     ingress_zone: receiving_zone,
                     egress_zone: egress_zone.as_deref(),
-                    failover_targets: &failover_targets,
+                    failover_groups: &failover_groups,
                 },
                 emergency,
                 offer_body,
@@ -11808,7 +11928,7 @@ impl SipStack {
             let may_sign = trunk_lease
                 .as_ref()
                 .is_some_and(|l| stir.signs(&l.trunk_id))
-                || failover_targets.iter().any(|(_, t)| stir.signs(t));
+                || failover_targets.iter().any(|t| stir.signs(&t.trunk_id));
             let binding = if may_sign && source_trunk.is_none() && self.register_auth_enabled() {
                 self.stir_endpoint_binding(source, transport, conn, &from_uri)
                     .await
@@ -15037,7 +15157,7 @@ fn resolve_reply(result: &mut ProcessResult, inbound: AddrTransport) {
 /// resolved address, and the flow (protocol, TLS server name).
 ///
 /// ## NIST 800-53 Rev5: SC-8, SC-23; RFC 3263 §4.1
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TrunkEndpoint {
     host: Arc<str>,
     port: u16,
@@ -15402,6 +15522,8 @@ pub mod tests {
     // Trunk routing policy: blocks, default CSS, emergency order, the number
     // sent to a trunk, REGISTER for emergency numbers.
     pub mod route_policy;
+    // Emergency calls: later routing stages as failover, short wait.
+    mod emergency_failover;
 
     /// For server tests: a stack with trunks t1 (127.0.0.2:5061) and t2
     /// (127.0.0.3:5061), both TLS, and a placed call's primary B-leg INVITE

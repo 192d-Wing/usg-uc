@@ -196,7 +196,7 @@ impl RecordingSettings {
             || [t.ingress_trunk_group, t.egress_trunk_group]
                 .into_iter()
                 .flatten()
-                .chain(t.failover_targets.iter().map(|(group, _)| group.as_str()))
+                .chain(t.failover_groups.iter().copied())
                 .any(|g| self.trunk_groups.iter().any(|x| x == g))
             || [t.ingress_zone, t.egress_zone]
                 .into_iter()
@@ -263,8 +263,8 @@ pub struct Trigger<'a> {
     /// Zone the callee is reached through (the same for every trunk of
     /// the route).
     pub egress_zone: Option<&'a str>,
-    /// `(trunk group, trunk)` of each failover target of the route.
-    pub failover_targets: &'a [(String, String)],
+    /// Trunk group of each failover target of the route.
+    pub failover_groups: &'a [&'a str],
 }
 
 /// One held `recording.max_sessions` slot; released on drop, so every path
@@ -1561,7 +1561,7 @@ mod tests {
             egress_trunk_group: etg,
             ingress_zone: iz,
             egress_zone: ez,
-            failover_targets: &[],
+            failover_groups: &[],
         };
         assert!(s.matches(&t(Some("carrier"), None, None, None)));
         assert!(s.matches(&t(None, Some("carrier"), None, None)));
@@ -1577,19 +1577,16 @@ mod tests {
         let mut s = settings(RecordingFailureAction::Reject);
         s.record_all = false;
         s.trunk_groups = vec!["carrier-b".to_string()];
-        let pair = |g: &str, t: &str| (g.to_string(), t.to_string());
-        let on_b = [pair("carrier-a", "a2"), pair("carrier-b", "b1")];
-        let on_a = [pair("carrier-a", "a2")];
-        let t = |failover_targets| Trigger {
+        let on_b = ["carrier-a", "carrier-b"];
+        let on_a = ["carrier-a"];
+        let t = |failover_groups| Trigger {
             egress_trunk_group: Some("carrier-a"),
-            failover_targets,
+            failover_groups,
             ..Trigger::default()
         };
         assert!(s.matches(&t(&on_b)), "second failover target is listed");
         assert!(!s.matches(&t(&on_a)));
         assert!(!s.matches(&t(&[])));
-        // The trunk id is not a group name.
-        assert!(!s.matches(&t(&[pair("carrier-a", "carrier-b")])));
     }
 
     // AU-5 / 47 CFR 9.16: emergency calls are never torn down.
