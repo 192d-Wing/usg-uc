@@ -729,6 +729,7 @@ impl TlsTransport {
                 .map_err(|e| TransportError::ConnectFailed {
                     address: dest,
                     reason: e.to_string(),
+                    local_fault: crate::is_local_fault(&e),
                 })?;
         let _ = tcp_stream.set_nodelay(true);
 

@@ -243,7 +243,7 @@
       ansible.builtin.debug:
         msg: >-
           {% for h in health_status.json.trunk_health %}
-          {{ h.trunk_id }}: {{ 'UP' if h.reachable else 'DOWN' }}
+          {{ h.trunk_id }}: {{ 'UP' if h.reachable else ('DOWN' if h.total_pings else 'UNKNOWN') }}
           ({{ h.uptime_pct | round(1) }}% uptime)
           {% endfor %}
       when: health_status.json.trunk_health | length > 0

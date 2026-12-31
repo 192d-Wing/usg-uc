@@ -129,6 +129,7 @@ impl TcpTransport {
                 .map_err(|e| TransportError::ConnectFailed {
                     address: dest,
                     reason: e.to_string(),
+                    local_fault: crate::is_local_fault(&e),
                 })?;
         // SIP requests are small and latency-sensitive (RFC 3261 §18.3).
         let _ = stream.set_nodelay(true);

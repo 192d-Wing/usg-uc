@@ -102,8 +102,8 @@ pub use sync_window::{SavedTable, SyncWindow};
 // Inbound trunk identity by (canonical source IP, arrival transport): pure.
 mod trunk_source;
 pub use trunk_source::TrunkSourceKey;
-pub use trunk_source::config_trunk_key;
 use trunk_source::{InboundTrunk, InboundTrunkMap};
+pub use trunk_source::{config_trunk_key, trunk_protocol_from_config};
 
 /// SIP stack for processing SIP messages.
 pub struct SipStack {

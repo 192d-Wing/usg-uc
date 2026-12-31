@@ -32,7 +32,14 @@
 //!   and REGISTER (default `sbc-trunk-agent`)
 //! - `SBC_TRUNK_POLL_SECS` — Postgres config re-poll interval (default 30)
 //! - `SBC_PUBLISH_INTERVAL_SECS` — status push interval (default 10)
-//! - `SBC_TRUNK_BIND_IP` — local IP to bind SIP sockets to (optional)
+//! - `SBC_TRUNK_BIND_IP` — local IP that REGISTER and UDP OPTIONS leave
+//!   from (optional)
+//! - `SBC_TRUNK_TLS_CA_FILE` — PEM trust anchors of TLS trunks, the file the
+//!   daemon has as `security.trunk_tls_ca_path` (optional; without it TLS
+//!   trunks are not pinged and their health stays unknown). An unreadable
+//!   file stops the agent.
+//! - `SBC_TRUNK_TLS_MIN_VERSION` — `1.3` (default) or `1.2`, as the daemon's
+//!   `security.min_tls_version`
 //! - `SBC_SIP_CONTACT_IP` — IP written into REGISTER Contact headers.
 //!   This must be the DAEMON's externally reachable SIP address (port
 //!   5060), not this pod's: carriers route inbound INVITEs to the
@@ -61,7 +68,11 @@ use sbc_grpc_api::health::{HealthCheckRequest, HealthCheckResponse};
 use sbc_grpc_api::sbc::trunk_status_publish_service_client::TrunkStatusPublishServiceClient;
 use sbc_grpc_api::sbc::{PublishTrunkStatusRequest, TrunkHealthInfo, TrunkRegistrationInfo};
 
+use sbc_config_store::trunk_policy::{
+    TrunkTransport, trunk_port, trunk_tls_client_cert, trunk_tls_server_name, trunk_transport,
+};
 use sbc_trunk_services::monitor::{MonitoredTrunk, TrunkMonitor};
+use sbc_trunk_services::ping::PingTransport;
 use sbc_trunk_services::registrar::{TrunkRegConfig, TrunkRegistrar};
 
 /// Client mTLS material for the daemon gRPC channel (PEM file paths).
@@ -144,6 +155,36 @@ async fn daemon_endpoint(url: &str, tls: Option<&GrpcClientTls>) -> Result<Endpo
         .map_err(|e| format!("daemon gRPC TLS: {e}"))
 }
 
+/// TLS client configuration for the OPTIONS pings of TLS trunks: the CNSA
+/// provider of `uc_transport`, the trust anchors in `ca` and no client
+/// certificate. `None` without trust anchors: TLS trunks are then not pinged,
+/// never pinged in cleartext or unverified.
+///
+/// ## NIST 800-53 Rev5: SC-8, SC-13, SC-23, CM-6
+// POAM: POA&M-401 the agent has no CRL setting, so it does not notice that a
+// trunk certificate is revoked; the daemon's calls to the trunk do.
+fn trunk_tls_client(
+    ca: Option<&str>,
+    min_version: Option<&str>,
+) -> Result<Option<Arc<rustls::ClientConfig>>, String> {
+    use uc_transport::tls::{MinTlsVersion, TlsClientOptions, load_root_store};
+    let min_version = min_version.filter(|v| !v.is_empty()).unwrap_or("1.3");
+    let min_version = MinTlsVersion::parse(min_version)
+        .ok_or_else(|| format!("SBC_TRUNK_TLS_MIN_VERSION invalid: {min_version:?}"))?;
+    let Some(ca) = ca.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let roots = load_root_store(std::path::Path::new(ca))
+        .map_err(|e| format!("SBC_TRUNK_TLS_CA_FILE: {e}"))?;
+    uc_transport::tls::create_client_config_with(TlsClientOptions {
+        roots,
+        min_version,
+        client_auth: None,
+    })
+    .map(|client| Some(Arc::new(client)))
+    .map_err(|e| format!("trunk TLS client: {e}"))
+}
+
 /// Agent configuration, parsed from env at startup.
 #[derive(Debug, Clone)]
 struct Config {
@@ -156,6 +197,7 @@ struct Config {
     publish_interval: Duration,
     bind_ip: Option<IpAddr>,
     contact_ip: Option<IpAddr>,
+    trunk_tls: Option<Arc<rustls::ClientConfig>>,
     agent_id: String,
 }
 
@@ -191,20 +233,12 @@ impl Config {
                 .unwrap_or(10)
                 .max(1),
         );
-        let bind_ip = match std::env::var("SBC_TRUNK_BIND_IP") {
-            Ok(v) => Some(
-                v.parse::<IpAddr>()
-                    .map_err(|e| format!("SBC_TRUNK_BIND_IP invalid: {e}"))?,
-            ),
-            Err(_) => None,
-        };
-        let contact_ip = match std::env::var("SBC_SIP_CONTACT_IP") {
-            Ok(v) => Some(
-                v.parse::<IpAddr>()
-                    .map_err(|e| format!("SBC_SIP_CONTACT_IP invalid: {e}"))?,
-            ),
-            Err(_) => None,
-        };
+        let bind_ip = ip_from_env("SBC_TRUNK_BIND_IP")?;
+        let contact_ip = ip_from_env("SBC_SIP_CONTACT_IP")?;
+        let trunk_tls = trunk_tls_client(
+            std::env::var("SBC_TRUNK_TLS_CA_FILE").ok().as_deref(),
+            std::env::var("SBC_TRUNK_TLS_MIN_VERSION").ok().as_deref(),
+        )?;
         let agent_id = std::env::var("HOSTNAME").unwrap_or_else(|_| instance_name.clone());
 
         Ok(Self {
@@ -217,9 +251,18 @@ impl Config {
             publish_interval,
             bind_ip,
             contact_ip,
+            trunk_tls,
             agent_id,
         })
     }
+}
+
+/// The IP address in the environment variable `name`, if it is set.
+fn ip_from_env(name: &str) -> Result<Option<IpAddr>, String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.parse().map_err(|e| format!("{name} invalid: {e}")))
+        .transpose()
 }
 
 /// Reconciles desired trunk configuration (from Postgres) against the
@@ -271,6 +314,44 @@ async fn reconcile_trunks(
     }
 }
 
+/// What the monitor needs to ping `trunk` the way the daemon calls it.
+/// `None` for an unknown protocol or a port outside `1..=65535`: the daemon
+/// does not route to such a trunk either.
+///
+/// ## NIST 800-53 Rev5: SC-8, SC-23, SI-10
+fn monitored_trunk(
+    config: &Config,
+    trunk_id: &str,
+    host: &str,
+    trunk: &serde_json::Value,
+) -> Option<MonitoredTrunk> {
+    let transport = trunk_transport(trunk).ok()?;
+    let port = trunk_port(trunk, transport).ok()?;
+    let ping = match transport {
+        TrunkTransport::Udp => PingTransport::Udp,
+        TrunkTransport::Tcp => PingTransport::Tcp,
+        TrunkTransport::Tls => {
+            // The agent holds no client certificate to show to the trunk.
+            let client = config.trunk_tls.clone();
+            let client = client.filter(|_| !trunk_tls_client_cert(trunk, transport));
+            let name = trunk_tls_server_name(trunk, transport).unwrap_or(host);
+            PingTransport::tls(name, client, None)
+        }
+    };
+    let interval = trunk
+        .get("options_ping_interval")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(30, |secs| u32::try_from(secs).unwrap_or(u32::MAX));
+    Some(MonitoredTrunk {
+        trunk_id: trunk_id.to_string(),
+        host: host.to_string(),
+        port,
+        transport: ping,
+        interval_secs: interval,
+        bind_ip: config.bind_ip,
+    })
+}
+
 /// Starts (or replaces) the OPTIONS monitor and registration loop for one
 /// trunk, mirroring the daemon's `start_trunk_services` field handling.
 /// Unlike the daemon there is no zone registry here: bind and Contact IPs
@@ -299,18 +380,12 @@ async fn start_trunk_services(
         .get("options_ping_enabled")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    if ping_enabled {
-        let interval = trunk
-            .get("options_ping_interval")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(30) as u32;
-        monitor.monitor_trunk(MonitoredTrunk {
-            trunk_id: trunk_id.to_string(),
-            host: host.to_string(),
-            port,
-            interval_secs: interval,
-            bind_ip: config.bind_ip,
-        });
+    let monitored = monitored_trunk(config, trunk_id, host, trunk);
+    if ping_enabled && monitored.is_none() {
+        warn!(trunk_id, "Not monitoring trunk: invalid protocol or port");
+    }
+    if let Some(monitored) = monitored.filter(|_| ping_enabled) {
+        monitor.monitor_trunk(monitored);
         info!(trunk_id, host, "Started OPTIONS health monitor");
     } else {
         // Config may have just turned monitoring off for a known trunk.
@@ -495,6 +570,7 @@ async fn main() -> ExitCode {
         publish_secs = config.publish_interval.as_secs(),
         bind_ip = ?config.bind_ip,
         contact_ip = ?config.contact_ip,
+        trunk_tls = config.trunk_tls.is_some(),
         "Configuration loaded"
     );
     if config.contact_ip.is_none() {
@@ -675,5 +751,82 @@ mod daemon_tls_tests {
         }
         // Without TLS settings the plaintext URL keeps working (loopback daemon).
         assert!(check_daemon_url("http://127.0.0.1:9091", None).is_ok());
+    }
+}
+
+/// How the agent pings the trunks it reads from the database.
+///
+/// ## NIST 800-53 Rev5: SC-8, SC-23
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod trunk_ping_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn config(trunk_tls: Option<Arc<rustls::ClientConfig>>) -> Config {
+        Config {
+            postgres_url: String::new(),
+            daemon_grpc_url: String::new(),
+            daemon_grpc_tls: None,
+            grpc_listen: "127.0.0.1:0".parse().unwrap(),
+            instance_name: "agent".to_string(),
+            poll_interval: Duration::from_secs(30),
+            publish_interval: Duration::from_secs(10),
+            bind_ip: None,
+            contact_ip: None,
+            trunk_tls,
+            agent_id: "agent".to_string(),
+        }
+    }
+
+    fn tls_client() -> Arc<rustls::ClientConfig> {
+        let roots = rustls::RootCertStore::empty();
+        Arc::new(uc_transport::tls::create_client_config(roots).unwrap())
+    }
+
+    fn monitored(config: &Config, trunk: &serde_json::Value) -> Option<MonitoredTrunk> {
+        monitored_trunk(config, "t1", "192.0.2.1", trunk)
+    }
+
+    #[test]
+    fn a_trunk_is_pinged_over_its_own_protocol_and_port() {
+        let with_tls = config(Some(tls_client()));
+        let udp = monitored(&with_tls, &json!({})).unwrap();
+        assert!(matches!(udp.transport, PingTransport::Udp));
+        assert_eq!(udp.port, 5060);
+        let tcp = monitored(&with_tls, &json!({"transport": "tcp", "port": 5070})).unwrap();
+        assert!(matches!(tcp.transport, PingTransport::Tcp));
+        assert_eq!(tcp.port, 5070);
+        let tls = monitored(&with_tls, &json!({"protocol": "tls"})).unwrap();
+        assert!(matches!(tls.transport, PingTransport::Tls(_)));
+        assert_eq!(tls.port, 5061);
+    }
+
+    #[test]
+    fn a_tls_trunk_the_agent_cannot_verify_or_authenticate_to_is_not_pinged() {
+        let tls = json!({"protocol": "tls"});
+        let mutual = json!({"protocol": "tls", "tls_client_cert": true});
+        for (config, trunk) in [(config(None), &tls), (config(Some(tls_client())), &mutual)] {
+            let monitored = monitored(&config, trunk).unwrap();
+            assert!(matches!(
+                monitored.transport,
+                PingTransport::Unavailable { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn an_invalid_protocol_or_port_is_not_monitored() {
+        for bad in [json!({"protocol": "sctp"}), json!({"port": 70_000})] {
+            assert!(monitored(&config(None), &bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn trunk_tls_settings_fail_closed() {
+        assert!(trunk_tls_client(None, None).unwrap().is_none());
+        assert!(trunk_tls_client(Some(""), Some("")).unwrap().is_none());
+        assert!(trunk_tls_client(Some("/nonexistent/ca.pem"), None).is_err());
+        assert!(trunk_tls_client(None, Some("1.1")).is_err());
     }
 }

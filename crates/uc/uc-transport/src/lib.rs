@@ -145,6 +145,24 @@ pub fn is_accept_resource_exhaustion(err: &std::io::Error) -> bool {
     }
 }
 
+/// Returns true when a connect or send failed on this host, before anything
+/// could be learned about the remote: resources exhausted, refused by local
+/// policy, no usable local address, or no network.
+///
+/// ## NIST 800-53 Rev5: SC-5, CP-8 (a local fault is not a remote outage)
+#[must_use]
+pub fn is_local_fault(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    is_accept_resource_exhaustion(err)
+        || matches!(
+            err.kind(),
+            ErrorKind::PermissionDenied
+                | ErrorKind::AddrNotAvailable
+                | ErrorKind::NetworkDown
+                | ErrorKind::NetworkUnreachable
+        )
+}
+
 /// Returns true when an `accept()` error concerns one pending connection.
 ///
 /// For example the peer aborted or reset, a protocol or network error on
@@ -392,7 +410,34 @@ pub trait StreamTransport: Transport {
 /// (`is_accept_resource_exhaustion`, `is_accept_per_connection_error`).
 #[cfg(all(test, unix))]
 mod sr22_accept_classifier_tests {
-    use super::{is_accept_per_connection_error, is_accept_resource_exhaustion};
+    use super::{is_accept_per_connection_error, is_accept_resource_exhaustion, is_local_fault};
+
+    // NIST 800-53 Rev5: SC-5, CP-8
+    #[cfg(unix)]
+    #[test]
+    fn local_faults_are_told_from_remote_ones() {
+        use nix::errno::Errno;
+        let is_local = |e: Errno| is_local_fault(&std::io::Error::from_raw_os_error(e as i32));
+        for e in [
+            Errno::EMFILE,
+            Errno::ENOBUFS,
+            Errno::EPERM,
+            Errno::EACCES,
+            Errno::EADDRNOTAVAIL,
+            Errno::ENETDOWN,
+            Errno::ENETUNREACH,
+        ] {
+            assert!(is_local(e), "{e}");
+        }
+        for e in [
+            Errno::ECONNREFUSED,
+            Errno::ECONNRESET,
+            Errno::EHOSTUNREACH,
+            Errno::ETIMEDOUT,
+        ] {
+            assert!(!is_local(e), "{e}");
+        }
+    }
     use nix::errno::Errno;
     use std::io::Error;
 

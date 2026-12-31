@@ -6,7 +6,8 @@
 //! daemon replica would double-REGISTER to carriers and double-ping
 //! trunks):
 //!
-//! - [`monitor`] — periodic SIP OPTIONS health probing per trunk.
+//! - [`monitor`] — periodic SIP OPTIONS health probing per trunk, over the
+//!   trunk's own transport ([`ping`]).
 //! - [`registrar`] — outbound carrier REGISTER with digest auth and
 //!   re-registration at 80% of the granted expiry.
 //!
@@ -15,4 +16,5 @@
 //! pushed to the daemon via gRPC `TrunkStatusPublishService`).
 
 pub mod monitor;
+pub mod ping;
 pub mod registrar;

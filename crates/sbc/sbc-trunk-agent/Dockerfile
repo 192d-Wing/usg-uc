@@ -88,7 +88,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /tmp/sbc-trunk-agent /usr/local/bin/sbc-trunk-agent
 
-# CAP_NET_BIND_SERVICE: the registrar/monitor bind local UDP :5060 when
+# CAP_NET_BIND_SERVICE: the registrar binds local UDP :5060 when
 # SBC_TRUNK_BIND_IP is set, so the carrier's NAT mapping matches.
 # libcap2-bin is only needed for setcap; it is purged in the same layer.
 RUN chown sbc:sbc /usr/local/bin/sbc-trunk-agent \
