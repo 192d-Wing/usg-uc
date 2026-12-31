@@ -13506,7 +13506,7 @@ impl SipStack {
 
     /// Guard that serialises trunk-group changes: a sync holds it across
     /// its router add, source-map update and peer-set update, and
-    /// [`Self::remove_trunk_group_from_router`] holds it for the whole
+    /// [`Self::remove_trunk_group_guarded`] holds it for the whole
     /// removal. Not reentrant: the methods called under it do not take it.
     ///
     /// ## NIST 800-53 Rev5: AC-4, CM-3
@@ -13514,27 +13514,37 @@ impl SipStack {
         self.trunk_sync.lock().await
     }
 
+    /// [`Self::remove_trunk_group_guarded`] for tests without trunk services.
+    #[cfg(test)]
+    pub async fn remove_trunk_group_from_router(&self, id: &str) {
+        drop(self.remove_trunk_group_guarded(id).await);
+    }
+
     /// Removes a trunk group from the router, together with its inbound
     /// source addresses, dialog peer set and trust-domain membership.
-    /// Takes the trunk-sync guard; each map lock is taken on its own.
-    pub async fn remove_trunk_group_from_router(&self, id: &str) {
-        let _sync = self.trunk_sync_guard().await;
+    /// Returns the trunk-sync guard, so that the caller can stop the services
+    /// of its trunks before another change.
+    ///
+    /// ## NIST 800-53 Rev5: AC-3, CM-3
+    pub async fn remove_trunk_group_guarded(&self, id: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        let sync = self.trunk_sync_guard().await;
         self.sync_window.note(SavedTable::TrunkGroups, id);
         self.drop_trunk_group(id).await;
+        sync
     }
 
     /// Removes a trunk group that a load of the saved configuration did not
     /// find, unless a sync changed it since the read (see [`SyncWindow`]).
-    /// Returns whether it was removed.
+    /// Returns the trunk-sync guard if it was removed.
     ///
     /// ## NIST 800-53 Rev5: AC-3, CM-3
-    pub async fn forget_trunk_group(&self, id: &str) -> bool {
-        let _sync = self.trunk_sync_guard().await;
+    pub async fn forget_trunk_group(&self, id: &str) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let sync = self.trunk_sync_guard().await;
         if self.sync_window.is_noted(SavedTable::TrunkGroups, id) {
-            return false;
+            return None;
         }
         self.drop_trunk_group(id).await;
-        true
+        Some(sync)
     }
 
     /// Takes a trunk group out of every map. The caller holds the trunk-sync

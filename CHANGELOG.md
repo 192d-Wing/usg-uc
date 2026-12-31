@@ -173,6 +173,12 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
 
 ### Fixed
 
+- **SBC:** a trunk group created, edited or deleted through the API now also
+  changes the OPTIONS pings and carrier registration of its trunks. Before,
+  only call routing followed: the pings and registration kept the old settings
+  until a restart, also for a deleted trunk. An edit elsewhere in the group no
+  longer puts a trunk that is down back into use, with `sbc-trunk-agent` too.
+  An edited trunk is used until its first ping has a result.
 - **SBC:** the OPTIONS health monitor no longer marks working trunks down.
   - Trunks are pinged over their own `protocol` (UDP, TCP or TLS) and on IPv6.
     Before, every ping was UDP over IPv4, so a `tcp`, `tls` or IPv6 trunk with

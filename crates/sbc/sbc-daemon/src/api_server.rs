@@ -358,6 +358,8 @@ pub struct AppState {
     /// Served by `TrunkHealthService` reads when `trunk_monitor` /
     /// `trunk_registrar` are `None`.
     pub remote_trunk_status: Arc<tokio::sync::RwLock<RemoteTrunkStatus>>,
+    /// Which trunks have services, and from what configuration.
+    pub trunk_services: crate::trunk_services::TrunkServices,
     /// Zone registry for resolving zone IPs (signaling, media, external).
     pub zone_registry: Option<Arc<crate::zone::ResolvedZoneRegistry>>,
     /// In-memory store for management objects (phones, directory numbers, etc.).
@@ -1081,6 +1083,7 @@ impl AppState {
             trunk_monitor: None,
             trunk_registrar: None,
             remote_trunk_status: Arc::new(tokio::sync::RwLock::new(RemoteTrunkStatus::default())),
+            trunk_services: crate::trunk_services::TrunkServices::default(),
             zone_registry: None,
             tls_acceptor: None,
             #[cfg(feature = "cluster")]
@@ -1667,10 +1670,8 @@ async fn get_dial_plan_entries(
 
 /// Start OPTIONS monitoring and/or SIP registration for a trunk if enabled.
 ///
-/// Still public — called by `runtime.rs` startup replay and (indirectly)
-/// by the gRPC TrunkSyncService when sbc-api notifies the daemon of a
-/// trunk change. The REST handler that used to wrap this got moved to
-/// sbc-api / removed in PR8.
+/// Called by [`crate::trunk_services::refresh`] only, for every trunk group
+/// that is synced or loaded; it has stopped the earlier services of the trunk.
 pub fn start_trunk_services(state: &Arc<AppState>, trunk: &serde_json::Value) {
     use sbc_config_store::trunk_policy::{
         trunk_tls_client_cert, trunk_tls_server_name, trunk_transport,
@@ -1788,22 +1789,6 @@ pub fn start_trunk_services(state: &Arc<AppState>, trunk: &serde_json::Value) {
                 allow_md5_digest,
             });
             tracing::info!(trunk_id, "Started SIP registration via API");
-        }
-    }
-}
-
-/// Stops what [`start_trunk_services`] started for the trunks of `group`.
-pub async fn stop_trunk_services(state: &AppState, group: &serde_json::Value) {
-    let trunks = group.get("trunks").and_then(serde_json::Value::as_array);
-    for trunk in trunks.into_iter().flatten() {
-        let Some(id) = trunk.get("id").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        if let Some(ref monitor) = state.trunk_monitor {
-            monitor.stop_trunk(id).await;
-        }
-        if let Some(ref registrar) = state.trunk_registrar {
-            registrar.stop_trunk(id).await;
         }
     }
 }
@@ -2206,6 +2191,7 @@ where
         .map(crate::sip_stack::TrunkSourceKey::ip)
         .collect();
     sip_stack.index_trunk_group_ips(id, ips).await;
+    crate::trunk_services::refresh(state, sip_stack, id, group_json).await;
     drop(sync);
 
     tracing::info!(trunk_group = id, css = ?css_id, "Synced trunk group to SIP stack router");

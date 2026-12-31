@@ -968,6 +968,7 @@ impl Runtime {
             spawn_trunk_health_feed(&monitor, stack, signal.clone());
             start_config_trunk_monitors(
                 &monitor,
+                &app_state.trunk_services,
                 &config_trunk_groups,
                 zone_registry.as_deref(),
                 server.flows(),
@@ -1396,6 +1397,7 @@ fn audit_sink_options(l: &sbc_config::schema::LoggingConfig) -> uc_audit::sink::
 /// ## NIST 800-53 Rev5: SC-8, SI-4
 fn start_config_trunk_monitors(
     monitor: &crate::trunk_monitor::TrunkMonitor,
+    services: &crate::trunk_services::TrunkServices,
     groups: &[sbc_config::TrunkGroupConfig],
     zones: Option<&crate::zone::ResolvedZoneRegistry>,
     flows: &crate::flows::FlowTable,
@@ -1423,6 +1425,7 @@ fn start_config_trunk_monitors(
                 interval_secs: trunk.options_ping_interval_secs,
                 bind_ip,
             });
+            services.track_config_file_trunk(&group.id, &trunk.id);
             info!(trunk_id = %trunk.id, group = %group.id, "Started OPTIONS health monitor from config");
         }
     }
@@ -1434,54 +1437,67 @@ fn start_config_trunk_monitors(
 /// the full health snapshot.
 ///
 /// ## NIST 800-53 Rev5: SC-5, CP-8 (Telecommunications Services)
-fn spawn_trunk_health_feed(
-    monitor: &crate::trunk_monitor::TrunkMonitor,
+pub fn spawn_trunk_health_feed(
+    monitor: &Arc<crate::trunk_monitor::TrunkMonitor>,
     stack: Arc<crate::sip_stack::SipStack>,
     signal: ShutdownSignal,
 ) {
     let mut rx = monitor.subscribe();
-    let health = monitor.health();
+    let monitor = Arc::clone(monitor);
     tokio::spawn(async move {
-        let resync = |health: Arc<
-            tokio::sync::RwLock<
-                std::collections::HashMap<String, crate::trunk_monitor::TrunkHealthStatus>,
-            >,
-        >,
-                      stack: Arc<crate::sip_stack::SipStack>| async move {
-            let snapshot: Vec<(String, bool)> = health
-                .read()
-                .await
-                .values()
-                .filter(|h| h.total_pings > 0)
-                .map(|h| (h.trunk_id.clone(), h.reachable))
-                .collect();
-            for (trunk_id, reachable) in snapshot {
-                stack.set_trunk_reachable(&trunk_id, reachable).await;
-            }
-        };
-        resync(Arc::clone(&health), Arc::clone(&stack)).await;
+        resync_trunk_health(&monitor, &stack).await;
         loop {
             tokio::select! {
                 () = signal.wait_for_shutdown() => break,
                 event = rx.recv() => match event {
-                    Ok(ev) => {
-                        stack
-                            .apply_trunk_reachability_change(
-                                &ev.trunk_id,
-                                ev.reachable,
-                                uc_audit::event::ReachabilitySource::Options,
-                            )
-                            .await;
-                    }
+                    Ok(event) => apply_trunk_health_event(&monitor, &stack, &event).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                         warn!(missed, "Trunk health feed lagged; resyncing from snapshot");
-                        resync(Arc::clone(&health), Arc::clone(&stack)).await;
+                        resync_trunk_health(&monitor, &stack).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
             }
         }
     });
+}
+
+/// Applies the reachability of every trunk with a ping result.
+async fn resync_trunk_health(
+    monitor: &crate::trunk_monitor::TrunkMonitor,
+    stack: &crate::sip_stack::SipStack,
+) {
+    // No trunk group changes between reading and applying.
+    let _sync = stack.trunk_sync_guard().await;
+    let results = monitor.get_all_status().await;
+    for status in results.iter().filter(|status| status.total_pings > 0) {
+        stack
+            .set_trunk_reachable(&status.trunk_id, status.reachable)
+            .await;
+    }
+}
+
+/// Applies one transition, unless it is out of date: the trunk was edited or
+/// removed after the ping, or another transition follows in the channel.
+///
+/// ## NIST 800-53 Rev5: CP-8, AU-2
+async fn apply_trunk_health_event(
+    monitor: &crate::trunk_monitor::TrunkMonitor,
+    stack: &crate::sip_stack::SipStack,
+    event: &crate::trunk_monitor::TrunkReachability,
+) {
+    let _sync = stack.trunk_sync_guard().await;
+    let status = monitor.get_status(&event.trunk_id).await;
+    if status.is_none_or(|status| status.known_down() == event.reachable) {
+        return;
+    }
+    stack
+        .apply_trunk_reachability_change(
+            &event.trunk_id,
+            event.reachable,
+            uc_audit::event::ReachabilitySource::Options,
+        )
+        .await;
 }
 
 /// Maps the `ClusterManager::new` result to the runtime's cluster handle.
@@ -1518,6 +1534,28 @@ fn resolve_cluster_init<T>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    /// A result that the monitor no longer stands by, here of a trunk that
+    /// was stopped after its ping, does not change trunk selection.
+    #[tokio::test]
+    async fn an_out_of_date_health_event_is_not_applied() {
+        let f = crate::routing_policy::tests::fixture(true);
+        let group = serde_json::json!({"id": "g", "trunks": [
+            {"id": "t", "host": "127.0.0.1", "port": 5060, "protocol": "udp"},
+        ]});
+        crate::api_server::sync_trunk_group_to_router(&f.state, &group)
+            .await
+            .unwrap();
+        let monitor = crate::trunk_monitor::TrunkMonitor::new("sbc.test");
+        let event = crate::trunk_monitor::TrunkReachability {
+            trunk_id: "t".to_string(),
+            reachable: false,
+        };
+        super::apply_trunk_health_event(&monitor, f.stack(), &event).await;
+        let router = f.stack().router().unwrap().read().await;
+        let trunk = router.get_trunk_group("g").unwrap().get_trunk("t").unwrap();
+        assert_eq!(trunk.state(), uc_routing::TrunkState::Available);
+    }
+
     /// SR-42 round 1 (NIST-006): a reload that changes the audit sink keys
     /// reports them as restart-only instead of claiming they applied.
     /// NIST 800-53 Rev5: CM-6
