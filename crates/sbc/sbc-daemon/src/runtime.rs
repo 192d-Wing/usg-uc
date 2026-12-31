@@ -940,8 +940,7 @@ impl Runtime {
             app_state.trunk_monitor = Some(trunk_monitor);
             info!("Trunk health monitor initialized");
 
-            let trunk_registrar =
-                Arc::new(crate::trunk_registrar::TrunkRegistrar::new(&instance_name));
+            let trunk_registrar = Arc::new(server.trunk_registrar(&instance_name).await);
             app_state.trunk_registrar = Some(trunk_registrar);
             info!("Trunk registrar initialized");
         }

@@ -2,21 +2,27 @@
 //!
 //! Registers the SBC as a subscriber to SIP trunks/carriers
 //! using digest authentication. Maintains registrations with
-//! periodic re-REGISTER.
+//! periodic re-REGISTER. A REGISTER leaves from the port the SBC takes calls
+//! on, without a second socket on that port (`register_socket`).
 
-use bytes::Bytes;
+use crate::ping::bare_host;
+use crate::register_socket::{RegisterSockets, Route, SIP_PORT};
 use proto_sip::builder::{RequestBuilder, generate_branch, generate_call_id};
+use proto_sip::header_params::ViaHeader;
 use proto_sip::uri::SipUri;
 use proto_sip::{
-    AlgorithmHasher, DigestChallenge, Header, HeaderName, SipMessage, SipResponse,
+    AlgorithmHasher, DigestChallenge, Header, HeaderName, SipRequest, SipResponse,
     create_credentials, resolve_allow_md5, select_challenges_per_realm_from_headers,
 };
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
 use tracing::{info, trace, warn};
+use uc_transport::udp::UdpTransport;
+
+pub use crate::register_socket::RegisterResponses;
 
 /// Registration state for a trunk.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -60,7 +66,8 @@ pub struct TrunkRegConfig {
     pub domain: String,
     /// Requested registration expiry in seconds.
     pub expires: u32,
-    /// Zone signaling IP to bind from (if zones configured).
+    /// Zone signaling IP (if zones configured): selects the SIP listener the
+    /// REGISTER leaves from or, without listeners, the address to bind to.
     pub bind_ip: Option<std::net::IpAddr>,
     /// External IP for Contact header (if behind NAT).
     pub external_ip: Option<std::net::IpAddr>,
@@ -96,18 +103,42 @@ pub struct TrunkRegistrar {
     /// and so loops stop on trunk deletion and daemon shutdown.
     tasks: std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     local_domain: String,
+    sockets: Arc<RegisterSockets>,
 }
 
 impl TrunkRegistrar {
-    /// Creates a new trunk registrar. `local_domain` seeds Call-ID
-    /// generation for outgoing REGISTERs.
+    /// Creates a new trunk registrar for a process without a SIP listener.
+    /// `local_domain` seeds Call-ID generation for outgoing REGISTERs.
+    ///
+    /// REGISTER leaves from UDP port 5060 of the trunk's `bind_ip`, or from
+    /// any port without one. The registrar keeps that port to itself: while
+    /// another socket has it, registration fails and is tried again.
     #[must_use]
     pub fn new(local_domain: &str) -> Self {
         Self {
             statuses: Arc::new(RwLock::new(HashMap::new())),
             tasks: std::sync::Mutex::new(HashMap::new()),
             local_domain: local_domain.to_string(),
+            sockets: Arc::new(RegisterSockets::own(SIP_PORT)),
         }
+    }
+
+    /// Sends REGISTER from the SIP listeners of this process, never from a
+    /// socket of its own. Whoever reads `listeners` gives the responses to
+    /// `responses`; nothing is sent before [`RegisterResponses::set_reading`].
+    ///
+    /// ## NIST 800-53 Rev5: SC-5
+    #[must_use]
+    pub fn with_listeners(
+        mut self,
+        listeners: Vec<Arc<UdpTransport>>,
+        responses: Arc<RegisterResponses>,
+    ) -> Self {
+        self.sockets = Arc::new(RegisterSockets::Listeners {
+            sockets: listeners,
+            responses,
+        });
+        self
     }
 
     /// Stops registration for a trunk and removes its status entry.
@@ -139,6 +170,7 @@ impl TrunkRegistrar {
     pub fn register_trunk(&self, config: TrunkRegConfig) {
         let statuses = Arc::clone(&self.statuses);
         let local_domain = self.local_domain.clone();
+        let sockets = Arc::clone(&self.sockets);
         let allow_md5 = config.effective_allow_md5();
         if allow_md5 {
             // NIST 800-53 Rev5: CM-6 — operational log of an explicit MD5
@@ -183,7 +215,7 @@ impl TrunkRegistrar {
 
             let mut backoff_secs: u64 = 5;
             loop {
-                let result = Self::do_register(&config, &local_domain, allow_md5).await;
+                let result = Self::do_register(&config, &sockets, &local_domain, allow_md5).await;
 
                 let succeeded = result.is_ok();
                 let granted = *result.as_ref().unwrap_or(&config.expires);
@@ -246,326 +278,57 @@ impl TrunkRegistrar {
         }
     }
 
-    /// Receives until a datagram arrives from the target's IP containing
-    /// our Call-ID, or the 5s deadline passes. Stray or spoofed datagrams
-    /// on the shared :5060 socket are ignored instead of being parsed as
-    /// the registration response.
-    async fn recv_matching(
-        socket: &UdpSocket,
-        buf: &mut [u8],
-        target: std::net::SocketAddr,
-        call_id: &str,
-        cseq_method: &str,
-    ) -> Result<usize, String> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let remaining = std::time::Instant::now();
-            let remaining = deadline
-                .checked_duration_since(remaining)
-                .ok_or_else(|| "Timeout waiting for response".to_string())?;
-            let (n, from) = tokio::time::timeout(remaining, socket.recv_from(buf))
-                .await
-                .map_err(|_| "Timeout waiting for response".to_string())?
-                .map_err(|e| format!("Recv failed: {e}"))?;
-            if from.ip() != target.ip() {
-                trace!(source = %from, "Ignoring datagram from unexpected source");
-                continue;
-            }
-            let text = String::from_utf8_lossy(&buf[..n]);
-            // Must be a SIP response (not a request).
-            if !text.starts_with("SIP/2.0") {
-                trace!("Ignoring non-SIP-response datagram");
-                continue;
-            }
-            // Must carry our Call-ID.
-            if !text.contains(call_id) {
-                trace!("Ignoring SIP message with foreign Call-ID");
-                continue;
-            }
-            // CSeq method must match the request method.
-            let cseq_ok = text.lines().any(|line| {
-                let line = line.trim();
-                line.strip_prefix("CSeq:")
-                    .is_some_and(|rest| rest.trim().ends_with(cseq_method))
-            });
-            if !cseq_ok {
-                trace!("Ignoring SIP response with non-matching CSeq method");
-                continue;
-            }
-            return Ok(n);
-        }
-    }
-
     /// Performs a single REGISTER transaction with digest auth.
-    // One linear SIP transaction (send, 401 challenge, re-send, parse);
-    // splitting it would scatter the protocol flow.
-    #[allow(clippy::too_many_lines)]
     async fn do_register(
         config: &TrunkRegConfig,
+        sockets: &RegisterSockets,
         local_domain: &str,
         allow_md5: bool,
     ) -> Result<u32, String> {
-        let addr_str = format!("{}:{}", config.host, config.port);
-        // Async DNS — std::net::ToSocketAddrs blocks the tokio worker
-        // thread for up to the resolver timeout (5s per nameserver).
-        let target: std::net::SocketAddr = match addr_str.parse() {
-            Ok(addr) => addr,
-            Err(_) => tokio::net::lookup_host(&addr_str)
-                .await
-                .map_err(|e| format!("Cannot resolve {addr_str}: {e}"))?
-                .next()
-                .ok_or_else(|| format!("DNS resolution failed for {addr_str}"))?,
-        };
-
-        // Bind to zone signaling IP on port 5060 so the NAT mapping matches
-        // what the provider expects for inbound traffic. Uses SO_REUSEADDR
-        // to share the port with the main SIP listener (which binds to 0.0.0.0:5060).
-        let (socket, local_ip, local_port) = if let Some(bind_ip) = config.bind_ip {
-            let bind_addr = std::net::SocketAddr::new(bind_ip, 5060);
-            let sock2 = socket2::Socket::new(
-                socket2::Domain::IPV4,
-                socket2::Type::DGRAM,
-                Some(socket2::Protocol::UDP),
-            )
-            .map_err(|e| format!("Socket create failed: {e}"))?;
-            sock2.set_reuse_address(true).ok();
-            #[cfg(target_os = "linux")]
-            sock2.set_reuse_port(true).ok();
-            sock2
-                .set_nonblocking(true)
-                .map_err(|e| format!("Set nonblocking failed: {e}"))?;
-            sock2
-                .bind(&bind_addr.into())
-                .map_err(|e| format!("Bind to {bind_addr} failed: {e}"))?;
-            let sock = UdpSocket::from_std(sock2.into())
-                .map_err(|e| format!("Convert to tokio socket failed: {e}"))?;
-            (sock, bind_ip.to_string(), 5060u16)
-        } else {
-            let probe = UdpSocket::bind("0.0.0.0:0")
-                .await
-                .map_err(|e| format!("Probe bind failed: {e}"))?;
-            probe
-                .connect(target)
-                .await
-                .map_err(|e| format!("Probe connect failed: {e}"))?;
-            let ip = probe
-                .local_addr()
-                .map_err(|e| e.to_string())?
-                .ip()
-                .to_string();
-            drop(probe);
-            let sock = UdpSocket::bind("0.0.0.0:0")
-                .await
-                .map_err(|e| format!("Bind failed: {e}"))?;
-            let port = sock.local_addr().map_or(0, |a| a.port());
-            (sock, ip, port)
-        };
-        // Use external IP for Contact if behind NAT.
-        // Contact port must be the SIP listener port (5060), not the
-        // registration socket's ephemeral port, so the provider can
-        // route inbound calls (INVITEs) to the SBC's SIP listener.
-        let contact_ip = config
-            .external_ip
-            .map_or_else(|| local_ip.clone(), |ip| ip.to_string());
-        let contact_port: u16 = 5060;
+        let targets = resolve(&config.host, config.port).await?;
+        let route = sockets.route(&targets, config.bind_ip).await?;
         let call_id = generate_call_id(local_domain);
-
-        // Step 1: Send initial REGISTER (no auth)
-        let uri = SipUri::new(&config.host);
-        let request = RequestBuilder::register(uri.clone())
-            .via_auto("UDP", &local_ip, Some(local_port))
-            .from_auto(SipUri::new(&config.host).with_user(&config.username), None)
-            .to_uri(SipUri::new(&config.host).with_user(&config.username), None)
-            .call_id(&call_id)
-            .cseq(1)
-            .max_forwards(70)
-            .contact_uri(SipUri::new(&contact_ip).with_port(contact_port))
-            .build_with_defaults()
-            .map_err(|e| format!("Build REGISTER failed: {e}"))?;
-
-        let msg_bytes = SipMessage::Request(request).to_bytes();
+        let request = build_register(config, &route, &call_id, 1)?;
         info!(
             trunk_id = %config.trunk_id,
-            target = %target,
-            local_ip = %local_ip,
-            contact_ip = %contact_ip,
+            target = %route.target,
+            local = %route.local,
             "Sending initial REGISTER"
         );
-        trace!(
-            trunk_id = %config.trunk_id,
-            "REGISTER message:\n{}",
-            String::from_utf8_lossy(&msg_bytes),
-        );
-        socket
-            .send_to(&msg_bytes, target)
-            .await
-            .map_err(|e| format!("Send failed: {e}"))?;
-
-        // Receive a MATCHING response (same source IP, our Call-ID). The
-        // socket shares port 5060 with the SIP listener, so the first
-        // datagram is not necessarily our response.
-        let mut buf = [0u8; 4096];
-        let n = Self::recv_matching(&socket, &mut buf, target, &call_id, "REGISTER").await?;
-
-        trace!(
-            trunk_id = %config.trunk_id,
-            "Received response:\n{}",
-            String::from_utf8_lossy(&buf[..n]),
-        );
-
-        let resp = SipMessage::parse(&Bytes::copy_from_slice(&buf[..n]))
-            .map_err(|e| format!("Parse response failed: {e}"))?;
-
-        let SipMessage::Response(ref response) = resp else {
-            return Err("Expected response, got request".to_string());
-        };
-
+        let response = route.exchange(request).await?;
         let status_code = response.status.code();
-
-        // If 200 OK, registered without auth
-        if status_code == 200 {
-            return Ok(config.expires);
+        trace!(trunk_id = %config.trunk_id, status_code, "Received response");
+        match status_code {
+            // Registered without authentication.
+            200 => return Ok(config.expires),
+            401 | 407 => {}
+            _ => {
+                return Err(format!(
+                    "Unexpected: {status_code} {}",
+                    response.reason_phrase()
+                ));
+            }
         }
 
-        // If 401/407, extract challenge and retry with credentials
-        if status_code == 401 || status_code == 407 {
-            // RFC 3261 §22.3: one credential per realm (401 and 407).
-            let challenges = match select_trunk_challenges(response, allow_md5) {
-                Ok(chs) => chs,
-                Err(e) => {
-                    // NIST 800-53 Rev5: AU-2 — algorithms only, no nonce/realm.
-                    warn!(
-                        trunk_id = %config.trunk_id,
-                        registrar = %config.host,
-                        status_code,
-                        allow_md5,
-                        error = %e,
-                        "Trunk digest challenge refused"
-                    );
-                    return Err(e);
-                }
-            };
-            let digest_uri = format!("sip:{}", config.host);
-            // POAM: POA&M-277 — no per-trunk expected-realm allow-list: a
-            // password-derived response is issued for every realm the peer
-            // (or an on-path attacker over UDP) names.
-            let mut auth_values = Vec::with_capacity(challenges.len());
-            for challenge in &challenges {
-                if challenge.algorithm.is_md5() {
-                    warn!(
-                        trunk_id = %config.trunk_id,
-                        registrar = %config.host,
-                        algorithm = %challenge.algorithm,
-                        "Answering MD5 digest challenge (legacy, not CNSA; POA&M-255)"
-                    );
-                }
-                // RFC 7616 §3.4.1: hash with the selected challenge's algorithm.
-                let hasher = AlgorithmHasher::for_algorithm(challenge.algorithm);
-                let cnonce = generate_branch();
-                let credentials = create_credentials(
-                    &hasher,
-                    challenge,
-                    &config.username,
-                    &config.password,
-                    "REGISTER",
-                    &digest_uri,
-                    Some(&cnonce),
-                    Some(1),
-                    None,
-                )
-                .map_err(|e| format!("Digest computation failed: {e}"))?;
-                auth_values.push(credentials.to_string());
-            }
-
-            // Build authenticated REGISTER
-            let mut auth_request = RequestBuilder::register(uri)
-                .via_auto("UDP", &local_ip, Some(local_port))
-                .from_auto(SipUri::new(&config.host).with_user(&config.username), None)
-                .to_uri(SipUri::new(&config.host).with_user(&config.username), None)
-                .call_id(&call_id)
-                .cseq(2)
-                .max_forwards(70)
-                .contact_uri(SipUri::new(&contact_ip).with_port(contact_port))
-                .build_with_defaults()
-                .map_err(|e| format!("Build auth REGISTER failed: {e}"))?;
-
-            let header_name = if status_code == 401 {
-                HeaderName::Authorization
-            } else {
-                HeaderName::ProxyAuthorization
-            };
-            for auth_value in &auth_values {
-                auth_request
-                    .headers
-                    .add(Header::new(header_name.clone(), auth_value));
-            }
-
-            // Add Expires header
-            auth_request
-                .headers
-                .set(HeaderName::Expires, config.expires.to_string());
-
-            let auth_bytes = SipMessage::Request(auth_request).to_bytes();
-            // Never log the full authenticated REGISTER: the Authorization
-            // header's digest response is offline-bruteforceable.
-            info!(
-                trunk_id = %config.trunk_id,
-                "Sending authenticated REGISTER"
-            );
-            socket
-                .send_to(&auth_bytes, target)
-                .await
-                .map_err(|e| format!("Send auth REGISTER failed: {e}"))?;
-
-            // Receive final response (matched by source + Call-ID + CSeq)
-            let n2 = Self::recv_matching(&socket, &mut buf, target, &call_id, "REGISTER").await?;
-
-            trace!(
-                trunk_id = %config.trunk_id,
-                "Received auth response:\n{}",
-                String::from_utf8_lossy(&buf[..n2]),
-            );
-
-            let resp2 = SipMessage::parse(&Bytes::copy_from_slice(&buf[..n2]))
-                .map_err(|e| format!("Parse auth response failed: {e}"))?;
-
-            let SipMessage::Response(ref response2) = resp2 else {
-                return Err("Expected response to auth REGISTER".to_string());
-            };
-
-            if response2.status.code() == 200 {
-                // Check Expires header first, then Contact ;expires= parameter
-                let expires = response2
-                    .headers
-                    .get_value(&HeaderName::Expires)
-                    .and_then(|v| v.parse().ok())
-                    .or_else(|| {
-                        response2
-                            .headers
-                            .get_value(&HeaderName::Contact)
-                            .and_then(|c| {
-                                c.split(";expires=")
-                                    .nth(1)
-                                    .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-                                    .and_then(|s| s.parse().ok())
-                            })
-                    })
-                    .unwrap_or(config.expires);
-                Ok(expires)
-            } else {
-                Err(format!(
-                    "Auth rejected: {} {}",
-                    response2.status.code(),
-                    response2.reason_phrase()
-                ))
-            }
-        } else {
-            Err(format!(
-                "Unexpected: {} {}",
-                status_code,
+        let mut request = build_register(config, &route, &call_id, 2)?;
+        for credentials in answer_challenges(config, &response, allow_md5)? {
+            request.headers.add(credentials);
+        }
+        request
+            .headers
+            .set(HeaderName::Expires, config.expires.to_string());
+        // Never log the authenticated REGISTER: the digest response in it is
+        // offline-bruteforceable.
+        info!(trunk_id = %config.trunk_id, "Sending authenticated REGISTER");
+        let response = route.exchange(request).await?;
+        if response.status.code() != 200 {
+            return Err(format!(
+                "Auth rejected: {} {}",
+                response.status.code(),
                 response.reason_phrase()
-            ))
+            ));
         }
+        Ok(granted_expires(&response).unwrap_or(config.expires))
     }
 
     /// Returns registration status for all trunks.
@@ -577,6 +340,135 @@ impl TrunkRegistrar {
     pub async fn get_status(&self, trunk_id: &str) -> Option<TrunkRegistrationStatus> {
         self.statuses.read().await.get(trunk_id).cloned()
     }
+}
+
+/// The addresses of the registrar: the literal, or those of the name.
+async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let host = bare_host(host);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
+    }
+    let found = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("Cannot resolve {host}: {e}"))?;
+    Ok(found.collect())
+}
+
+/// Builds a REGISTER without credentials.
+///
+/// The Contact names the port the SBC takes calls on, at the external
+/// address if there is one, so that the provider can route calls to it.
+///
+/// ## RFC 3261 §10.2; RFC 3581 §3
+fn build_register(
+    config: &TrunkRegConfig,
+    route: &Route,
+    call_id: &str,
+    cseq: u32,
+) -> Result<SipRequest, String> {
+    let uri = SipUri::new(bare_host(&config.host));
+    let aor = uri.clone().with_user(&config.username);
+    let sent_by = match route.local.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    let via = ViaHeader::new("UDP", sent_by)
+        .with_port(route.local.port())
+        .with_branch(generate_branch())
+        .with_rport();
+    let contact_ip = config.external_ip.unwrap_or_else(|| route.local.ip());
+    RequestBuilder::register(uri)
+        .via(&via)
+        .from_auto(aor.clone(), None)
+        .to_uri(aor, None)
+        .call_id(call_id)
+        .cseq(cseq)
+        .max_forwards(70)
+        .contact_uri(SipUri::new(contact_ip.to_string()).with_port(route.contact_port))
+        .build_with_defaults()
+        .map_err(|e| format!("Build REGISTER failed: {e}"))
+}
+
+/// The credentials headers that answer the challenges of a 401/407.
+fn answer_challenges(
+    config: &TrunkRegConfig,
+    response: &SipResponse,
+    allow_md5: bool,
+) -> Result<Vec<Header>, String> {
+    let status_code = response.status.code();
+    // RFC 3261 §22.3: one credential per realm (401 and 407).
+    let challenges = select_trunk_challenges(response, allow_md5).inspect_err(|e| {
+        // NIST 800-53 Rev5: AU-2 — algorithms only, no nonce/realm.
+        warn!(
+            trunk_id = %config.trunk_id,
+            registrar = %config.host,
+            status_code,
+            allow_md5,
+            error = %e,
+            "Trunk digest challenge refused"
+        );
+    })?;
+    let header_name = if status_code == 401 {
+        HeaderName::Authorization
+    } else {
+        HeaderName::ProxyAuthorization
+    };
+    // POAM: POA&M-277 — no per-trunk expected-realm allow-list: a
+    // password-derived response is issued for every realm the peer
+    // (or an on-path attacker over UDP) names.
+    let answers = challenges.iter().map(|challenge| {
+        let value = answer_challenge(config, challenge)?;
+        Ok(Header::new(header_name.clone(), value))
+    });
+    answers.collect()
+}
+
+fn answer_challenge(
+    config: &TrunkRegConfig,
+    challenge: &DigestChallenge,
+) -> Result<String, String> {
+    if challenge.algorithm.is_md5() {
+        warn!(
+            trunk_id = %config.trunk_id,
+            registrar = %config.host,
+            algorithm = %challenge.algorithm,
+            "Answering MD5 digest challenge (legacy, not CNSA; POA&M-255)"
+        );
+    }
+    // RFC 7616 §3.4.1: hash with the selected challenge's algorithm.
+    let hasher = AlgorithmHasher::for_algorithm(challenge.algorithm);
+    create_credentials(
+        &hasher,
+        challenge,
+        &config.username,
+        &config.password,
+        "REGISTER",
+        &SipUri::new(bare_host(&config.host)).to_string(),
+        Some(&generate_branch()),
+        Some(1),
+        None,
+    )
+    .map(|credentials| credentials.to_string())
+    .map_err(|e| format!("Digest computation failed: {e}"))
+}
+
+/// The expiry a 2xx grants: the Expires header, else the `expires` parameter
+/// of the Contact.
+fn granted_expires(response: &SipResponse) -> Option<u32> {
+    let headers = &response.headers;
+    let of_contact = || {
+        let contact = headers.get_value(&HeaderName::Contact)?;
+        let (_, value) = contact.split_once(";expires=")?;
+        value
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    };
+    headers
+        .get_value(&HeaderName::Expires)
+        .and_then(|v| v.parse().ok())
+        .or_else(of_contact)
 }
 
 /// Selects the digest challenges to answer from a 401/407, one per realm.
@@ -624,6 +516,8 @@ fn select_trunk_challenges(
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use proto_sip::SipMessage;
     use std::fmt::Write as _;
 
     fn response(raw: &str) -> SipResponse {

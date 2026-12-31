@@ -17,4 +17,5 @@
 
 pub mod monitor;
 pub mod ping;
+mod register_socket;
 pub mod registrar;

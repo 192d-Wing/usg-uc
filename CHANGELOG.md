@@ -184,6 +184,27 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
     not resolve, a local limit) does not mark a trunk down.
   - A restart of `sbc-trunk-agent` no longer marks trunks down until their
     first ping.
+- **SBC:** the REGISTER of a trunk leaves from the UDP SIP listener itself, not
+  from a second socket on its port.
+  - On Linux the second socket took the SIP datagrams sent to the zone address
+    while it waited for the carrier, up to 5 seconds per attempt.
+  - The source port, and the port in the Via and Contact, is the listener's
+    port. Before, it was always 5060. A registration therefore keeps the NAT
+    mapping of the port that takes the calls open. The source address is the
+    listener's; with a listener on all addresses the system routes it, as for
+    calls.
+  - A trunk registers once the listener is read, after the saved configuration
+    is loaded.
+  - REGISTER works over IPv6 and carries `rport` (RFC 3581). A provisional
+    response (1xx) no longer counts as a failed registration.
+  - A REGISTER of more than 1300 bytes is not sent, as for other SIP over UDP;
+    `sbc-cli trunk registrations` says so.
+- **SBC trunk agent:** all trunks register from one socket on UDP port 5060 of
+  `SBC_TRUNK_BIND_IP`, so they no longer take each other's responses. The agent
+  does not share that port: while another process on the same address has it,
+  registration fails with an error and is tried again. An agent in the network
+  namespace of the daemon needs an address the daemon does not listen on, or no
+  `SBC_TRUNK_BIND_IP`.
 - **SBC trunk agent:** new `SBC_TRUNK_TLS_CA_FILE` and
   `SBC_TRUNK_TLS_MIN_VERSION` for pinging `tls` trunks. The Helm chart mounts
   the CA of `sbcDaemon.trunkTls` in the agent. Without a CA the agent does not

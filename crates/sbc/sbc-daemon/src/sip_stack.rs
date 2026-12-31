@@ -154,6 +154,9 @@ pub struct SipStack {
     trunk_calls_need_auth: bool,
     /// Entries changed by a sync while the saved configuration is loaded.
     sync_window: SyncWindow,
+    /// Where the responses to our own trunk REGISTERs go: they leave from,
+    /// and are answered to, the UDP listener.
+    register_responses: Arc<crate::trunk_registrar::RegisterResponses>,
     /// SIP header manipulator for per-trunk/global header rules.
     header_manipulator: Option<HeaderManipulator>,
     /// Topology hider for Via/Contact/Call-ID anonymization.
@@ -3193,6 +3196,7 @@ impl SipStack {
             route_policy_gaps: std::sync::atomic::AtomicU8::new(0),
             trunk_calls_need_auth: false,
             sync_window: SyncWindow::default(),
+            register_responses: Arc::default(),
             header_manipulator: None,
             topology_hider: None,
             registrations_active: AtomicU64::new(0),
@@ -3285,6 +3289,7 @@ impl SipStack {
             route_policy_gaps: std::sync::atomic::AtomicU8::new(0),
             trunk_calls_need_auth: false,
             sync_window: SyncWindow::default(),
+            register_responses: Arc::default(),
             header_manipulator: None,
             topology_hider: None,
             registrations_active: AtomicU64::new(0),
@@ -9303,6 +9308,13 @@ impl SipStack {
             return ProcessResult::NoAction;
         }
 
+        // 0a. The response to a trunk REGISTER of ours, which left from the
+        //     UDP listener outside the transaction layer (SI-10: only one
+        //     that is waited for, from the registrar it went to).
+        if transport == AddrTransport::Udp && self.register_responses.deliver(resp, source.ip()) {
+            return ProcessResult::NoAction;
+        }
+
         // 1. Transaction layer. Matching on Call-ID alone would let anyone who
         //    learned a Call-ID inject a forged 200 OK; the branch must match a
         //    request this SBC actually sent.
@@ -13522,6 +13534,11 @@ impl SipStack {
             publish_trunk_sources(&self.trunk_sources, &map);
         }
         info!(trunk_group = trunk_group_id, css = ?css_id, sources = sources.len(), "Registered inbound trunk for CSS routing");
+    }
+
+    /// The trunk REGISTERs that wait for a response.
+    pub const fn register_responses(&self) -> &Arc<crate::trunk_registrar::RegisterResponses> {
+        &self.register_responses
     }
 
     /// Receiver of the configured trunk address set (the source IPs of
