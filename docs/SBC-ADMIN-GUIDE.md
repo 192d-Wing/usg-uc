@@ -1111,6 +1111,14 @@ A trunk is up when it answers 2xx within 5 seconds of the request. On UDP the re
 
 The health of a trunk is **unknown**, and calls still use it, until its first ping has a result. It stays unknown when the trunk cannot be pinged the way its calls go: a `tls` trunk without `security.trunk_tls_ca_path`, or with `tls_client_cert` and no client certificate loaded. The log then says `Trunk cannot be pinged over its own protocol`. When the SBC itself cannot send a ping, the health is left as it was and the log says `OPTIONS ping could not be sent`: the zone address is not on the host, the trunk name does not resolve, a local limit or firewall rule stops the send, or the host has no network. After three such pings in a row a trunk that was down becomes unknown, and calls use it again. `sbc-cli trunk list` shows `unknown`; in the API and gRPC, `reachable` is `false` with `total_pings` 0.
 
+**Changes to saved trunks apply at once.** When a trunk group is created, edited or deleted through the API, the SBC brings the pings and the carrier registration of its trunks in line, without a restart:
+
+- A new trunk, or one with any changed setting, starts with new pings and a new registration. Its health is unknown, so calls use it until its first ping has a result.
+- A trunk that did not change keeps its registration and its health. If it is down, it stays down.
+- A deleted trunk, or one with `options_ping_enabled` or `register_enabled` switched off, is no longer pinged or registered. The SBC does not send the carrier an un-REGISTER, so the carrier's binding lasts until it expires.
+
+Health and registration are kept by trunk `id`: use each `id` in one trunk group only. In agent mode the agent makes the change at its next poll; see [Trunk Agent](#trunk-agent).
+
 ### Number Translation
 
 The translated number from the SBC router (`transformed_number`) or the dial plan (`destination`) is written to the user part of the B-leg Request-URI and To header (also on failover attempts). The per-callee concurrency limit (`per_callee_max_concurrent`) is keyed on the dialed number, before translation. A trunk always receives the canonical form of the number, translated or not: visual separators, escapes and user parameters (`;ext`, `;phone-context` and others) are not passed on (POA&M-100). A translated number longer than 64 characters or containing characters outside the RFC 3261 unreserved/user-unreserved set (for example `;`, `?`, `%`, `@`, `<`, `>`, spaces or line breaks) is rejected: the caller gets 500 and nothing is sent to the trunk. The Request-URI host is still taken from the A-leg Request-URI, not from the trunk.
@@ -2591,6 +2599,13 @@ own loops are disabled — no CLI or dashboard changes are required.
 | `SBC_TRUNK_TLS_MIN_VERSION` | `1.3` | `1.3` or `1.2`; use the daemon's `security.min_tls_version`. |
 | `SBC_TRUNK_POLL_SECS` | `30` | How often to poll Postgres for trunk config changes. |
 | `SBC_PUBLISH_INTERVAL_SECS` | `10` | How often to push a status snapshot to the daemon. |
+
+The agent applies a change to a saved trunk at its next poll
+(`SBC_TRUNK_POLL_SECS`). Until then it pings and registers the trunk as it was.
+The daemon routes by the new settings at once and treats an edited trunk as
+unknown. A result for the old settings that arrives in between can mark the
+trunk down until the agent has read the change. The daemon ignores such a
+result for a trunk whose pings were switched off.
 
 Trunks are pinged as described in [Trunk OPTIONS Health](#trunk-options-health),
 with two limits: the agent has no client certificate, so the health of a trunk

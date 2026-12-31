@@ -32,18 +32,17 @@ use crate::config_stores::{ATTEMPT_TIMEOUT, ConfigStores, JsonFile, Source};
 use crate::routing_policy::{self, PolicyRows, audit_policy, with_row_id};
 use crate::shutdown::ShutdownSignal;
 use crate::sip_stack::SipStack;
+use crate::trunk_services;
 
 /// Time for the connection at start: Postgres may come up with the daemon.
 ///
-/// With [`START_IMPORT_LIMIT`], [`READ_TIMEOUT`], [`REREAD_TIMEOUT`] and
-/// [`RESOLVE_LIMIT`] (once for the trunk groups of the files, once for those
-/// of the database) the start waits at most 135 s, less than the chart's
-/// startup probe allows (155 s).
+/// With [`START_IMPORT_LIMIT`], [`READ_TIMEOUT`] and [`RESOLVE_LIMIT`] (once
+/// for the trunk groups of the files, once for those of the database) the
+/// start waits at most 130 s, less than the chart's startup probe allows
+/// (155 s).
 const START_BUDGET: Duration = Duration::from_secs(60);
 /// Longest read of one part. The parts are read at the same time.
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
-/// Longest second read of the trunk groups, after a sync during the load.
-const REREAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest import of JSON files at first. One that takes longer is rolled
 /// back and repeated by the retry with twice the time. Short, because the
 /// tables that need no import are read after it.
@@ -186,8 +185,6 @@ fn seed_section<'a>(seed: &'a Value, name: &str) -> &'a [Value] {
 struct InstalledGroups {
     /// Not those a sync has changed since they were read.
     ids: BTreeSet<String>,
-    /// Those a sync has changed or removed since they were read.
-    synced: BTreeSet<String>,
     /// Groups that are not valid.
     refused: usize,
 }
@@ -209,26 +206,14 @@ async fn install_trunk_groups(state: &Arc<AppState>, groups: &[Value]) -> Instal
             }
             Ok(false) => {
                 debug!(trunk_group = id, "Trunk group left as it is");
-                done.synced.insert(id.to_string());
-                continue;
             }
             Err(e) => {
                 warn!(trunk_group = id, error = %e, "Saved trunk group rejected");
                 done.refused = done.refused.saturating_add(1);
-                continue;
             }
         }
-        start_group_services(state, group);
     }
     done
-}
-
-/// Starts the services of every trunk of `group`.
-fn start_group_services(state: &Arc<AppState>, group: &Value) {
-    let trunks = group.get("trunks").and_then(Value::as_array);
-    for trunk in trunks.into_iter().flatten() {
-        api_server::start_trunk_services(state, trunk);
-    }
 }
 
 /// The id of a document.
@@ -239,16 +224,7 @@ fn id_of(document: &Value) -> &str {
 
 /// The result of reading `part`, or `None` with a warning.
 async fn read_part<T>(part: Part, read: impl Future<Output = ConfigStoreResult<T>>) -> Option<T> {
-    read_within(READ_TIMEOUT, part, read).await
-}
-
-/// [`read_part`] with another limit.
-async fn read_within<T>(
-    limit: Duration,
-    part: Part,
-    read: impl Future<Output = ConfigStoreResult<T>>,
-) -> Option<T> {
-    match timeout(limit, read).await {
+    match timeout(READ_TIMEOUT, read).await {
         Ok(Ok(rows)) => Some(rows),
         Ok(Err(e)) => {
             warn!(?part, error = %e, "Saved configuration could not be read");
@@ -447,7 +423,7 @@ impl<S: Source> Loader<S> {
             if installed.contains(id) || self.seed_groups.contains(id) {
                 continue;
             }
-            if self.stack.forget_trunk_group(id).await {
+            if trunk_services::forget_group(&self.state, &self.stack, id).await {
                 warn!(
                     trunk_group = id,
                     "Trunk group is in a JSON file but not in the database; taken out"
@@ -597,9 +573,8 @@ impl<S: Source> Loader<S> {
             self.install_dial_plans(plans).await;
             loaded.push(Part::DialPlans);
         }
-        if let Some(groups) = rows.trunk_groups
-            && self.install_saved_groups(groups).await
-        {
+        if let Some(groups) = rows.trunk_groups {
+            self.install_saved_groups(groups).await;
             loaded.push(Part::TrunkGroups);
         }
         if let Some(policy) = rows.policy {
@@ -628,61 +603,20 @@ impl<S: Source> Loader<S> {
     }
 
     /// Installs the trunk groups of the database, except those of the seed
-    /// file, in place of what the JSON files held. Returns whether that is
-    /// complete; if not, the part has to be loaded again.
-    async fn install_saved_groups(&mut self, groups: Vec<(String, Value)>) -> bool {
+    /// file, in place of what the JSON files held.
+    async fn install_saved_groups(&mut self, groups: Vec<(String, Value)>) {
         let groups: Vec<Value> = groups
             .into_iter()
             .filter(|(id, _)| !self.seed_groups.contains(id))
             .map(|(id, group)| with_row_id("trunk_group", &id, group))
             .collect();
-        for group in &self.from_files.trunk_groups {
-            api_server::stop_trunk_services(&self.state, group).await;
-        }
-        let done = install_trunk_groups(&self.state, &groups).await;
-        let InstalledGroups {
-            ids,
-            synced,
-            refused,
-        } = done;
+        let InstalledGroups { ids, refused } = install_trunk_groups(&self.state, &groups).await;
         self.drop_file_groups(&ids).await;
-        if !self.start_synced_services(&synced).await {
-            return false;
-        }
         info!(
             count = ids.len(),
             refused, "Trunk groups loaded from the database"
         );
         self.note_refused(Part::TrunkGroups, refused);
-        true
-    }
-
-    /// Starts the services of trunk groups that a sync changed during the
-    /// load, from their rows as they are now: the sync itself starts none,
-    /// and those of a JSON file with the same trunks have been stopped. A
-    /// group that was removed gets none. Returns whether the rows were read.
-    ///
-    /// ## NIST 800-53 Rev5: CP-8, CM-3
-    async fn start_synced_services(&self, synced: &BTreeSet<String>) -> bool {
-        let Some(stores) = self.state.config_stores() else {
-            return true;
-        };
-        if synced.is_empty() {
-            return true;
-        }
-        let read = stores.trunk_groups.list_rows();
-        let Some(rows) = read_within(REREAD_TIMEOUT, Part::TrunkGroups, read).await else {
-            return false;
-        };
-        for (id, group) in rows.iter().filter(|(id, _)| synced.contains(id)) {
-            // A removal comes before the check or after the start.
-            let _sync = self.stack.trunk_sync_guard().await;
-            if self.stack.has_trunk_group(id).await {
-                api_server::stop_trunk_services(&self.state, group).await;
-                start_group_services(&self.state, group);
-            }
-        }
-        true
     }
 
     /// Audits the number of saved documents of `part` that cannot be used.
