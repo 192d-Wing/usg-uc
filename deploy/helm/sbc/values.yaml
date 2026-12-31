@@ -623,9 +623,10 @@ sbcDaemon:
   # Trunks for emergency calls (911, 933, 112) that work without the database.
   # All other trunks are only in the database, so without an entry here no
   # emergency call reaches a trunk after a start until the database has been
-  # read. A call tries the trunks in this order, before any saved route. One
-  # that is sent and not answered goes on to the next trunk here, NOT to the
-  # saved routes: list at least two, at most four.
+  # read. A call tries the trunks in this order, before any saved route. When
+  # one sends nothing for 4 seconds, the call goes on to the next trunk here,
+  # and after the last one to the saved routes, but not from a tls trunk to a
+  # saved one without TLS: list at least two, at most four.
   # Other calls do not go to them, but calls from these addresses are taken
   # as calls from a trunk. A change restarts the daemon and ends calls in
   # progress. Needs a daemon newer than 0.11.0, which does not start with it.

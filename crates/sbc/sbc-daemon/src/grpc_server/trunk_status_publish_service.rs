@@ -164,6 +164,12 @@ impl TrunkStatusPublishService for TrunkStatusPublishServiceImpl {
             })
             .collect();
 
+        // Held until the changes are applied, so that no trunk group changes
+        // between the two (NIST 800-53 Rev5: CP-8, CM-3).
+        let _sync = match self.state.sip_stack {
+            Some(ref stack) => Some(stack.trunk_sync_guard().await),
+            None => None,
+        };
         let mut snapshot = self.state.remote_trunk_status.write().await;
         if !snapshot.agent_id.is_empty() && snapshot.agent_id != req.agent_id {
             // Pod replacement during a rollout is expected; two agents
@@ -183,7 +189,16 @@ impl TrunkStatusPublishService for TrunkStatusPublishServiceImpl {
         let RemoteTrunkStatus {
             down, health: prev, ..
         } = &mut *snapshot;
-        let changes = reachability_changes(down, prev, &health);
+        let mut changes = reachability_changes(down, prev, &health);
+        // A report from before its pings were switched off: no later one
+        // would take it back.
+        changes.retain(|(id, reachable)| {
+            let late = !reachable && self.state.trunk_services.is_unpinged(id);
+            if late {
+                down.remove(id);
+            }
+            !late
+        });
         snapshot.agent_id = req.agent_id;
         snapshot.health = health;
         snapshot.registrations = registrations;

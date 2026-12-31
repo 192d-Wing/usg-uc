@@ -2,7 +2,8 @@
 //!
 //! Receives "trunk group X changed in Postgres" notifications from
 //! sbc-api (or any other writer) and re-runs the same sync helper the
-//! REST handlers use, so the SIP router ends up with the current state.
+//! REST handlers use, so the SIP router, the OPTIONS monitor and the
+//! registrar end up with the current state.
 //!
 //! The whole point of this service is to keep sbc-api out of the
 //! daemon's process — there's nothing here the daemon couldn't do
@@ -106,7 +107,7 @@ impl TrunkSyncService for TrunkSyncServiceImpl {
             false
         };
         let in_sip_router = if let Some(ref sip_stack) = self.state.sip_stack {
-            sip_stack.remove_trunk_group_from_router(&group_id).await;
+            crate::trunk_services::remove_group(&self.state, sip_stack, &group_id).await;
             true
         } else {
             false
@@ -124,3 +125,8 @@ impl TrunkSyncService for TrunkSyncServiceImpl {
         }))
     }
 }
+
+#[cfg(test)]
+#[path = "trunk_sync_service_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;

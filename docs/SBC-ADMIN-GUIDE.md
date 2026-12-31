@@ -739,7 +739,7 @@ emergency_trunk_group = "psap"
 ```
 
 - `default_trunk_group` applies only to calls whose direction is not inbound. A call arriving from a configured trunk (inbound) that matches no dial-plan entry gets no default fallback and is answered as no route. **Behaviour change (2026-11-06):** earlier builds used the default group for inbound misses too. Test: `uc-routing/src/router.rs::qa_default_trunk_group_is_outbound_only_and_both_matches_inbound`.
-- `emergency_trunk_group` must name a `[[trunk_groups]]` id, or config load fails (`sbc-config/src/validate.rs`, test `emergency_trunk_group_must_exist`). When set, a call whose canonical dialled number is an emergency number (for example `911`, `9-1-1`, `%39%311`) is sent to this group with the canonical number in the R-URI user, ignoring route-pattern blocks. If the group cannot take the call, or the key is not set, the route patterns with blocks left out, the dial plan and the default trunk group are tried in that order. A registered phone or a DID mapping never receives an emergency call. An emergency call with no route at all gets **503 without Retry-After**, an `error!` log, an `emergency_unrouted` audit event and `sbc_emergency_unrouted_total`. At startup, and after each later load that brings a missing part of the saved configuration, the daemon logs and audits each emergency number that has no route (`SipStack::check_emergency_routability`). This check does not run on each gRPC router sync. Tests: `sip_stack.rs::emergency_call_force_routed_to_emergency_trunk_group`, `unroutable_emergency_call_gets_503_without_retry_after`.
+- `emergency_trunk_group` must name a `[[trunk_groups]]` id, or config load fails (`sbc-config/src/validate.rs`, test `emergency_trunk_group_must_exist`). When set, a call whose canonical dialled number is an emergency number (for example `911`, `9-1-1`, `%39%311`) is sent to this group with the canonical number in the R-URI user, ignoring route-pattern blocks. If the group cannot take the call, or the key is not set, the route patterns with blocks left out, the dial plan and the default trunk group are tried in that order. They are also tried when a trunk was sent the call and failed it, see [Trunk Failover](#trunk-failover). A registered phone or a DID mapping never receives an emergency call. An emergency call with no route at all gets **503 without Retry-After**, an `error!` log, an `emergency_unrouted` audit event and `sbc_emergency_unrouted_total`. At startup, and after each later load that brings a missing part of the saved configuration, the daemon logs and audits each emergency number that has no route (`SipStack::check_emergency_routability`). This check does not run on each gRPC router sync. Tests: `sip_stack.rs::emergency_call_force_routed_to_emergency_trunk_group`, `unroutable_emergency_call_gets_503_without_retry_after`.
 - Dialled numbers are canonicalised before routing, blocking and VPS screening (`uc-types::DialedNumber`). An R-URI user that looks numeric but is malformed (for example `+19005551234x`), empty, over 256 bytes, or that has characters not allowed toward a trunk, is not routed to a trunk. The caller gets the same answer as for a number without a route (an announcement, or 480 where SRTP is required), audited as `dialled-user-invalid`.
 - **`default_css`**: without it, a blocked route pattern in **any** partition refuses a call to a trunk that has no calling search space, and no route pattern routes it. With it, the blocks and routes of that calling search space apply. If the ID does not exist, every block stays in force; the daemon logs an error, writes the audit record `default-css-unknown` and sets `sbc_route_default_css_unknown` to 1. Read at startup only.
 - **`allow_unauthenticated_trunk_calls`**: where REGISTER is not authenticated (neither digest nor bearer) and this file has no trunk groups, dial plans or `[routing]` section for normal calls, calls from phones to the saved trunks are refused with 403. Emergency calls, calls from trunks and calls between phones are not affected. An emergency trunk group in this file does not lift the refusal; an empty `[routing]` section does. Require authentication, or set this key to `true` where nobody but your phones can reach the SIP ports. Elsewhere the key has no effect and gives a warning. Read at startup only.
@@ -1061,6 +1061,12 @@ Each failover attempt is a new B-leg INVITE (new Call-ID, branch, From tag, CSeq
 
 A transport error on the **first send** of a B-leg INVITE also fails over at once, without waiting for Timer B (32 s): a UDP send error, a TCP/TLS connect, handshake or write failure, or the 30 s send timeout. The failed attempt counts as a trunk failure but does not start a cooldown, and each attempt fails over at most once. If no trunk is left the caller gets 503 (RFC 3261 §8.1.3.1). Send failures of retransmissions, ACK, CANCEL and in-dialog requests are only logged.
 
+**Emergency calls** differ in these points:
+
+- After the trunks of the first route come those of the later ones: `emergency_trunk_group`, route patterns, dial plan, default trunk group. `max_failover_attempts` counts for each route, and the SBC sends at most 8 INVITEs when there is a later route. Each later route with a usable trunk gets at least one.
+- While another trunk can take the call, the SBC leaves a trunk that has sent nothing for 4 seconds. The last trunk gets all of Timer B. A trunk that sent any response, `100 Trying` included, keeps the call.
+- After a TLS trunk, a later route is used only with TLS trunks. If the emergency trunks use TLS and the saved ones do not, there is no failover between them.
+
 Limitations: the failover INVITE keeps the original Request-URI host and scheme and the UDP Via transport (see the POA&M in [NIST-800-53-CONTROLS.md](NIST-800-53-CONTROLS.md)).
 
 ### Trunk Capacity and Cooldown
@@ -1129,6 +1135,14 @@ Each trunk is pinged over its own `protocol`, on IPv4 or IPv6:
 A trunk is up when it answers 2xx within 5 seconds of the request. On UDP the request is sent again after 0.5, 1.5 and 3.5 seconds without an answer (RFC 3261 Timer E). No answer, any other final status, a refused connection or a failed TLS handshake marks it down after one ping. Enable the ping only for trunks that answer OPTIONS with 2xx: a carrier that answers 403, 404 or 405 is marked down although it takes calls.
 
 The health of a trunk is **unknown**, and calls still use it, until its first ping has a result. It stays unknown when the trunk cannot be pinged the way its calls go: a `tls` trunk without `security.trunk_tls_ca_path`, or with `tls_client_cert` and no client certificate loaded. The log then says `Trunk cannot be pinged over its own protocol`. When the SBC itself cannot send a ping, the health is left as it was and the log says `OPTIONS ping could not be sent`: the zone address is not on the host, the trunk name does not resolve, a local limit or firewall rule stops the send, or the host has no network. After three such pings in a row a trunk that was down becomes unknown, and calls use it again. `sbc-cli trunk list` shows `unknown`; in the API and gRPC, `reachable` is `false` with `total_pings` 0.
+
+**Changes to saved trunks apply at once.** When a trunk group is created, edited or deleted through the API, the SBC brings the pings and the carrier registration of its trunks in line, without a restart:
+
+- A new trunk, or one with any changed setting, starts with new pings and a new registration. Its health is unknown, so calls use it until its first ping has a result.
+- A trunk that did not change keeps its registration and its health. If it is down, it stays down.
+- A deleted trunk, or one with `options_ping_enabled` or `register_enabled` switched off, is no longer pinged or registered. The SBC does not send the carrier an un-REGISTER, so the carrier's binding lasts until it expires.
+
+Health and registration are kept by trunk `id`: use each `id` in one trunk group only. In agent mode the agent makes the change at its next poll; see [Trunk Agent](#trunk-agent).
 
 ### Number Translation
 
@@ -2697,6 +2711,13 @@ own loops are disabled — no CLI or dashboard changes are required.
 | `SBC_TRUNK_TLS_MIN_VERSION` | `1.3` | `1.3` or `1.2`; use the daemon's `security.min_tls_version`. |
 | `SBC_TRUNK_POLL_SECS` | `30` | How often to poll Postgres for trunk config changes. |
 | `SBC_PUBLISH_INTERVAL_SECS` | `10` | How often to push a status snapshot to the daemon. |
+
+The agent applies a change to a saved trunk at its next poll
+(`SBC_TRUNK_POLL_SECS`). Until then it pings and registers the trunk as it was.
+The daemon routes by the new settings at once and treats an edited trunk as
+unknown. A result for the old settings that arrives in between can mark the
+trunk down until the agent has read the change. The daemon ignores such a
+result for a trunk whose pings were switched off.
 
 Trunks are pinged as described in [Trunk OPTIONS Health](#trunk-options-health),
 with two limits: the agent has no client certificate, so the health of a trunk

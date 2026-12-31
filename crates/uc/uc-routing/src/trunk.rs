@@ -507,6 +507,12 @@ impl Trunk {
         if self.stats.active_calls > 0 {
             self.stats.active_calls -= 1;
         }
+        self.note_failure();
+    }
+
+    /// Counts a failure of the trunk without a call that ends: its slot was
+    /// given back before the failure was known.
+    pub fn note_failure(&mut self) {
         self.stats.record_failure();
 
         // Check if we need to enter cooldown. A disabled or probe-failed

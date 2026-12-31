@@ -9,9 +9,9 @@
 
 use super::dial_target::{is_malformed_number, transformed_user, trunk_user, without_parameters};
 use super::{
-    AddrTransport, Admission, Arc, CallRouteContext, Direction, Flow, HeaderName, Instant, LegFlow,
-    LegRegistration, Ordering, ProcessResult, Router, RoutingError, RwLock, SbcRouteOutcome,
-    SbcSocketAddr, SipMessage, SipRequest, SipResponse, SipStack, StatusCode,
+    AddrTransport, Admission, Arc, CallRouteContext, Direction, FailoverTarget, Flow, HeaderName,
+    Instant, LegFlow, LegRegistration, Ordering, ProcessResult, Router, RoutingError, RwLock,
+    SbcRouteOutcome, SbcSocketAddr, SipMessage, SipRequest, SipResponse, SipStack, StatusCode,
     TRUNK_UNAVAILABLE_RETRY_AFTER_SECS, TrunkEndpoint, TrunkLease, TrunkOutcome, TrunkRoute,
     acquire_next_target, aor_user_part, audit_emergency_route, audit_invite_denied,
     audit_route_blocked, binding_target, client_of, create_response_from_request, debug, error,
@@ -136,7 +136,7 @@ pub(super) enum LocalCallee {
 
 /// One attempt to route an emergency call, in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EmergencyStage {
+pub(super) enum EmergencyStage {
     /// `routing.emergency_trunk_group`, without any transform.
     TrunkGroup,
     /// The routes of the call's CSS, blocked patterns left out.
@@ -148,7 +148,7 @@ enum EmergencyStage {
 }
 
 impl EmergencyStage {
-    const ALL: [Self; 4] = [
+    pub(super) const ALL: [Self; 4] = [
         Self::TrunkGroup,
         Self::RoutePattern,
         Self::DialPlan,
@@ -186,7 +186,7 @@ pub(super) fn reply(message: SipResponse, source: SbcSocketAddr) -> ProcessResul
 
 impl TrunkCall<'_> {
     /// What the dial plan and the default trunk group decide on.
-    fn route_context(&self) -> CallRouteContext<'_> {
+    pub(super) fn route_context(&self) -> CallRouteContext<'_> {
         CallRouteContext {
             destination: self.dialed.as_str(),
             domain: self.domain,
@@ -217,7 +217,10 @@ impl TrunkCall<'_> {
     /// dialled number or the result of a transform, and the user part that
     /// carries it. An emergency call whose transform result cannot be sent
     /// goes out with the number as dialled (47 CFR 9.16).
-    fn wire_number(&self, destination: &str) -> Option<(uc_types::DialedNumber, String)> {
+    pub(super) fn wire_number(
+        &self,
+        destination: &str,
+    ) -> Option<(uc_types::DialedNumber, String)> {
         let as_dialed = || Some((self.dialed.clone(), self.dialed_user()?));
         if destination == self.dialed.as_str() {
             return as_dialed();
@@ -613,6 +616,9 @@ impl SipStack {
     /// whose name did not resolve is looked up once per call, however many
     /// stages lead to it: each lookup can take seconds.
     ///
+    /// The stages after the one that gave the trunk become failover targets,
+    /// see [`Self::add_later_stages`].
+    ///
     /// ## 47 CFR 9.16; NIST 800-53 Rev5: CP-8 (Telecommunications Services)
     async fn route_emergency_to_trunk(
         &self,
@@ -650,13 +656,15 @@ impl SipStack {
                 Err(outcome) => outcome,
             };
             match outcome {
-                TrunkRouting::Routed(route) => {
+                TrunkRouting::Routed(mut route) => {
                     if stage == EmergencyStage::TrunkGroup {
                         self.routing_counters
                             .emergency_force_routed_trunk
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    info!(?stage, trunk_group = %route.lease.group_id, "Emergency call routed");
+                    self.add_later_stages(router_lock, call, stage, &unresolved, &mut route)
+                        .await;
+                    info!(?stage, trunk_group = %route.lease.group_id, failover_targets = route.failover.len(), "Emergency call routed");
                     return TrunkRouting::Routed(route);
                 }
                 TrunkRouting::NoRoute => {}
@@ -800,7 +808,8 @@ impl SipStack {
             );
             return refused;
         }
-        let failover = decision.failover_targets;
+        let failover = decision.failover_targets.into_iter();
+        let failover = failover.map(FailoverTarget::same_route).collect();
         Self::first_resolving_trunk(router_lock, lease, failover, translated, unresolved).await
     }
 
@@ -814,7 +823,7 @@ impl SipStack {
     async fn first_resolving_trunk(
         router_lock: &RwLock<Router>,
         mut lease: TrunkLease,
-        mut failover: Vec<(String, String)>,
+        mut failover: Vec<FailoverTarget>,
         translated: String,
         unresolved: &mut Vec<Arc<str>>,
     ) -> TrunkRouting {
@@ -858,8 +867,8 @@ impl SipStack {
                 router.release_trunk(&lease.group_id, &lease.trunk_id, outcome);
                 acquire_next_target(&mut router, &mut failover, lease.admission, lease.tls_only)
             };
-            let Some((next, _)) = next else { break };
-            lease = next;
+            let Some(next) = next else { break };
+            lease = next.lease;
         }
         TrunkRouting::Unavailable {
             tls_required: false,
@@ -867,7 +876,7 @@ impl SipStack {
     }
 
     /// Audit subject of the caller.
-    async fn trunk_call_subject(&self, call: &TrunkCall<'_>) -> String {
+    pub(super) async fn trunk_call_subject(&self, call: &TrunkCall<'_>) -> String {
         self.invite_audit_subject(
             call.req,
             call.source,

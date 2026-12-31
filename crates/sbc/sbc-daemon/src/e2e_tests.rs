@@ -691,3 +691,139 @@ async fn a_saved_group_does_not_become_the_default_by_its_name() {
     daemon.assert_reaches_trunk("12025550100").await;
     daemon.stop().await;
 }
+
+/// `[routing]` and trunk group `e911` with a trunk per port.
+fn emergency_config(protocol: &str, ports: &[u16]) -> String {
+    let trunk = |(n, port): (usize, &u16)| {
+        format!(
+            "[[trunk_groups.trunks]]\nid = \"psap-{n}\"\nhost = \"127.0.0.1\"\n\
+             port = {port}\nprotocol = \"{protocol}\"\npriority = {n}\n"
+        )
+    };
+    let trunks: Vec<String> = ports.iter().enumerate().map(trunk).collect();
+    format!(
+        "[routing]\nemergency_trunk_group = \"e911\"\n\
+         [[trunk_groups]]\nid = \"e911\"\nname = \"E\"\n{}",
+        trunks.concat()
+    )
+}
+
+async fn udp_trunk() -> (UdpSocket, u16) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
+}
+
+/// Reads from `stream` until `end` has arrived.
+async fn read_until(stream: &mut tokio::net::TcpStream, end: &str) -> String {
+    let mut seen = Vec::new();
+    let mut buf = vec![0u8; 65_535];
+    while !String::from_utf8_lossy(&seen).contains(end) {
+        let n = tokio::time::timeout(WAIT, stream.read(&mut buf)).await;
+        let n = n.expect("in time").unwrap();
+        assert!(n > 0, "closed; seen: {}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8(seen).unwrap()
+}
+
+/// A 200 to `invite`.
+fn ok_to(invite: &str, contact: SocketAddr) -> String {
+    let header = |name: &str| {
+        let line = invite.lines().find(|l| l.starts_with(name));
+        line.unwrap_or_else(|| panic!("no {name} in {invite}"))
+    };
+    format!(
+        "SIP/2.0 200 OK\r\n{}\r\n{}\r\n{};tag=late\r\n{}\r\n{}\r\n\
+         Contact: <sip:psap@{contact};transport=tcp>\r\nContent-Length: 0\r\n\r\n",
+        header("Via:"),
+        header("From:"),
+        header("To:"),
+        header("Call-ID:"),
+        header("CSeq:"),
+    )
+}
+
+/// 47 CFR 9.16: the emergency trunk takes the connection and sends nothing.
+/// 911 goes on to the saved route after seconds, not after Timer B (32 s).
+/// An answer that the emergency trunk sends after that is acknowledged and
+/// ended (RFC 3261 §13.2.2.4).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_emergency_trunk_does_not_stop_a_saved_route() {
+    let tables = MemoryTables::default();
+    let (saved, saved_port) = tcp_carrier().await;
+    save_site(&ConfigStores::in_memory(&tables).unwrap(), saved_port).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let config = emergency_config("tcp", &[at.port()]);
+    let mut daemon = Daemon::start_configured(&tables, saved, &config).await;
+
+    let called = tokio::time::Instant::now();
+    daemon.call("911").await;
+    let accepted = tokio::time::timeout(WAIT, listener.accept()).await;
+    let (mut silent, _) = accepted.expect("a connection").unwrap();
+    let invite = read_until(&mut silent, "a=rtpmap").await;
+    assert!(invite.starts_with("INVITE sip:911@"), "{invite}");
+    let is_911 = |m: &str| m.starts_with("INVITE sip:911@");
+    wait_for(&daemon.trunk, is_911).await;
+    let waited = called.elapsed();
+    let expected = Duration::from_secs(3)..Duration::from_secs(9);
+    assert!(expected.contains(&waited), "{waited:?}");
+
+    tokio::io::AsyncWriteExt::write_all(&mut silent, ok_to(&invite, at).as_bytes())
+        .await
+        .unwrap();
+    let ended = read_until(&mut silent, "CSeq: 2 BYE").await;
+    assert!(ended.contains("ACK sip:"), "{ended}");
+    daemon.stop().await;
+}
+
+/// Four silent emergency trunks, the most the Helm chart takes: the saved
+/// route has its turn after them.
+#[tokio::test(flavor = "multi_thread")]
+async fn four_silent_emergency_trunks_do_not_stop_a_saved_route() {
+    let tables = MemoryTables::default();
+    let (saved, saved_port) = tcp_carrier().await;
+    save_site(&ConfigStores::in_memory(&tables).unwrap(), saved_port).await;
+    let (mut trunks, mut ports) = (Vec::new(), Vec::new());
+    for _ in 0..4 {
+        let (socket, port) = tcp_carrier().await;
+        trunks.push(socket);
+        ports.push(port);
+    }
+    let config = emergency_config("tcp", &ports);
+    let mut daemon = Daemon::start_configured(&tables, saved, &config).await;
+    daemon.call("911").await;
+    let is_911 = |m: &str| m.starts_with("INVITE sip:911@");
+    for trunk in trunks.iter().chain([&daemon.trunk]) {
+        wait_for(trunk, is_911).await;
+    }
+    daemon.stop().await;
+}
+
+/// A normal call has the wait of RFC 3261 for each trunk: the second one
+/// gets nothing while Timer B of the first runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_normal_call_stays_with_a_silent_trunk() {
+    let tables = MemoryTables::default();
+    let (first, port) = udp_trunk().await;
+    let (second, second_port) = udp_trunk().await;
+    let config = emergency_config("udp", &[port, second_port]).replace(
+        "[routing]\nemergency_trunk_group",
+        "[routing]\nallow_unauthenticated_trunk_calls = true\n\
+         default_trunk_group = \"e911\"\nemergency_trunk_group",
+    ) + "[[dial_plans]]\nid = \"plan\"\nname = \"Plan\"\nactive = true\n\
+         [[dial_plans.entries]]\ndirection = \"both\"\npattern_type = \"any\"\n\
+         trunk_group = \"e911\"\n";
+    let mut daemon = Daemon::start_configured(&tables, first, &config).await;
+    daemon.assert_reaches_trunk("12025550100").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+        let sent = receive(&second, left).await;
+        assert!(
+            !sent.is_some_and(|m| m.starts_with("INVITE")),
+            "failed over"
+        );
+    }
+    daemon.stop().await;
+}

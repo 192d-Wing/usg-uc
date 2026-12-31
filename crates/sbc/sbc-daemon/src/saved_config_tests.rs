@@ -630,8 +630,7 @@ async fn trunk_groups_and_dial_plans_use_the_ids_of_their_rows() {
 /// The whole start fits into the startup probe of the chart.
 #[test]
 fn the_start_is_shorter_than_the_startup_probe() {
-    let longest =
-        START_BUDGET + START_IMPORT_LIMIT + READ_TIMEOUT + REREAD_TIMEOUT + RESOLVE_LIMIT * 2;
+    let longest = START_BUDGET + START_IMPORT_LIMIT + READ_TIMEOUT + RESOLVE_LIMIT * 2;
     assert!(longest < Duration::from_secs(155), "{longest:?}");
 }
 
@@ -895,26 +894,19 @@ async fn a_sync_during_the_load_keeps_the_services_of_a_trunk() {
     use_json_files(&mut loader, &ids.map(|id| group(id, true)), &[]).await;
     loader.connect(ATTEMPT_TIMEOUT).await.unwrap();
 
-    for reread_fails in [true, false] {
-        for id in ids {
-            save(id, true).await;
-        }
-        let window = f.stack().sync_window().open();
-        let rows = loader.read(&stores).await;
-        for (id, monitored) in [("changed", true), ("off", false)] {
-            save(id, monitored).await;
-            api_server::sync_trunk_group_to_router(&f.state, &group(id, monitored))
-                .await
-                .unwrap();
-        }
-        // The rows are still there: what counts is what is in force.
-        f.stack().remove_trunk_group_from_router("removed").await;
-        f.tables.set_table_unavailable("trunk_groups", reread_fails);
-        let parts = loader.install(rows).await;
-        f.tables.set_table_unavailable("trunk_groups", false);
-        drop(window);
-        assert_eq!(parts.contains(&Part::TrunkGroups), !reread_fails);
+    let window = f.stack().sync_window().open();
+    let rows = loader.read(&stores).await;
+    for (id, monitored) in [("changed", true), ("off", false)] {
+        save(id, monitored).await;
+        api_server::sync_trunk_group_to_router(&f.state, &group(id, monitored))
+            .await
+            .unwrap();
     }
+    // The rows are still there: what counts is what is in force.
+    trunk_services::remove_group(&f.state, f.stack(), "removed").await;
+    let parts = loader.install(rows).await;
+    drop(window);
+    assert!(parts.contains(&Part::TrunkGroups));
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(monitor.get_status("t-changed").await.is_some());
     assert!(monitor.get_status("t-off").await.is_none());
