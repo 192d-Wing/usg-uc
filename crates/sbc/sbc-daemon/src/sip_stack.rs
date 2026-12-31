@@ -7229,12 +7229,13 @@ impl SipStack {
             request.headers.set(HeaderName::Contact, contact);
         }
         let new_local_addr = host_port(split_sent_by(&addrs.local_addr).0, sent_by_port);
-        let new_from = request
+        let from = request
             .headers
             .get_value(&HeaderName::From)
-            .map(|f| replace_header_param(f, "tag", &generate_tag()))
-            .unwrap_or_default();
-        request.headers.set(HeaderName::From, &new_from);
+            .map_or_else(String::new, |f| {
+                replace_header_param(f, "tag", &generate_tag())
+            });
+        request.headers.set(HeaderName::From, from);
         // RFC 3261 §16.6 step 8: this attempt's own loop hash (its Call-ID,
         // From tag and Request-URI are new), as on the first attempt.
         let new_branch = loop_branch(proto_sip::compute_loop_hash(&request));
@@ -7280,6 +7281,13 @@ impl SipStack {
                 return None;
             }
         }
+        // RFC 3261 §9.1, §12.2.1.1: CANCEL, ACK and BYE repeat the From of
+        // the INVITE as sent, which `user` privacy has changed above.
+        let new_from = request
+            .headers
+            .get_value(&HeaderName::From)
+            .unwrap_or_default()
+            .to_string();
 
         // Swap the lease in place only if the call is still on the attempt
         // that failed; otherwise (torn down, or another failover won) give
@@ -30091,6 +30099,49 @@ pub mod tests {
         let from = fwd.headers.get_value(&HeaderName::From).unwrap();
         assert!(from.contains("anonymous@anonymous.invalid"), "{from}");
         assert!(from.contains("tag="), "tag kept: {from}");
+    }
+
+    /// RFC 3261 §9.1, §12.2.1.1, §13.2.2.4: after a failover, CANCEL, ACK and
+    /// BYE carry the anonymous From of the INVITE that the trunk received.
+    #[tokio::test]
+    async fn requests_after_a_failover_keep_the_anonymous_from() {
+        let from = |m: &SipRequest| m.headers.get_value(&HeaderName::From).map(str::to_string);
+        for answered in [false, true] {
+            let stack = trunk_stack(10, ("none", ""), None).await;
+            let r = privacy_call(&stack, "priv-fo@test", "user").await;
+            let (first, _) = forwarded(&r, &Method::Invite).expect("INVITE to t1");
+            let busy = response_to(first, 503, Some("t1tag"), None);
+            let r = flatten(stack.process_message(&busy, t1(), None).await);
+            let (retry, dest) = forwarded(&r, &Method::Invite).expect("INVITE to t2");
+            assert_eq!(dest, t2());
+            let sent = from(retry).unwrap();
+            assert!(sent.contains("anonymous@anonymous.invalid"), "{sent}");
+
+            let (status, sdp) = if answered {
+                (200, Some(BOB_SDP))
+            } else {
+                (180, None)
+            };
+            let response = response_to(retry, status, Some("bobtag"), sdp);
+            let mut r = flatten(stack.process_message(&response, t2(), None).await);
+            let (last, method, cseq) = if answered {
+                // The SBC acknowledges the 200 itself.
+                ("BYE", Method::Bye, 2)
+            } else {
+                ("CANCEL", Method::Cancel, 1)
+            };
+            let to_tag = answered.then_some("bobtag");
+            let request = caller_request(last, DIALED, "priv-fo@test", cseq, to_tag, None);
+            r.extend(flatten(
+                stack.process_message(&request, alice(), None).await,
+            ));
+            if answered {
+                let (ack, _) = forwarded(&r, &Method::Ack).expect("ACK");
+                assert_eq!(from(ack).as_ref(), Some(&sent), "ACK");
+            }
+            let (relayed, _) = forwarded(&r, &method).expect(last);
+            assert_eq!(from(relayed).as_ref(), Some(&sent), "{last}");
+        }
     }
 
     /// Plans 22/23: `session;critical` without a media relay → 500,
