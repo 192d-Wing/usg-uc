@@ -308,6 +308,49 @@ impl Router {
         self.any_has_trunk(group)
     }
 
+    /// The trunk group [`Self::route_call`] would take and the number it would
+    /// send there. Reserves and counts nothing.
+    pub fn call_candidate(&self, ctx: &CallRouteContext<'_>) -> Option<(String, String)> {
+        if let Some(entry) = self.match_call(ctx) {
+            return Some((entry.trunk_group, entry.transformed_number));
+        }
+        let default = self.config.default_trunk_group.clone();
+        default
+            .filter(|_| Self::default_group_serves(ctx))
+            .map(|group| (group, ctx.destination.to_string()))
+    }
+
+    /// The trunks of `group_ids` that could take a call now, as
+    /// `(trunk_group_id, trunk_id)` in try order. Reserves and counts nothing;
+    /// take one with [`Self::acquire_trunk_for_tls`], which checks it again.
+    ///
+    /// ## NIST 800-53 Rev5: CP-8, SC-8 (`require_tls` groups give TLS trunks only)
+    pub fn usable_trunks(
+        &self,
+        group_ids: &[String],
+        admission: Admission,
+        tls_only: bool,
+    ) -> Vec<(String, String)> {
+        group_ids
+            .iter()
+            .filter_map(|id| Some((id, self.trunk_groups.get(id.as_str())?)))
+            .flat_map(|(id, group)| {
+                let order = group.failover_order_with(admission, tls_only);
+                order.into_iter().map(|t| (id.clone(), t.to_string()))
+            })
+            .collect()
+    }
+
+    /// Counts a failure of a trunk whose slot was released as abandoned
+    /// before the failure was known. Unknown IDs are ignored.
+    pub fn note_trunk_failure(&mut self, group_id: &str, trunk_id: &str) {
+        if let Some(group) = self.trunk_groups.get_mut(group_id)
+            && let Some(trunk) = group.get_trunk_mut(trunk_id)
+        {
+            trunk.note_failure();
+        }
+    }
+
     /// The entry of the active dial plan for a call, if dial plans are used.
     fn match_call(&self, ctx: &CallRouteContext<'_>) -> Option<DialPlanResult> {
         let plan = self
@@ -1161,6 +1204,26 @@ mod tests {
             router.route_to_groups("x", &groups),
             Err(RoutingError::AllTrunksFailed { .. })
         ));
+    }
+
+    #[test]
+    fn test_candidates_reserve_nothing() {
+        let mut router = setup_test_router();
+        let ctx = CallRouteContext {
+            destination: "+15551234567",
+            domain: "",
+            direction: Direction::Outbound,
+            source_trunk_group: None,
+        };
+        let (group, number) = router.call_candidate(&ctx).unwrap();
+        let usable = router.usable_trunks(&[group, "missing".into()], Admission::Normal, false);
+        assert_ne!(usable, []);
+        for (group, trunk) in &usable {
+            assert_eq!(router.trunk_active_calls(group, trunk), Some(0));
+        }
+        let routed = router.route_call(&ctx, Admission::Normal, false).unwrap();
+        assert_eq!(routed.destination, number);
+        assert!(usable.contains(&(routed.trunk_group_id, routed.trunk_id)));
     }
 
     #[test]

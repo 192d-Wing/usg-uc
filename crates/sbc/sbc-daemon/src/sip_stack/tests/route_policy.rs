@@ -8,7 +8,7 @@ use super::*;
 use uc_routing::{CallingSearchSpace, NumberTransform, Partition, RoutePattern, SbcRouter};
 
 /// Where the emergency group's trunk of [`blocking_stack`] listens.
-fn psap() -> SbcSocketAddr {
+pub fn psap() -> SbcSocketAddr {
     SbcSocketAddr::new_v4(std::net::Ipv4Addr::new(127, 0, 0, 4), 5060)
 }
 

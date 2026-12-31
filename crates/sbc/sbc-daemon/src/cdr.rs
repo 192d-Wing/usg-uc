@@ -307,6 +307,15 @@ impl CdrDraft {
         self.failover_count = self.failover_count.saturating_add(1);
     }
 
+    /// Records the trunk group and number of another route the call moved to.
+    pub fn record_route(&mut self, group: &str, number: &str) {
+        let canonical = |n: &str| uc_types::DialedNumber::parse(n).as_str().to_string();
+        self.trunk_group = Some(group.to_string());
+        // A different spelling of the same number is no translation.
+        self.callee_translated =
+            (canonical(number) != canonical(&self.callee_dialed)).then(|| number.to_string());
+    }
+
     /// Notes a media kind the call used (answer or accepted switchover).
     /// Set-like, ordered by first use, at most `uc_cdr::MAX_MEDIA_KINDS`.
     pub fn note_media_kind(&mut self, kind: uc_cdr::MediaKindTag) {
