@@ -9,14 +9,68 @@
 //!
 //! ## RFC Compliance
 //!
-//! - **RFC 4566**: SDP format
+//! - **RFC 8866**: SDP format (§5, §5.7, §5.14)
 //! - **RFC 3264**: Offer/Answer model
 //! - **RFC 7092**: B2BUA behavior
 //! - **RFC 3362 / ITU-T T.38 Annex D**: `m=image` (T.38 fax) stream selection
+//!
+//! ## Fail closed
+//!
+//! An anchored rewrite either replaces every `m=` port and `c=` address or
+//! returns [`SdpRewriteError`]; it never passes on an `m=` or `c=` line it
+//! could not read. Lines are read with the tokenizer of
+//! [`crate::media_policy`], so a body that policy accepted can be rewritten.
+//!
+//! The one exception: a stream whose peer is reached through a URI of its own
+//! (MSRP, or a WebSocket transport) cannot be relayed, whether its transport
+//! or an attribute (`a=path`, `a=websocket-uri`) says so. It is declined with
+//! port 0 (RFC 3264 §5.1, §6, §8.2), and a body with no other active stream
+//! is refused.
+
+use std::ops::Range;
 
 use crate::B2buaMode;
 use crate::mode::{MediaAddress, ModeCharacteristics, SdpModification};
+use crate::sdp_line::{Attribute, LineError, MediaLine, SdpLine, media_token, sdp_lines};
 use proto_sdp::{MediaType, SessionDescription, T38Params, TransportProtocol};
+
+/// Why an SDP body cannot be anchored. The body must not be forwarded.
+///
+/// The texts are fixed and never carry SDP content (SI-11).
+// NIST 800-53 Rev5: SI-10, SI-11, SC-24
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SdpRewriteError {
+    /// A line has a NUL, a bare CR, or whitespace before its type letter or
+    /// its `=` (RFC 8866 §5).
+    #[error("malformed SDP line")]
+    MalformedLine,
+    /// An `m=` line has a missing field or a port that is not a number
+    /// (RFC 8866 §5.14).
+    #[error("malformed SDP media line")]
+    MalformedMediaLine,
+    /// The body has no m-line at the index of the selected stream.
+    #[error("selected media stream not in the SDP")]
+    StreamNotFound,
+    /// Every active stream of the body is one the relay cannot carry: its
+    /// peer is reached through a URI of its own (MSRP, RFC 4975 §8;
+    /// WebSocket, RFC 8124) and not at the `c=` address.
+    #[error("no media stream the relay can carry")]
+    NoRelayableStream,
+    /// The B2BUA's own media address is empty or has a blank or control
+    /// character, so it cannot be written into a `c=` line.
+    #[error("local media address not usable in SDP")]
+    InvalidLocalAddress,
+}
+
+impl From<LineError> for SdpRewriteError {
+    fn from(e: LineError) -> Self {
+        match e {
+            LineError::Structure => Self::MalformedLine,
+            LineError::Media => Self::MalformedMediaLine,
+        }
+    }
+}
 
 /// SDP connection rewrite result.
 #[derive(Debug, Clone)]
@@ -90,16 +144,21 @@ impl SdpRewriter {
     /// # Returns
     ///
     /// The rewritten SDP to send to the B-leg.
+    ///
+    /// # Errors
+    ///
+    /// [`SdpRewriteError`] when the SDP cannot be anchored; it must not be
+    /// forwarded then.
     pub fn rewrite_offer_for_b_leg(
         &self,
         sdp: &str,
         local_address: &MediaAddress,
-    ) -> SdpRewriteResult {
+    ) -> Result<SdpRewriteResult, SdpRewriteError> {
         match self.characteristics.sdp_modification {
-            SdpModification::Passthrough => SdpRewriteResult::passthrough(sdp.to_string()),
+            SdpModification::Passthrough => Ok(SdpRewriteResult::passthrough(sdp.to_string())),
             SdpModification::RewriteConnection | SdpModification::FullModification => {
-                let rewritten = Self::rewrite_connection_and_port(sdp, local_address);
-                SdpRewriteResult::modified(sdp.to_string(), rewritten)
+                let rewritten = Self::rewrite_connection_and_port(sdp, local_address)?;
+                Ok(SdpRewriteResult::modified(sdp.to_string(), rewritten))
             }
         }
     }
@@ -117,16 +176,21 @@ impl SdpRewriter {
     /// # Returns
     ///
     /// The rewritten SDP to send to the A-leg.
+    ///
+    /// # Errors
+    ///
+    /// [`SdpRewriteError`] when the SDP cannot be anchored; it must not be
+    /// forwarded then.
     pub fn rewrite_answer_for_a_leg(
         &self,
         sdp: &str,
         local_address: &MediaAddress,
-    ) -> SdpRewriteResult {
+    ) -> Result<SdpRewriteResult, SdpRewriteError> {
         match self.characteristics.sdp_modification {
-            SdpModification::Passthrough => SdpRewriteResult::passthrough(sdp.to_string()),
+            SdpModification::Passthrough => Ok(SdpRewriteResult::passthrough(sdp.to_string())),
             SdpModification::RewriteConnection | SdpModification::FullModification => {
-                let rewritten = Self::rewrite_connection_and_port(sdp, local_address);
-                SdpRewriteResult::modified(sdp.to_string(), rewritten)
+                let rewritten = Self::rewrite_connection_and_port(sdp, local_address)?;
+                Ok(SdpRewriteResult::modified(sdp.to_string(), rewritten))
             }
         }
     }
@@ -134,7 +198,15 @@ impl SdpRewriter {
     /// Rewrites a re-INVITE offer.
     ///
     /// Used for mid-dialog re-INVITEs (hold, resume, codec change).
-    pub fn rewrite_reinvite(&self, sdp: &str, local_address: &MediaAddress) -> SdpRewriteResult {
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rewrite_offer_for_b_leg`].
+    pub fn rewrite_reinvite(
+        &self,
+        sdp: &str,
+        local_address: &MediaAddress,
+    ) -> Result<SdpRewriteResult, SdpRewriteError> {
         self.rewrite_offer_for_b_leg(sdp, local_address)
     }
 
@@ -142,173 +214,226 @@ impl SdpRewriter {
     ///
     /// Per RFC 3264, hold is signaled by setting direction to sendonly
     /// or using 0.0.0.0 as connection address.
-    pub fn rewrite_for_hold(&self, sdp: &str, local_address: &MediaAddress) -> SdpRewriteResult {
-        let mut rewritten = Self::rewrite_connection_and_port(sdp, local_address);
-
-        // Add or modify direction attribute
-        // Find a=sendrecv or a=recvonly and change to a=sendonly
-        rewritten = rewritten.replace("a=sendrecv", "a=sendonly");
-        rewritten = rewritten.replace("a=recvonly", "a=inactive");
-
-        // If no direction attribute, add sendonly after each m= line section
-        if !rewritten.contains("a=sendonly") && !rewritten.contains("a=inactive") {
-            // Add after c= line in each media section
-            let lines: Vec<&str> = rewritten.lines().collect();
-            let mut i = 0;
-            let mut modified_lines: Vec<String> = Vec::new();
-            let mut in_media_section = false;
-            let mut added_direction = false;
-
-            while i < lines.len() {
-                let line = lines[i];
-                modified_lines.push(line.to_string());
-
-                if line.starts_with("m=") {
-                    in_media_section = true;
-                    added_direction = false;
-                } else if in_media_section && line.starts_with("c=") && !added_direction {
-                    modified_lines.push("a=sendonly".to_string());
-                    added_direction = true;
-                }
-
-                i += 1;
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rewrite_offer_for_b_leg`], in every mode.
+    pub fn rewrite_for_hold(
+        &self,
+        sdp: &str,
+        local_address: &MediaAddress,
+    ) -> Result<SdpRewriteResult, SdpRewriteError> {
+        let anchored = Self::rewrite_connection_and_port(sdp, local_address)?;
+        let mut rewritten = map_direction(&anchored, |name| {
+            if name.eq_ignore_ascii_case("sendrecv") {
+                Some("sendonly")
+            } else if name.eq_ignore_ascii_case("recvonly") {
+                Some("inactive")
+            } else {
+                None
             }
-
-            rewritten = modified_lines.join("\r\n");
-            if !rewritten.ends_with("\r\n") {
-                rewritten.push_str("\r\n");
-            }
+        })?;
+        // If no direction attribute, add sendonly after the c= line of each
+        // media section.
+        if !is_hold_sdp(&rewritten) {
+            rewritten = add_sendonly(&rewritten)?;
         }
-
-        SdpRewriteResult::modified(sdp.to_string(), rewritten)
+        Ok(SdpRewriteResult::modified(sdp.to_string(), rewritten))
     }
 
     /// Rewrites SDP for resume (sendrecv).
-    pub fn rewrite_for_resume(&self, sdp: &str, local_address: &MediaAddress) -> SdpRewriteResult {
-        let mut rewritten = Self::rewrite_connection_and_port(sdp, local_address);
-
-        // Change direction back to sendrecv
-        rewritten = rewritten.replace("a=sendonly", "a=sendrecv");
-        rewritten = rewritten.replace("a=inactive", "a=sendrecv");
-        rewritten = rewritten.replace("a=recvonly", "a=sendrecv");
-
-        SdpRewriteResult::modified(sdp.to_string(), rewritten)
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rewrite_offer_for_b_leg`], in every mode.
+    pub fn rewrite_for_resume(
+        &self,
+        sdp: &str,
+        local_address: &MediaAddress,
+    ) -> Result<SdpRewriteResult, SdpRewriteError> {
+        let anchored = Self::rewrite_connection_and_port(sdp, local_address)?;
+        let rewritten = map_direction(&anchored, |name| {
+            ["sendonly", "inactive", "recvonly"]
+                .iter()
+                .any(|d| name.eq_ignore_ascii_case(d))
+                .then_some("sendrecv")
+        })?;
+        Ok(SdpRewriteResult::modified(sdp.to_string(), rewritten))
     }
 
     /// Internal: Rewrite connection (c=) and media port (m=) lines.
-    fn rewrite_connection_and_port(sdp: &str, local_address: &MediaAddress) -> String {
-        let mut result = String::with_capacity(sdp.len() + 100);
-        let addr_type = if local_address.address.contains(':') {
-            "IP6"
-        } else {
-            "IP4"
-        };
-
-        for line in sdp.lines() {
-            if is_unanchored_transport_attr(line) {
-                continue;
-            }
-            if line.starts_with("c=") {
-                // Replace connection line
-                // Format: c=<nettype> <addrtype> <connection-address>
-                result.push_str("c=IN ");
-                result.push_str(addr_type);
-                result.push(' ');
-                result.push_str(&local_address.address);
-            } else if line.starts_with("m=") {
-                // Replace port in media line
-                // Format: m=<media> <port> <proto> <fmt> ...
-                // RFC 3264 §6/§8: a declined stream (port 0) stays declined;
-                // giving it the anchored port would re-enable it.
-                if mline_port(line) == Some(0) {
-                    result.push_str(line);
-                } else if let Some(rewritten) = Self::rewrite_media_line(line, local_address.port) {
-                    result.push_str(&rewritten);
-                } else {
-                    result.push_str(line);
-                }
-            } else {
-                result.push_str(line);
-            }
-            result.push_str("\r\n");
-        }
-
-        result
+    fn rewrite_connection_and_port(
+        sdp: &str,
+        local_address: &MediaAddress,
+    ) -> Result<String, SdpRewriteError> {
+        Self::anchor(sdp, local_address, |_| local_address.port)
     }
 
-    /// Rewrites an m= line with a new port.
-    fn rewrite_media_line(line: &str, port: u16) -> Option<String> {
-        // m=audio 49170 RTP/SAVP 0 8 97
-        let parts: Vec<&str> = line.splitn(4, ' ').collect();
-        if parts.len() < 4 {
-            return None;
+    /// The one rewrite pass. Every `c=` line, whatever it holds, becomes the
+    /// B2BUA's; every active m-line gets the port `port_of` returns for its
+    /// zero-based index; the attributes of [`is_unanchored_transport_attr`]
+    /// are dropped, and a stream whose peer is reached through a URI
+    /// ([`MediaLine::is_uri_transport`], [`Attribute::is_stream_uri`]) is
+    /// declined.
+    // NIST 800-53 Rev5: SC-7, AC-4, SI-10, SC-24 (a line that cannot be read
+    // refuses the body)
+    fn anchor(
+        sdp: &str,
+        local_address: &MediaAddress,
+        mut port_of: impl FnMut(usize) -> u16,
+    ) -> Result<String, SdpRewriteError> {
+        let connection = connection_line(local_address)?;
+        let mut result = String::with_capacity(sdp.len().saturating_add(100));
+        let mut m_index = 0usize;
+        // The m-line of the current section and where it is in `result`,
+        // while that section is active there.
+        let mut open: Option<(MediaLine<'_>, Range<usize>)> = None;
+        // Active m-lines, and those of them declined for their URI.
+        let (mut active, mut declined) = (0usize, 0usize);
+        for line in sdp_lines(sdp) {
+            let line = line?;
+            if let Some(value) = line.media_value() {
+                let media = MediaLine::parse(value)?;
+                // RFC 3264 §6/§8: a declined stream (port 0) stays declined;
+                // giving it the anchored port would re-enable it.
+                let wanted = if media.port == 0 { 0 } else { port_of(m_index) };
+                let own_uri = wanted != 0 && media.is_uri_transport();
+                let port = if own_uri { 0 } else { wanted };
+                let start = result.len();
+                media.write_with_port(port, &mut result);
+                open = (port != 0).then_some((media, start..result.len()));
+                active = active.saturating_add(usize::from(wanted != 0));
+                declined = declined.saturating_add(usize::from(own_uri));
+                m_index = m_index.saturating_add(1);
+            } else if line.connection().is_some() {
+                result.push_str(&connection);
+            } else if !line.attribute().is_some_and(is_unanchored_transport_attr) {
+                line.write_to(&mut result);
+            } else if line.attribute().is_some_and(|a| a.is_stream_uri())
+                && let Some((media, written)) = open.take()
+            {
+                // At most once per section, so the pass stays linear.
+                let mut m_line = String::new();
+                media.write_with_port(0, &mut m_line);
+                result.replace_range(written, &m_line);
+                declined = declined.saturating_add(1);
+            }
         }
-
-        Some(format!("{} {} {} {}", parts[0], port, parts[2], parts[3]))
+        if declined > 0 && declined == active {
+            return Err(SdpRewriteError::NoRelayableStream);
+        }
+        Ok(result)
     }
 
     /// Rewrites `sdp` so that only the selected m-line is anchored.
     ///
     /// - every `c=` line gets the B2BUA address;
     /// - the selected m-line gets `local_address.port`;
-    /// - declined m-lines (port 0) stay declined (RFC 3264 §8.2);
+    /// - declined m-lines (port 0) stay declined, and one whose peer is
+    ///   reached through a URI of its own becomes declined (RFC 3264 §5.1,
+    ///   §6, §8.2);
     /// - when the selected stream or any other m-line is `image`, every other
     ///   active m-line is declined in place with port 0, because the relay
     ///   anchors exactly one stream (RFC 3264 §8: m-lines are never removed);
     /// - otherwise other active m-lines keep the legacy behaviour and share
     ///   the anchored port (POA&M-293).
+    ///
+    /// # Errors
+    ///
+    /// [`SdpRewriteError`] when the SDP cannot be anchored, has no m-line at
+    /// `selected.index`, or keeps no active stream; it must not be forwarded
+    /// then.
     // POAM: POA&M-293 - one anchored m-line per call; non-T.38 multi-stream
     // SDP keeps sharing the anchored port.
     pub fn rewrite_with_selection(
         sdp: &str,
         local_address: &MediaAddress,
         selected: &AnchoredStream,
-    ) -> String {
-        let any_image = selected.kind == StreamKind::Image
-            || sdp
-                .lines()
-                .filter(|l| l.starts_with("m="))
-                .any(|l| mline_kind(l) == StreamKind::Image);
-        let addr_type = if local_address.address.contains(':') {
-            "IP6"
-        } else {
-            "IP4"
-        };
-        let mut result = String::with_capacity(sdp.len() + 100);
-        let mut m_index = 0usize;
-        for line in sdp.lines() {
-            if is_unanchored_transport_attr(line) {
-                continue;
-            }
-            if line.starts_with("c=") {
-                result.push_str("c=IN ");
-                result.push_str(addr_type);
-                result.push(' ');
-                result.push_str(&local_address.address);
-            } else if line.starts_with("m=") {
-                let idx = m_index;
-                m_index += 1;
-                let port = if mline_port(line) == Some(0) {
-                    None
-                } else if idx == selected.index {
-                    Some(local_address.port)
-                } else if any_image {
-                    Some(0)
-                } else {
-                    Some(local_address.port)
-                };
-                match port.and_then(|p| Self::rewrite_media_line(line, p)) {
-                    Some(rewritten) => result.push_str(&rewritten),
-                    None => result.push_str(line),
-                }
-            } else {
-                result.push_str(line);
-            }
-            result.push_str("\r\n");
+    ) -> Result<String, SdpRewriteError> {
+        let any_image = selected.kind == StreamKind::Image || has_image_stream(sdp);
+        if media_values(sdp).nth(selected.index).is_none() {
+            return Err(SdpRewriteError::StreamNotFound);
         }
-        result
+        Self::anchor(sdp, local_address, |index| {
+            if any_image && index != selected.index {
+                0
+            } else {
+                local_address.port
+            }
+        })
     }
 }
+
+/// The `c=` line that anchors media on `local` (RFC 8866 §5.7), with CRLF.
+fn connection_line(local: &MediaAddress) -> Result<String, SdpRewriteError> {
+    let address = local.address.as_str();
+    if address.is_empty() || address.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err(SdpRewriteError::InvalidLocalAddress);
+    }
+    let addr_type = if address.contains(':') { "IP6" } else { "IP4" };
+    Ok(format!("c=IN {addr_type} {address}\r\n"))
+}
+
+/// Copies `sdp` with each attribute `replacement` names replaced by the
+/// direction attribute it returns (RFC 8866 §6.7).
+fn map_direction(
+    sdp: &str,
+    replacement: impl Fn(&str) -> Option<&'static str>,
+) -> Result<String, SdpRewriteError> {
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp_lines(sdp) {
+        let line = line?;
+        if let Some(direction) = line.attribute().and_then(|a| replacement(a.name)) {
+            out.push_str("a=");
+            out.push_str(direction);
+            out.push_str("\r\n");
+        } else {
+            line.write_to(&mut out);
+        }
+    }
+    Ok(out)
+}
+
+/// Copies `sdp` with `a=sendonly` after the first `c=` line of each media
+/// section.
+fn add_sendonly(sdp: &str) -> Result<String, SdpRewriteError> {
+    let mut out = String::with_capacity(sdp.len().saturating_add(32));
+    let mut pending = false;
+    for line in sdp_lines(sdp) {
+        let line = line?;
+        line.write_to(&mut out);
+        if line.media_value().is_some() {
+            pending = true;
+        } else if pending && line.connection().is_some() {
+            out.push_str("a=sendonly\r\n");
+            pending = false;
+        }
+    }
+    Ok(out)
+}
+
+/// Attributes dropped from every anchored body, besides `ice-*`
+/// ([`is_unanchored_transport_attr`]).
+const UNANCHORED_ATTRIBUTES: [&str; 15] = [
+    // The sender's transport addresses and ports.
+    "candidate",         // RFC 8839 §5.1
+    "remote-candidates", // RFC 8839 §5.2
+    "end-of-candidates", // RFC 8840
+    "rtcp",              // RFC 3605 §2.1
+    "multicast-rtcp",    // RFC 6128 §2
+    "portmapping-req",   // RFC 6284 §7.1
+    "altc",              // RFC 6947 §4.1
+    "ccap",              // RFC 7006 §3.1.2
+    "visited-realm",     // 3GPP TS 24.229 (optimal media routing)
+    "secondary-realm",   // 3GPP TS 24.229
+    "path",              // RFC 4975 §8.2 (MSRP URI)
+    "websocket-uri",     // RFC 8124 §3.2
+    // Names the peer's own media source.
+    "source-filter", // RFC 4570 §3
+    // Wraps any other attribute or line, which nothing here has checked.
+    "acap", // RFC 5939 §3.4.1
+    "alt",  // RFC 6064
+];
 
 /// Attributes that carry a peer transport address or ICE state and so would
 /// bypass, or leak around, an anchored relay (SR-18).
@@ -317,34 +442,50 @@ impl SdpRewriter {
 ///   `a=ice-*` attribute (RFC 8839): the relay is not an ICE agent, so a
 ///   forwarded candidate lets the far end pick a direct pair past the relay
 ///   and exposes the other leg's addresses.
-/// - `a=rtcp:` (RFC 3605): its explicit port or address points at the other
-///   leg. Dropped, RTCP defaults to the anchored RTP port + 1 on the
-///   rewritten `c=` address. `a=rtcp-mux`, `a=rtcp-fb` and `a=rtcp-rsize`
-///   are not transport addresses and are kept.
+/// - `a=rtcp:` (RFC 3605), `a=multicast-rtcp` and `a=portmapping-req`: an
+///   explicit port or address of the other leg. Dropped, RTCP defaults to
+///   the anchored RTP port + 1 on the rewritten `c=` address. `a=rtcp-mux`,
+///   `a=rtcp-fb` and `a=rtcp-rsize` are not transport addresses and are kept.
+/// - `a=altc`, `a=ccap`, `a=visited-realm`, `a=secondary-realm`: an address
+///   to use in place of the `c=` line.
+/// - `a=path` (MSRP) and `a=websocket-uri`: a URI the receiver connects to
+///   instead of the `c=` address and `m=` port. The relay carries neither,
+///   so the stream is declined as well ([`SdpRewriter`]).
+/// - `a=source-filter` (RFC 4570): media arrives from the B2BUA, so a filter
+///   on the peer's source address is wrong as well as revealing.
+/// - `a=acap` (RFC 5939) and `a=alt` (RFC 6064) wrap any attribute or line,
+///   keying included, that the media policy has not checked. A potential
+///   configuration that refers to a missing capability is not valid
+///   (RFC 5939 §3.6.2), so the checked actual configuration applies.
+/// - `a=cpar`, `a=cparmin`, `a=cparmax` (RFC 3407): unless the wrapped line
+///   is a `b=` line, or an attribute that is neither dropped nor keying.
+///   Gateways declare T.38 parameters this way, and those are kept.
 ///
-/// Attribute names are matched ignoring ASCII case, so a case variant cannot
-/// slip past.
+/// Attribute names are matched ignoring ASCII case and end at the first `:` or
+/// blank.
 // NIST 800-53 Rev5: SC-7 (boundary protection), AC-4 (information flow
 // enforcement)
 // POAM: POA&M-480 - the relay is not an ICE-lite agent; ICE-only peers
 // (WebRTC) cannot use anchored media.
-fn is_unanchored_transport_attr(line: &str) -> bool {
-    let Some(attr) = line.strip_prefix("a=") else {
-        return false;
+fn is_unanchored_transport_attr(attr: Attribute<'_>) -> bool {
+    if !attr.is_capability_parameter() {
+        return is_unanchored(attr);
+    }
+    let Some(Ok(wrapped)) = attr.wrapped_line() else {
+        return true;
     };
-    let name = attr
-        .split(|c: char| c == ':' || c.is_ascii_whitespace())
-        .next()
-        .unwrap_or_default();
-    let has_prefix = |p: &str| {
-        name.get(..p.len())
-            .is_some_and(|h| h.eq_ignore_ascii_case(p))
-    };
-    name.eq_ignore_ascii_case("candidate")
-        || name.eq_ignore_ascii_case("remote-candidates")
-        || name.eq_ignore_ascii_case("end-of-candidates")
-        || name.eq_ignore_ascii_case("rtcp")
-        || has_prefix("ice-")
+    !wrapped.is_bandwidth()
+        && wrapped
+            .attribute()
+            .is_none_or(|a| is_unanchored(a) || a.is_capability_parameter() || a.is_keying())
+}
+
+/// Whether the name is in [`UNANCHORED_ATTRIBUTES`] or starts with `ice-`.
+fn is_unanchored(attr: Attribute<'_>) -> bool {
+    attr.name
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ice-"))
+        || attr.is_one_of(&UNANCHORED_ATTRIBUTES)
 }
 
 /// Kind of an anchored media stream.
@@ -388,29 +529,26 @@ const fn kind_of(media_type: MediaType) -> StreamKind {
     }
 }
 
-/// Port of an `m=` line (`m=<media> <port>[/<n>] ...`), if well formed.
-fn mline_port(line: &str) -> Option<u16> {
-    let port = line.split_whitespace().nth(1)?;
-    port.split('/').next()?.parse().ok()
+/// Kind of an m-line from its media token.
+fn mline_kind(media: &str) -> StreamKind {
+    if media.eq_ignore_ascii_case("audio") {
+        StreamKind::Audio
+    } else if media.eq_ignore_ascii_case("image") {
+        StreamKind::Image
+    } else {
+        StreamKind::Other
+    }
 }
 
-/// Kind of an `m=` line from its media token.
-fn mline_kind(line: &str) -> StreamKind {
-    let media = line
-        .strip_prefix("m=")
-        .and_then(|l| l.split_whitespace().next());
-    match media {
-        Some(m) if m.eq_ignore_ascii_case("audio") => StreamKind::Audio,
-        Some(m) if m.eq_ignore_ascii_case("image") => StreamKind::Image,
-        _ => StreamKind::Other,
-    }
+/// The unchecked values of the `m=` lines of `sdp`, in order. Lines that
+/// cannot be read are left out; the rewrite refuses such a body.
+fn media_values(sdp: &str) -> impl Iterator<Item = &str> {
+    sdp_lines(sdp).filter_map(|line| line.ok()?.media_value())
 }
 
 /// Returns true if any m-line in `sdp` is `m=image` (active or declined).
 pub fn has_image_stream(sdp: &str) -> bool {
-    sdp.lines()
-        .filter(|l| l.starts_with("m="))
-        .any(|l| mline_kind(l) == StreamKind::Image)
+    media_values(sdp).any(|v| mline_kind(media_token(v)) == StreamKind::Image)
 }
 
 /// Parses `sdp` (RFC 8866, total parser) for stream classification.
@@ -424,24 +562,28 @@ fn parse_sdp(sdp: &str) -> Option<SessionDescription> {
 /// no m-line is active. With [`StreamPreference::Image`] the first active
 /// image m-line wins, else the first active audio one; with
 /// [`StreamPreference::Audio`] the order is reversed. Failing both, the first
-/// active m-line of any kind is selected.
+/// active m-line of any kind is selected. A stream the rewrite declines
+/// because its peer is reached through a URI of its own is not selected.
 // NIST 800-53 Rev5: SI-10 (SDP is parsed by the total proto-sdp parser)
 pub fn select_anchored_stream(sdp: &str, prefer: StreamPreference) -> Option<AnchoredStream> {
     let parsed = parse_sdp(sdp)?;
-    let active = |kind: StreamKind| {
-        parsed
-            .media
-            .iter()
-            .enumerate()
-            .find(|(_, m)| m.port != 0 && kind_of(m.media_type) == kind)
+    // A body with a line that cannot be read is refused by the rewrite; its
+    // streams are still classified here.
+    let streams = streams(sdp).unwrap_or_default();
+    let relayable = || {
+        parsed.media.iter().enumerate().filter(|(i, m)| {
+            let own_uri = streams.get(*i).is_some_and(|s| s.own_uri);
+            m.port != 0 && !own_uri
+        })
     };
+    let active = |kind: StreamKind| relayable().find(|(_, m)| kind_of(m.media_type) == kind);
     let (first, second) = match prefer {
         StreamPreference::Image => (StreamKind::Image, StreamKind::Audio),
         StreamPreference::Audio => (StreamKind::Audio, StreamKind::Image),
     };
     let (index, media) = active(first)
         .or_else(|| active(second))
-        .or_else(|| parsed.media.iter().enumerate().find(|(_, m)| m.port != 0))?;
+        .or_else(|| relayable().next())?;
     Some(AnchoredStream {
         index,
         kind: kind_of(media.media_type),
@@ -475,9 +617,10 @@ pub fn t38_params_at(sdp: &str, index: usize) -> Option<T38Params> {
 /// Replaces the `T38*` attribute lines of the m-section at `index`.
 ///
 /// The canonical lines from `params` (ITU-T T.38 Annex D casing) go at the
-/// end of the m-section; other lines are kept byte-for-byte.
+/// end of the m-section; the text of other lines is kept. A line that cannot
+/// be read is kept as it is, so that [`SdpRewriter`] still refuses the body.
 pub fn rewrite_t38_attributes(sdp: &str, index: usize, params: &T38Params) -> String {
-    let mut out = String::with_capacity(sdp.len() + 64);
+    let mut out = String::with_capacity(sdp.len().saturating_add(64));
     let mut m_index: Option<usize> = None;
     let mut emitted = false;
     let emit = |out: &mut String| {
@@ -486,23 +629,25 @@ pub fn rewrite_t38_attributes(sdp: &str, index: usize, params: &T38Params) -> St
             out.push_str("\r\n");
         }
     };
-    for line in sdp.lines() {
-        if line.starts_with("m=") {
+    for raw in sdp.split_inclusive('\n') {
+        let Ok(line) = SdpLine::parse(raw) else {
+            out.push_str(raw);
+            continue;
+        };
+        if line.media_value().is_some() {
             if m_index == Some(index) && !emitted {
                 emit(&mut out);
                 emitted = true;
             }
-            m_index = Some(m_index.map_or(0, |i| i + 1));
+            m_index = Some(m_index.map_or(0, |i| i.saturating_add(1)));
         }
         let is_t38 = line
-            .strip_prefix("a=")
-            .map(|a| a.split(':').next().unwrap_or(a))
-            .is_some_and(proto_sdp::t38::is_t38_attribute_name);
+            .attribute()
+            .is_some_and(|a| proto_sdp::t38::is_t38_attribute_name(a.name));
         if m_index == Some(index) && is_t38 {
             continue;
         }
-        out.push_str(line);
-        out.push_str("\r\n");
+        line.write_to(&mut out);
     }
     if m_index == Some(index) && !emitted {
         emit(&mut out);
@@ -510,80 +655,114 @@ pub fn rewrite_t38_attributes(sdp: &str, index: usize, params: &T38Params) -> St
     out
 }
 
-/// Extracts media address from an SDP.
-///
-/// Returns the connection address and first media port found.
-pub fn extract_media_address(sdp: &str) -> Option<MediaAddress> {
-    let mut address: Option<String> = None;
-    let mut port: Option<u16> = None;
+/// What the choice of a stream needs to know about one media section.
+#[derive(Debug, Clone, Copy)]
+struct Stream {
+    active: bool,
+    /// `m=image <port> udptl`.
+    udptl_image: bool,
+    /// Its peer is reached through a URI ([`MediaLine::is_uri_transport`],
+    /// [`Attribute::is_stream_uri`]).
+    own_uri: bool,
+}
 
-    for line in sdp.lines() {
-        if line.starts_with("c=") {
-            // c=IN IP4 192.168.1.100
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 {
-                address = Some(parts[2].to_string());
-            }
-        } else if line.starts_with("m=") && port.is_none() {
-            // m=audio 49170 RTP/SAVP 0
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                port = parts[1].parse().ok();
-            }
+impl Stream {
+    /// Active, and still active after the rewrite.
+    const fn relayable(self) -> bool {
+        self.active && !self.own_uri
+    }
+}
+
+/// The media sections of `sdp` in order. `None` when a line cannot be read.
+fn streams(sdp: &str) -> Option<Vec<Stream>> {
+    let mut out: Vec<Stream> = Vec::new();
+    for line in sdp_lines(sdp) {
+        let line = line.ok()?;
+        if let Some(value) = line.media_value() {
+            let media = MediaLine::parse(value).ok()?;
+            out.push(Stream {
+                active: media.port != 0,
+                udptl_image: media.is_udptl_image(),
+                own_uri: media.is_uri_transport(),
+            });
+        } else if let Some(current) = out.last_mut()
+            && line.attribute().is_some_and(|a| a.is_stream_uri())
+        {
+            current.own_uri = true;
         }
     }
+    Some(out)
+}
 
-    match (address, port) {
-        (Some(addr), Some(p)) => Some(MediaAddress::new(addr, p)),
-        _ => None,
-    }
+/// Zero-based index of the m-line whose peer address the relay uses: the
+/// first relayable one other than `m=image ... udptl` (the stream
+/// [`crate::anchored_dtls`] reads), else the first relayable one, else the
+/// first one. `None` without an m-line, or when the body cannot be read.
+fn relayed_stream(sdp: &str) -> Option<usize> {
+    let streams = streams(sdp)?;
+    streams
+        .iter()
+        .position(|s| s.relayable() && !s.udptl_image)
+        .or_else(|| streams.iter().position(|s| s.relayable()))
+        .or_else(|| (!streams.is_empty()).then_some(0))
+}
+
+/// Extracts the peer's media address from an SDP.
+///
+/// Address and port belong to one m-line: the first active one that is not
+/// `m=image ... udptl`, else the first active one, else the first one. A
+/// stream the rewrite declines does not count as active. See
+/// [`extract_media_address_for`] for the address.
+// POAM: POA&M-293 - one anchored m-line per call.
+pub fn extract_media_address(sdp: &str) -> Option<MediaAddress> {
+    extract_media_address_for(sdp, relayed_stream(sdp)?)
 }
 
 /// Extracts the media address of the m-line at `index`.
 ///
 /// The address is the m-section `c=` if present, else the session-level
 /// `c=` (RFC 8866 §5.7); the port is that m-line's port (0 if declined).
+/// `None` when there is no such m-line, no `c=` line applies to it, the one
+/// that applies has no address, or a line of the body cannot be read.
+// NIST 800-53 Rev5: SI-10
 pub fn extract_media_address_for(sdp: &str, index: usize) -> Option<MediaAddress> {
-    let mut session_addr: Option<String> = None;
-    let mut media_addr: Option<String> = None;
+    // Empty when the `c=` line is there but has no address.
+    let mut session_addr: Option<&str> = None;
+    let mut media_addr: Option<&str> = None;
     let mut port: Option<u16> = None;
     let mut m_index: Option<usize> = None;
-    for line in sdp.lines() {
-        if line.starts_with("m=") {
-            let next = m_index.map_or(0, |i| i + 1);
-            if next > index {
-                break;
+    for line in sdp_lines(sdp) {
+        let line = line.ok()?;
+        if let Some(value) = line.media_value() {
+            let current = m_index.map_or(0, |i| i.saturating_add(1));
+            m_index = Some(current);
+            if current == index {
+                port = Some(MediaLine::parse(value).ok()?.port);
             }
-            m_index = Some(next);
-            if next == index {
-                port = mline_port(line);
-            }
-        } else if line.starts_with("c=") {
-            let addr = line.split_whitespace().nth(2).map(str::to_string);
+        } else if let Some(addr) = line.connection() {
             match m_index {
-                None => session_addr = addr,
-                Some(i) if i == index => media_addr = addr,
+                None => session_addr = Some(addr),
+                Some(i) if i == index => media_addr = Some(addr),
                 Some(_) => {}
             }
         }
     }
-    let addr = media_addr.or(session_addr)?;
+    let addr = media_addr.or(session_addr).filter(|a| !a.is_empty())?;
     Some(MediaAddress::new(addr, port?))
 }
 
 /// Checks if SDP indicates hold (sendonly or inactive).
 pub fn is_hold_sdp(sdp: &str) -> bool {
-    sdp.contains("a=sendonly") || sdp.contains("a=inactive")
+    sdp_lines(sdp)
+        .filter_map(|line| line.ok()?.attribute())
+        .any(|a| a.name.eq_ignore_ascii_case("sendonly") || a.name.eq_ignore_ascii_case("inactive"))
 }
 
 /// Checks if SDP uses the "hold" connection address (0.0.0.0).
 pub fn is_connection_hold(sdp: &str) -> bool {
-    for line in sdp.lines() {
-        if line.starts_with("c=") && line.contains("0.0.0.0") {
-            return true;
-        }
-    }
-    false
+    sdp_lines(sdp)
+        .filter_map(|line| line.ok()?.connection())
+        .any(|address| address == "0.0.0.0")
 }
 
 #[cfg(test)]
@@ -607,7 +786,9 @@ mod tests {
         assert!(!rewriter.requires_rewrite());
 
         let local = MediaAddress::new("10.0.0.1", 20000);
-        let result = rewriter.rewrite_offer_for_b_leg(SAMPLE_SDP, &local);
+        let result = rewriter
+            .rewrite_offer_for_b_leg(SAMPLE_SDP, &local)
+            .unwrap();
 
         assert!(!result.modified);
         assert_eq!(result.rewritten, SAMPLE_SDP);
@@ -619,7 +800,9 @@ mod tests {
         assert!(rewriter.requires_rewrite());
 
         let local = MediaAddress::new("10.0.0.1", 20000);
-        let result = rewriter.rewrite_offer_for_b_leg(SAMPLE_SDP, &local);
+        let result = rewriter
+            .rewrite_offer_for_b_leg(SAMPLE_SDP, &local)
+            .unwrap();
 
         assert!(result.modified);
         assert!(result.rewritten.contains("c=IN IP4 10.0.0.1"));
@@ -635,7 +818,9 @@ mod tests {
         assert!(rewriter.requires_rewrite());
 
         let local = MediaAddress::new("10.0.0.1", 30000);
-        let result = rewriter.rewrite_answer_for_a_leg(SAMPLE_SDP, &local);
+        let result = rewriter
+            .rewrite_answer_for_a_leg(SAMPLE_SDP, &local)
+            .unwrap();
 
         assert!(result.modified);
         assert!(result.rewritten.contains("c=IN IP4 10.0.0.1"));
@@ -647,7 +832,9 @@ mod tests {
         let rewriter = SdpRewriter::new(B2buaMode::MediaRelay);
 
         let local = MediaAddress::new("2001:db8::1", 20000);
-        let result = rewriter.rewrite_offer_for_b_leg(SAMPLE_SDP, &local);
+        let result = rewriter
+            .rewrite_offer_for_b_leg(SAMPLE_SDP, &local)
+            .unwrap();
 
         assert!(result.rewritten.contains("c=IN IP6 2001:db8::1"));
     }
@@ -657,7 +844,7 @@ mod tests {
         let rewriter = SdpRewriter::new(B2buaMode::MediaRelay);
 
         let local = MediaAddress::new("10.0.0.1", 20000);
-        let result = rewriter.rewrite_for_hold(SAMPLE_SDP, &local);
+        let result = rewriter.rewrite_for_hold(SAMPLE_SDP, &local).unwrap();
 
         assert!(result.rewritten.contains("a=sendonly"));
         assert!(!result.rewritten.contains("a=sendrecv"));
@@ -669,7 +856,7 @@ mod tests {
         let rewriter = SdpRewriter::new(B2buaMode::MediaRelay);
 
         let local = MediaAddress::new("10.0.0.1", 20000);
-        let result = rewriter.rewrite_for_resume(&hold_sdp, &local);
+        let result = rewriter.rewrite_for_resume(&hold_sdp, &local).unwrap();
 
         assert!(result.rewritten.contains("a=sendrecv"));
         assert!(!result.rewritten.contains("a=sendonly"));
@@ -705,7 +892,9 @@ mod tests {
     fn test_preserve_sdp_structure() {
         let rewriter = SdpRewriter::new(B2buaMode::MediaRelay);
         let local = MediaAddress::new("10.0.0.1", 20000);
-        let result = rewriter.rewrite_offer_for_b_leg(SAMPLE_SDP, &local);
+        let result = rewriter
+            .rewrite_offer_for_b_leg(SAMPLE_SDP, &local)
+            .unwrap();
 
         // Verify structure is preserved
         assert!(result.rewritten.starts_with("v=0"));
@@ -731,7 +920,9 @@ mod tests {
     fn test_port_zero_preserved() {
         let rewriter = SdpRewriter::new(B2buaMode::MediaRelay);
         let local = MediaAddress::new("10.0.0.1", 20000);
-        let result = rewriter.rewrite_offer_for_b_leg(T38_REINVITE, &local);
+        let result = rewriter
+            .rewrite_offer_for_b_leg(T38_REINVITE, &local)
+            .unwrap();
         assert!(result.rewritten.contains("m=audio 0 RTP/AVP 0"));
         assert!(result.rewritten.contains("m=image 20000 udptl t38"));
     }
@@ -772,7 +963,8 @@ mod tests {
         // Image selected: the other active stream is declined in place.
         let sel = select_anchored_stream(&both, StreamPreference::Image).unwrap();
         let out =
-            SdpRewriter::rewrite_with_selection(&both, &MediaAddress::new("10.0.0.1", 20000), &sel);
+            SdpRewriter::rewrite_with_selection(&both, &MediaAddress::new("10.0.0.1", 20000), &sel)
+                .unwrap();
         assert!(out.contains("m=audio 0 RTP/AVP 0"));
         assert!(out.contains("m=image 20000 udptl t38"));
 
@@ -780,7 +972,8 @@ mod tests {
         let av = sdp_with(&["m=audio 4000 RTP/AVP 0", "m=video 4002 RTP/AVP 96"]);
         let sel = select_anchored_stream(&av, StreamPreference::Audio).unwrap();
         let out =
-            SdpRewriter::rewrite_with_selection(&av, &MediaAddress::new("10.0.0.1", 20000), &sel);
+            SdpRewriter::rewrite_with_selection(&av, &MediaAddress::new("10.0.0.1", 20000), &sel)
+                .unwrap();
         assert!(out.contains("m=audio 20000"));
         assert!(out.contains("m=video 20000"));
 
@@ -803,7 +996,8 @@ mod tests {
         let sel = select_anchored_stream(&two, StreamPreference::Image).unwrap();
         assert_eq!(sel.index, 0);
         let out =
-            SdpRewriter::rewrite_with_selection(&two, &MediaAddress::new("10.0.0.1", 20000), &sel);
+            SdpRewriter::rewrite_with_selection(&two, &MediaAddress::new("10.0.0.1", 20000), &sel)
+                .unwrap();
         assert_eq!(out.matches("m=").count(), 3);
         assert!(out.contains("m=image 20000 udptl t38"));
         assert!(out.contains("m=audio 0 RTP/AVP 0"));
@@ -824,6 +1018,29 @@ mod tests {
         assert!(extract_media_address_for("garbage", 0).is_none());
         assert!(stream_at(&two, 3).is_none());
         assert!(t38_params_at(&two, 9).is_none());
+    }
+
+    /// The selected stream must be in the body, and the B2BUA's own address
+    /// must fit into a `c=` line. Error texts are fixed (SI-11).
+    #[test]
+    fn test_rewrite_refuses_unknown_stream_and_unusable_local_address() {
+        let local = MediaAddress::new("2001:db8::1", 20000);
+        let mut sel = select_anchored_stream(SAMPLE_SDP, StreamPreference::Audio).unwrap();
+        assert!(SdpRewriter::rewrite_with_selection(SAMPLE_SDP, &local, &sel).is_ok());
+        sel.index = 1;
+        assert_eq!(
+            SdpRewriter::rewrite_with_selection(SAMPLE_SDP, &local, &sel),
+            Err(SdpRewriteError::StreamNotFound)
+        );
+        let relay = SdpRewriter::new(B2buaMode::MediaRelay);
+        for address in ["", "192.0.2.1 x", "192.0.2.1\r\na=x"] {
+            let r = relay.rewrite_reinvite(SAMPLE_SDP, &MediaAddress::new(address, 20000));
+            assert_eq!(r.unwrap_err(), SdpRewriteError::InvalidLocalAddress);
+        }
+        let bad = SAMPLE_SDP.replace("49170", "port-text");
+        let e = relay.rewrite_offer_for_b_leg(&bad, &local).unwrap_err();
+        assert_eq!(e, SdpRewriteError::MalformedMediaLine);
+        assert_eq!(e.to_string(), "malformed SDP media line");
     }
 
     #[test]
@@ -866,7 +1083,7 @@ mod tests {
 
         // Rewrite offer for B-leg using B2BUA's B-leg address
         if let Some(addr) = ctx.address_for_b_leg() {
-            let result = rewriter.rewrite_offer_for_b_leg(SAMPLE_SDP, addr);
+            let result = rewriter.rewrite_offer_for_b_leg(SAMPLE_SDP, addr).unwrap();
             assert!(result.rewritten.contains("c=IN IP4 10.0.0.1"));
             assert!(result.rewritten.contains("m=audio 20002"));
         }
@@ -900,11 +1117,20 @@ a=sendrecv\r\n";
         let relay = SdpRewriter::new(B2buaMode::MediaRelay);
         let selected = select_anchored_stream(INTERNAL, StreamPreference::Audio).unwrap();
         let outputs = [
-            relay.rewrite_offer_for_b_leg(INTERNAL, &local).rewritten,
-            relay.rewrite_answer_for_a_leg(INTERNAL, &local).rewritten,
-            relay.rewrite_for_hold(INTERNAL, &local).rewritten,
-            relay.rewrite_for_resume(INTERNAL, &local).rewritten,
-            SdpRewriter::rewrite_with_selection(INTERNAL, &local, &selected),
+            relay
+                .rewrite_offer_for_b_leg(INTERNAL, &local)
+                .unwrap()
+                .rewritten,
+            relay
+                .rewrite_answer_for_a_leg(INTERNAL, &local)
+                .unwrap()
+                .rewritten,
+            relay.rewrite_for_hold(INTERNAL, &local).unwrap().rewritten,
+            relay
+                .rewrite_for_resume(INTERNAL, &local)
+                .unwrap()
+                .rewritten,
+            SdpRewriter::rewrite_with_selection(INTERNAL, &local, &selected).unwrap(),
         ];
         for out in outputs {
             for line in out.lines().filter(|l| !l.starts_with("o=")) {
@@ -923,6 +1149,7 @@ a=sendrecv\r\n";
         // Signalling-only mode does not anchor, so it forwards SDP as-is.
         let pass = SdpRewriter::new(B2buaMode::SignalingOnly)
             .rewrite_offer_for_b_leg(INTERNAL, &local)
+            .unwrap()
             .rewritten;
         assert_eq!(pass, INTERNAL);
     }

@@ -37,7 +37,8 @@ pub struct Config {
 
     /// OIDC issuer URL (e.g. `https://idp.example.mil/realms/voice`).
     /// Tokens must carry this `iss`; OIDC metadata + JWKS are fetched from
-    /// it. `SBC_CLIENT_CONFIG_OIDC_ISSUER`, required.
+    /// it. `SBC_CLIENT_CONFIG_OIDC_ISSUER`, required; must be an `https://`
+    /// URL ([`proto_jwt::check_issuer`]).
     pub oidc_issuer: String,
 
     /// OAuth client id the soft client uses for the browser sign-in flow;
@@ -121,14 +122,12 @@ impl Config {
         let oidc_issuer = required(&get, "SBC_CLIENT_CONFIG_OIDC_ISSUER")?
             .trim_end_matches('/')
             .to_string();
-        if !oidc_issuer.starts_with("https://") {
-            // http:// issuers are a test-bench foot-gun in production; the
-            // discovery document is the client's trust bootstrap.
-            return Err(ConfigError::Invalid {
-                var: "SBC_CLIENT_CONFIG_OIDC_ISSUER",
-                reason: "must be an https:// URL".to_string(),
-            });
-        }
+        // The discovery document is the client's trust bootstrap.
+        // NIST 800-53 Rev5: SC-8, CM-6
+        proto_jwt::check_issuer(&oidc_issuer).map_err(|e| ConfigError::Invalid {
+            var: "SBC_CLIENT_CONFIG_OIDC_ISSUER",
+            reason: e.to_string(),
+        })?;
         let oidc_client_id = required(&get, "SBC_CLIENT_CONFIG_OIDC_CLIENT_ID")?;
         let oidc_audience = get("SBC_CLIENT_CONFIG_OIDC_AUDIENCE")
             .unwrap_or_else(|| "usg-uc-provisioning".to_string());
@@ -247,21 +246,32 @@ mod tests {
     }
 
     #[test]
-    fn http_issuer_is_rejected() {
-        let err = Config::from_lookup(|var| {
-            if var == "SBC_CLIENT_CONFIG_OIDC_ISSUER" {
-                Some("http://idp.example.mil/realms/voice".into())
-            } else {
-                base_env(var)
-            }
-        })
-        .expect_err("must fail");
-        assert!(matches!(
-            err,
-            ConfigError::Invalid {
-                var: "SBC_CLIENT_CONFIG_OIDC_ISSUER",
-                ..
-            }
-        ));
+    fn oidc_issuer_must_be_https_without_user_info_or_query() {
+        for iss in [
+            "http://idp.example.mil/realms/voice",
+            "https://qa-user:qa-word@idp.example.mil",
+            "https://idp.example.mil/realms/voice?x=1",
+            "https:///realms/voice",
+        ] {
+            let err = Config::from_lookup(|var| {
+                if var == "SBC_CLIENT_CONFIG_OIDC_ISSUER" {
+                    Some(iss.into())
+                } else {
+                    base_env(var)
+                }
+            })
+            .expect_err("must fail");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        var: "SBC_CLIENT_CONFIG_OIDC_ISSUER",
+                        ..
+                    }
+                ),
+                "{iss}: {err:?}"
+            );
+            assert!(!err.to_string().contains("qa-"), "{err}");
+        }
     }
 }

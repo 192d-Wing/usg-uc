@@ -118,7 +118,7 @@ async fn end_to_end_sign_fetch_verify() {
         .await
         .unwrap();
     let ctx = CallContext {
-        orig: vec![canonicalize_tn("12025550100").unwrap()],
+        orig: canonicalize_tn("12025550100"),
         dest: vec![canonicalize_tn("12025550101").unwrap()],
     };
     let r = v.verify(&prepared, &ctx, &key, now);

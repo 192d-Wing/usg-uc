@@ -89,7 +89,7 @@ fn bench(c: &mut Criterion) {
 
     let v = Verifier::default();
     let ctx = CallContext {
-        orig: vec![canonicalize_tn("12025550100").unwrap()],
+        orig: canonicalize_tn("12025550100"),
         dest: vec![canonicalize_tn("12025550101").unwrap()],
     };
     c.bench_function("verifier_prepare", |b| {

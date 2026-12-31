@@ -41,7 +41,8 @@ pub struct Config {
     /// middleware *also* accepts operator OIDC bearer tokens (scope
     /// `config-admin`) — so the dashboard uses one token for both the
     /// central config API and this per-site API. The legacy cookie/HMAC
-    /// admin login keeps working alongside it.
+    /// admin login keeps working alongside it. Must be an `https://` URL
+    /// (`proto_jwt::check_issuer`); anything else stops startup.
     pub oidc_issuer: Option<String>,
     /// Accepted OIDC audience (required iff `oidc_issuer` is set).
     pub oidc_audience: Option<String>,
@@ -109,19 +110,10 @@ impl Config {
         let daemon_http_url = std::env::var("SBC_DAEMON_HTTP_URL")
             .map_err(|_| ConfigError::Missing("SBC_DAEMON_HTTP_URL"))?;
 
-        // OIDC is optional but issuer+audience must come as a pair.
-        let oidc_issuer = std::env::var("SBC_OIDC_ISSUER")
-            .ok()
-            .filter(|s| !s.is_empty());
-        let oidc_audience = std::env::var("SBC_OIDC_AUDIENCE")
-            .ok()
-            .filter(|s| !s.is_empty());
-        if oidc_issuer.is_some() != oidc_audience.is_some() {
-            return Err(ConfigError::Invalid {
-                var: "SBC_OIDC_ISSUER/SBC_OIDC_AUDIENCE",
-                reason: "set both or neither".to_string(),
-            });
-        }
+        let (oidc_issuer, oidc_audience) = parse_oidc(
+            std::env::var("SBC_OIDC_ISSUER").ok(),
+            std::env::var("SBC_OIDC_AUDIENCE").ok(),
+        )?;
 
         let trusted_proxies = sbc_http_util::parse_cidr_list(
             &std::env::var("SBC_TRUSTED_PROXIES").unwrap_or_default(),
@@ -175,6 +167,34 @@ impl Config {
             audit_path,
         })
     }
+}
+
+/// Operator OIDC settings, in the order (issuer, audience). Both are
+/// optional (empty means unset) but must come as a pair, and the issuer
+/// must be an `https` URL.
+///
+/// # Errors
+/// [`ConfigError::Invalid`] when only one is set or the issuer is refused.
+// NIST 800-53 Rev5: SC-8, CM-6
+fn parse_oidc(
+    issuer: Option<String>,
+    audience: Option<String>,
+) -> Result<(Option<String>, Option<String>), ConfigError> {
+    let issuer = issuer.filter(|s| !s.is_empty());
+    let audience = audience.filter(|s| !s.is_empty());
+    if issuer.is_some() != audience.is_some() {
+        return Err(ConfigError::Invalid {
+            var: "SBC_OIDC_ISSUER/SBC_OIDC_AUDIENCE",
+            reason: "set both or neither".to_string(),
+        });
+    }
+    if let Some(iss) = issuer.as_deref() {
+        proto_jwt::check_issuer(iss).map_err(|e| ConfigError::Invalid {
+            var: "SBC_OIDC_ISSUER",
+            reason: e.to_string(),
+        })?;
+    }
+    Ok((issuer, audience))
 }
 
 /// Audit file size bound: `SBC_API_AUDIT_MAX_FILE_MB` 1..=4096 (default
@@ -256,6 +276,46 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn oidc_issuer_must_be_https() {
+        let p = |iss: &str| parse_oidc(Some(iss.to_string()), Some("usg-uc-config".to_string()));
+        for iss in [
+            "http://idp.example/realms/voice",
+            "http://[2001:db8::10]:8080/realms/voice",
+            "https://qa-user:qa-word@idp.example",
+            "idp.example",
+            " ",
+        ] {
+            let err = p(iss).err();
+            assert!(
+                matches!(
+                    err,
+                    Some(ConfigError::Invalid {
+                        var: "SBC_OIDC_ISSUER",
+                        ..
+                    })
+                ),
+                "{iss}: {err:?}"
+            );
+            let text = err.map_or_else(String::new, |e| e.to_string());
+            assert!(!text.contains("qa-"), "{text}");
+        }
+        let iss = "https://idp.example/realms/voice";
+        assert_eq!(
+            p(iss).ok(),
+            Some((Some(iss.to_string()), Some("usg-uc-config".to_string())))
+        );
+    }
+
+    #[test]
+    fn oidc_is_optional_and_needs_both_values() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(parse_oidc(None, None).ok(), Some((None, None)));
+        assert_eq!(parse_oidc(s(""), s("")).ok(), Some((None, None)));
+        assert!(parse_oidc(s("https://idp.example"), None).is_err());
+        assert!(parse_oidc(None, s("usg-uc-config")).is_err());
     }
 
     #[test]

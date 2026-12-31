@@ -113,7 +113,7 @@ spec:
             # central config API takes, so the dashboard signs in once. The
             # legacy admin login keeps working alongside this.
             - name: SBC_OIDC_ISSUER
-              value: {{ .Values.sbcApi.oidc.issuer | quote }}
+              value: {{ include "sbc.oidcIssuer" (dict "key" "sbcApi.oidc.issuer" "value" .Values.sbcApi.oidc.issuer) | quote }}
             - name: SBC_OIDC_AUDIENCE
               value: {{ .Values.sbcApi.oidc.audience | quote }}
             {{- if .Values.sbcClientConfig.extraCaCert }}

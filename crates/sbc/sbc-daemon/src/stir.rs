@@ -23,8 +23,10 @@
 
 use proto_sip::header::{Header, HeaderName, Headers};
 use proto_sip::message::SipRequest;
+use proto_sip::split_list;
 use proto_stir_shaken::{
-    Attestation, CallContext, FailureReason, KeyResolver, Verifier, Verstat, canonicalize_tn,
+    Attestation, CallContext, FailureReason, KeyResolver, TelephoneNumber, Verifier, Verstat,
+    canonicalize_tn,
 };
 use sbc_config::{
     SbcConfig, StirAttestation, StirFailurePolicy, StirShakenConfig, TrunkStirConfig,
@@ -121,6 +123,9 @@ pub struct InboundStir {
     pub vps_status: uc_vps::StirShakenStatus,
     /// verstat to put on the B-leg (None: do not add one).
     pub egress_verstat: Option<Verstat>,
+    /// The number the verified PASSporT covers (Some only when passed). A
+    /// passed `egress_verstat` holds for this number and for no other.
+    pub covered_tn: Option<TelephoneNumber>,
     /// verstat recorded in the CDR (None: verification not applicable).
     pub cdr_verstat: Option<Verstat>,
     /// Failure reason, if any.
@@ -177,6 +182,8 @@ pub struct StirEgress {
     pub passthrough_identity: Vec<String>,
     /// verstat to put on the B-leg.
     pub verstat: Option<Verstat>,
+    /// The number a passed `verstat` holds for ([`InboundStir::covered_tn`]).
+    pub covered_tn: Option<TelephoneNumber>,
 }
 
 /// The caller's number for the B-leg P-Asserted-Identity on signed trunks.
@@ -184,10 +191,12 @@ pub struct StirEgress {
 /// RFC 3325 §5: an A-leg P-Asserted-Identity is honoured only from a
 /// trust-domain peer (a configured trunk, `trusted_peer`); from anyone else
 /// it is ignored (stripped). Without a usable trusted PAI, a trunk's A-leg
-/// From user is used. For an endpoint only `endpoint_tn`, the number
+/// From user is used ([`asserted_identity`], the same choice verification
+/// makes). For an endpoint only `endpoint_tn`, the number
 /// provisioned for the registration the INVITE is bound to, is used; the
-/// endpoint's From/PAI bytes are never asserted. The result is rebuilt from the canonical TN and the SBC's own `domain`,
-/// so no request bytes reach the B-leg header.
+/// endpoint's From/PAI bytes are never asserted. The result is rebuilt from
+/// the canonical TN and the SBC's own `domain`, so no request bytes reach
+/// the B-leg header.
 ///
 /// ## NIST 800-53 Rev5: IA-9, SI-10
 pub fn caller_identity(
@@ -196,36 +205,140 @@ pub fn caller_identity(
     endpoint_tn: Option<&str>,
     domain: &str,
 ) -> Option<String> {
-    let from_pai = trusted_peer
-        .then(|| {
-            a_leg
-                .get_all(&HeaderName::PAssertedIdentity)
-                .take(4)
-                .find_map(|h| tn_user(uri_of(&h.value)))
-        })
-        .flatten();
-    let user = from_pai.or_else(|| {
-        if trusted_peer {
-            a_leg
-                .get_value(&HeaderName::From)
-                .and_then(|v| tn_user(uri_of(v)))
-        } else {
-            endpoint_tn.and_then(tn_user)
-        }
-    })?;
+    let (uri, tn) = if trusted_peer {
+        asserted_identity(a_leg).ok()?
+    } else {
+        endpoint_tn.and_then(|uri| Some((uri, canonicalize_tn(uri)?)))?
+    };
+    let user = tn_user(uri, &tn);
     Some(format!("<sip:{user}@{domain};user=phone>"))
 }
 
-/// `+`-preserving canonical TN user of a sip/sips/tel URI, or None.
-fn tn_user(uri: &str) -> Option<String> {
-    let tn = canonicalize_tn(uri)?;
+/// Why a request asserts no caller number. Fixed text, no header content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoIdentity {
+    /// A P-Asserted-Identity value or the From cannot be read.
+    Unreadable,
+    /// No value is a telephone number.
+    NotANumber,
+}
+
+impl NoIdentity {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreadable => "unreadable identity header",
+            Self::NotANumber => "no telephone number",
+        }
+    }
+}
+
+/// The caller a trunk's request asserts, as URI and canonical number: the
+/// P-Asserted-Identity value with the best [`NumberForm`], the first of
+/// several with the same, else the From. A set may name the caller twice, as
+/// a SIP and as a tel URI, and a number without a leading `+` may be a local
+/// one.
+///
+/// Fails when none of them is a number, or when any P-Asserted-Identity
+/// value cannot be read, before or after a readable one: it may be the
+/// labelled one, and the choice must not depend on the order.
+///
+/// The only place that makes this choice, so the number a PASSporT is
+/// checked against is the number the SBC asserts on the B-leg. The request
+/// has no P-Asserted-Identity when its sender is outside the trust domain
+/// (`sanitize_inbound_identity` at ingress).
+///
+/// ## NIST 800-53 Rev5: IA-9, SC-23, SI-10
+///
+/// ## RFC 3325 §5, §9.1; RFC 8224 §6.2 steps 2 and 5, §8.1; ATIS-1000074 §5.3.1
+fn asserted_identity(headers: &Headers) -> Result<(&str, TelephoneNumber), NoIdentity> {
+    let mut best: Option<(NumberForm, &str, TelephoneNumber)> = None;
+    // Bounded by the header count and size limits of the SIP parser.
+    for value in headers
+        .get_all(&HeaderName::PAssertedIdentity)
+        .flat_map(|h| split_list(&h.value))
+    {
+        let uri = value.map_or("", uri_of);
+        if uri.is_empty() {
+            return Err(NoIdentity::Unreadable);
+        }
+        if let Some(tn) = canonicalize_tn(uri) {
+            let form = NumberForm::of(uri);
+            if best.as_ref().is_none_or(|(found, ..)| form < *found) {
+                best = Some((form, uri, tn));
+            }
+        }
+    }
+    if let Some((_, uri, tn)) = best {
+        return Ok((uri, tn));
+    }
+    let uri = headers.get_value(&HeaderName::From).map_or("", uri_of);
+    if uri.is_empty() {
+        return Err(NoIdentity::Unreadable);
+    }
+    canonicalize_tn(uri)
+        .map(|tn| (uri, tn))
+        .ok_or(NoIdentity::NotANumber)
+}
+
+/// How a URI writes a telephone number, the most certain form first.
+///
+/// RFC 8224 §8.1: what is not a valid E.164 number is to be treated as a SIP
+/// URI, so a number that says it is global wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NumberForm {
+    /// A leading `+` in a tel URI (RFC 3966 §5.1.4) or in the user part of a
+    /// SIP URI.
+    Global,
+    /// A tel URI or `user=phone` (RFC 3261 §19.1.1) without a `+`: may be a
+    /// local number (RFC 3966 §5.1.5).
+    Labelled,
+    /// Digits that nothing says are a telephone number.
+    Digits,
+}
+
+impl NumberForm {
+    fn of(uri: &str) -> Self {
+        let Some((scheme, rest)) = uri.trim().split_once(':') else {
+            return Self::Digits;
+        };
+        if scheme.eq_ignore_ascii_case("tel") {
+            return if rest.starts_with('+') {
+                Self::Global
+            } else {
+                Self::Labelled
+            };
+        }
+        if !scheme.eq_ignore_ascii_case("sip") && !scheme.eq_ignore_ascii_case("sips") {
+            return Self::Digits;
+        }
+        let Some((user, host)) = rest.rsplit_once('@') else {
+            return Self::Digits;
+        };
+        let params = host.split('?').next().unwrap_or_default();
+        if user.starts_with('+') {
+            Self::Global
+        } else if params
+            .split(';')
+            .skip(1)
+            .any(|p| p.trim().eq_ignore_ascii_case("user=phone"))
+        {
+            Self::Labelled
+        } else {
+            Self::Digits
+        }
+    }
+}
+
+/// User part for `tn`, with the leading `+` when the `uri` it was read from
+/// has one.
+fn tn_user(uri: &str, tn: &TelephoneNumber) -> String {
     let lower = uri.trim().to_ascii_lowercase();
     let rest = ["tel:", "sips:", "sip:"]
         .iter()
         .find_map(|p| lower.strip_prefix(p))
         .unwrap_or(&lower);
     let plus = if rest.starts_with('+') { "+" } else { "" };
-    Some(format!("{plus}{}", tn.as_str()))
+    format!("{plus}{}", tn.as_str())
 }
 
 const fn attest_of(a: StirAttestation) -> Attestation {
@@ -673,7 +786,7 @@ impl StirService {
                         Ok(key) => {
                             let ctx = call_context(req);
                             let r = v.verifier.verify(&p, &ctx, &key, unix_now());
-                            r.reason.map_or(Ok(Some(r.attest)), Err)
+                            r.reason.map_or(Ok(Some((r.attest, r.orig))), Err)
                         }
                     }
                 }
@@ -685,10 +798,11 @@ impl StirService {
                 out.cdr_verstat = Some(Verstat::NoValidation);
                 out.egress_verstat = Some(Verstat::NoValidation);
             }
-            Ok(Some(attest)) => {
+            Ok(Some((attest, covered))) => {
                 self.metrics.verify_passed.fetch_add(1, Ordering::Relaxed);
                 out.cdr_verstat = Some(Verstat::Passed);
                 out.egress_verstat = Some(Verstat::Passed);
+                out.covered_tn = covered;
                 out.inbound_attest = attest;
                 out.vps_status = match attest {
                     Some(Attestation::Full) => uc_vps::StirShakenStatus::VerifiedA,
@@ -845,7 +959,7 @@ impl StirService {
                 headers.add(Header::new(HeaderName::Identity, value.clone()));
             }
         }
-        apply_verstat(headers, e.verstat);
+        apply_verstat(headers, e.verstat, e.covered_tn.as_ref());
         signed
     }
 
@@ -942,31 +1056,52 @@ fn sip_date(unix_secs: u64) -> Option<String> {
     Some(dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
 }
 
-/// URI inside a name-addr (or the bare addr-spec before header params).
-fn uri_of(header_value: &str) -> &str {
-    if let Some(start) = header_value.find('<')
-        && let Some(rest) = header_value.get(start + 1..)
-        && let Some(len) = rest.find('>')
-    {
-        return rest.get(..len).unwrap_or("");
-    }
-    header_value.split(';').next().unwrap_or("").trim()
+/// Byte range of the URI in a name-addr: from the first `<` outside a quoted
+/// display name (RFC 3261 §25.1) to the next `>`. `None` for an addr-spec.
+fn uri_span(value: &str) -> Option<std::ops::Range<usize>> {
+    let (mut quoted, mut escaped) = (false, false);
+    let open = value.bytes().position(|b| {
+        if quoted {
+            quoted = escaped || b != b'"';
+            escaped = !escaped && b == b'\\';
+            return false;
+        }
+        quoted = b == b'"';
+        b == b'<'
+    })?;
+    let start = open.checked_add(1)?;
+    let len = value.get(start..)?.find('>')?;
+    Some(start..start.checked_add(len)?)
 }
 
-/// Canonical TNs from the request for `orig`/`dest` binding:
-/// P-Asserted-Identity and From for `orig`, Request-URI and To for `dest`.
-fn call_context(req: &SipRequest) -> CallContext {
-    let mut ctx = CallContext::default();
-    for h in req
-        .headers
-        .get_all(&HeaderName::PAssertedIdentity)
-        .take(4)
-        .chain(req.headers.get(&HeaderName::From))
-    {
-        if let Some(tn) = canonicalize_tn(uri_of(&h.value)) {
-            ctx.orig.push(tn);
-        }
+/// URI inside a name-addr (or the bare addr-spec before header params);
+/// empty when the value has an angle bracket but no `<URI>`.
+fn uri_of(value: &str) -> &str {
+    match uri_span(value) {
+        Some(span) => value.get(span).unwrap_or(""),
+        None if value.contains('<') => "",
+        None => value.split(';').next().unwrap_or("").trim(),
     }
+}
+
+/// Canonical TNs from the request for `orig`/`dest` binding: the one
+/// asserted caller ([`asserted_identity`]) for `orig`, Request-URI and To
+/// for `dest`. Without a caller no PASSporT can pass; the reason is logged.
+fn call_context(req: &SipRequest) -> CallContext {
+    let orig = asserted_identity(&req.headers)
+        .map(|(_, tn)| tn)
+        .inspect_err(|why| {
+            debug!(
+                call_id = req.headers.call_id().unwrap_or(""),
+                reason = why.as_str(),
+                "Request asserts no caller number to verify"
+            );
+        })
+        .ok();
+    let mut ctx = CallContext {
+        orig,
+        ..CallContext::default()
+    };
     if let Some(tn) = req.uri.user.as_deref().and_then(canonicalize_tn) {
         ctx.dest.push(tn);
     }
@@ -983,20 +1118,34 @@ fn call_context(req: &SipRequest) -> CallContext {
 /// Sets (or, with `None`, strips) `;verstat=` on the caller identity
 /// (ATIS-1000074 §5.3.1): every P-Asserted-Identity when there is one (the
 /// From, the SBC's own URI, is then left without verstat), else the From.
-/// The value comes from a fixed enum, so no request bytes reach the header.
-pub fn apply_verstat(headers: &mut Headers, verstat: Option<Verstat>) {
+/// A passed verstat goes only on a value that carries `covered`, the number
+/// the PASSporT covers; any other value is left without one. The value comes
+/// from a fixed enum, so no request bytes reach the header.
+///
+/// ## NIST 800-53 Rev5: IA-9, SC-23
+pub fn apply_verstat(
+    headers: &mut Headers,
+    verstat: Option<Verstat>,
+    covered: Option<&TelephoneNumber>,
+) {
+    let mark = |value: &str| match verstat {
+        Some(Verstat::Passed)
+            if covered.is_none() || canonicalize_tn(uri_of(value)).as_ref() != covered =>
+        {
+            rewrite_verstat(value, None)
+        }
+        v => rewrite_verstat(value, v),
+    };
     let has_pai = headers.contains(&HeaderName::PAssertedIdentity);
     for name in [HeaderName::From, HeaderName::PAssertedIdentity] {
         let values: Vec<String> = headers.get_all(&name).map(|h| h.value.clone()).collect();
-        if values.is_empty() {
-            continue;
-        }
-        let v_here = if has_pai && name == HeaderName::From {
-            None
+        let rewritten: Vec<String> = if name == HeaderName::PAssertedIdentity {
+            values.iter().flat_map(|v| each_value(v, mark)).collect()
+        } else if has_pai {
+            values.iter().map(|v| rewrite_verstat(v, None)).collect()
         } else {
-            verstat
+            values.iter().map(|v| mark(v)).collect()
         };
-        let rewritten: Vec<String> = values.iter().map(|v| rewrite_verstat(v, v_here)).collect();
         if rewritten == values {
             continue;
         }
@@ -1007,43 +1156,79 @@ pub fn apply_verstat(headers: &mut Headers, verstat: Option<Verstat>) {
     }
 }
 
+/// `mark` applied to each value of a comma-separated header (RFC 3261
+/// §7.3.1). A header that cannot be split carries no known number: it stays
+/// one value, without verstat.
+fn each_value(header: &str, mark: impl Fn(&str) -> String) -> Vec<String> {
+    split_list(header)
+        .map(|v| v.map(&mark))
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|_| vec![rewrite_verstat(header, None)])
+}
+
+/// `value` with its URI's `verstat` parameter replaced by `verstat`, or
+/// removed. One written as a header parameter is removed as well.
 fn rewrite_verstat(value: &str, verstat: Option<Verstat>) -> String {
-    let (prefix, uri, suffix) = match (value.find('<'), value.rfind('>')) {
-        (Some(s), Some(e)) if e > s => (
-            value.get(..=s).unwrap_or(""),
-            value.get(s + 1..e).unwrap_or(""),
-            value.get(e..).unwrap_or(""),
-        ),
-        _ => {
-            // addr-spec form: parameters after the URI belong to the header,
-            // so the URI must be wrapped before adding a URI parameter.
-            let (u, rest) = value.split_once(';').unwrap_or((value, ""));
-            let u = u.trim();
-            if verstat.is_none() {
-                return value.to_owned();
+    let param = verstat.map_or_else(String::new, |v| format!(";verstat={}", v.as_param()));
+    let span = uri_span(value);
+    let parts = span.and_then(|s| {
+        Some((
+            value.get(..s.start)?,
+            value.get(s.clone())?,
+            value.get(s.end..)?,
+        ))
+    });
+    if let Some((prefix, uri, suffix)) = parts {
+        let uri = join_without_verstat(uri.split(';'));
+        let suffix = without_verstat(suffix);
+        return format!("{prefix}{uri}{param}{suffix}");
+    }
+    // addr-spec form: parameters after the URI belong to the header, so the
+    // URI must be wrapped before adding a URI parameter.
+    let value = without_verstat(value);
+    if param.is_empty() {
+        return value;
+    }
+    let (uri, params) = value.split_at(value.find(';').unwrap_or(value.len()));
+    format!("<{}{param}>{params}", uri.trim())
+}
+
+/// `text`, header parameters, without its `;verstat` parameters. A semicolon
+/// in a quoted string separates nothing (RFC 3261 §25.1); when a quote is not
+/// closed every semicolon does, so that the quote hides no parameter.
+fn without_verstat(text: &str) -> String {
+    let (mut quoted, mut escaped) = (false, false);
+    let parts: Vec<&str> = text
+        .split(|c: char| {
+            if quoted {
+                quoted = escaped || c != '"';
+                escaped = !escaped && c == '\\';
+                return false;
             }
-            let mut s = format!("<{u}>");
-            if !rest.is_empty() {
-                s.push(';');
-                s.push_str(rest);
-            }
-            return rewrite_verstat(&s, verstat);
-        }
+            quoted = c == '"';
+            c == ';'
+        })
+        .collect();
+    if quoted {
+        return join_without_verstat(text.split(';'));
+    }
+    join_without_verstat(parts.into_iter())
+}
+
+/// The parameters `parts` joined again, without those named `verstat`. The
+/// first part is not a parameter and is kept.
+fn join_without_verstat<'a>(mut parts: impl Iterator<Item = &'a str>) -> String {
+    let is_verstat = |p: &str| {
+        p.split('=')
+            .next()
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case("verstat"))
     };
-    let mut parts = uri.split(';');
-    let mut new_uri = parts.next().unwrap_or("").to_owned();
-    for p in parts {
-        let name = p.split('=').next().unwrap_or("");
-        if !name.trim().eq_ignore_ascii_case("verstat") {
-            new_uri.push(';');
-            new_uri.push_str(p);
-        }
+    let mut out = parts.next().unwrap_or("").to_owned();
+    for p in parts.filter(|p| !is_verstat(p)) {
+        out.push(';');
+        out.push_str(p);
     }
-    if let Some(v) = verstat {
-        new_uri.push_str(";verstat=");
-        new_uri.push_str(v.as_param());
-    }
-    format!("{prefix}{new_uri}{suffix}")
+    out
 }
 
 /// The stricter inbound settings of `a` and `b`: verify on if either
@@ -1885,6 +2070,35 @@ mod tests {
             "<sip:+1@h;verstat=No-TN-Validation>;tag=9"
         );
         assert_eq!(rewrite_verstat("sip:+1@h;tag=9", None), "sip:+1@h;tag=9");
+        for value in [
+            "<sip:+1@h>;verstat=TN-Validation-Passed;tag=9",
+            "<sip:+1@h;VERSTAT = TN-Validation-Passed;verstat>;tag=9",
+        ] {
+            assert_eq!(rewrite_verstat(value, None), "<sip:+1@h>;tag=9");
+        }
+    }
+
+    /// RFC 3261 §25.1: a semicolon inside a quoted string separates no
+    /// parameters. A quote that is not closed hides none.
+    #[test]
+    fn verstat_removal_keeps_quoted_parameter_values() {
+        for (value, want) in [
+            (
+                "<sip:+1@h>;x=\"a;verstat=b;c\";verstat=No-TN-Validation;tag=9",
+                "<sip:+1@h>;x=\"a;verstat=b;c\";tag=9",
+            ),
+            (
+                "<sip:+1@h>;x=\"a\\\";verstat=b\";verstat=\"c;d\";tag=9",
+                "<sip:+1@h>;x=\"a\\\";verstat=b\";tag=9",
+            ),
+            (
+                "sip:+1@h;x=\"a;verstat=b\";verstat=c",
+                "sip:+1@h;x=\"a;verstat=b\"",
+            ),
+            ("<sip:+1@h>;x=\"a;verstat=b;tag=9", "<sip:+1@h>;x=\"a;tag=9"),
+        ] {
+            assert_eq!(rewrite_verstat(value, None), want, "{value}");
+        }
     }
 
     #[test]
@@ -1895,7 +2109,7 @@ mod tests {
             HeaderName::PAssertedIdentity,
             "<tel:+12025550100;verstat=TN-Validation-Passed>",
         ));
-        apply_verstat(&mut h, Some(Verstat::Failed));
+        apply_verstat(&mut h, Some(Verstat::Failed), None);
         // PAI present: verstat on the PAI only; From stays the SBC URI.
         assert_eq!(h.get_value(&HeaderName::From), Some("<sip:sbc@h>;tag=1"));
         assert_eq!(
@@ -1904,11 +2118,169 @@ mod tests {
         );
         let mut f = Headers::new();
         f.add(Header::new(HeaderName::From, "<sip:sbc@h>;tag=1"));
-        apply_verstat(&mut f, Some(Verstat::Passed));
+        let covered = canonicalize_tn("tel:+12025550100").unwrap();
+        // The SBC's own From carries no number: it is never marked passed.
+        apply_verstat(&mut f, Some(Verstat::Passed), Some(&covered));
+        assert_eq!(f.get_value(&HeaderName::From), Some("<sip:sbc@h>;tag=1"));
+        apply_verstat(&mut f, Some(Verstat::Failed), None);
         assert_eq!(
             f.get_value(&HeaderName::From),
-            Some("<sip:sbc@h;verstat=TN-Validation-Passed>;tag=1")
+            Some("<sip:sbc@h;verstat=TN-Validation-Failed>;tag=1")
         );
+    }
+
+    /// A passed verstat goes on the values that carry the covered number,
+    /// and any verstat the others came with is removed.
+    #[test]
+    fn passed_verstat_needs_the_covered_number() {
+        let covered = canonicalize_tn("tel:+12025550100").unwrap();
+        let list =
+            "\"A, <B>\" <sip:+12025550100@h>, <sip:+12025550111@h;verstat=TN-Validation-Passed>";
+        let with = |covered: Option<&TelephoneNumber>| {
+            let mut h = Headers::new();
+            h.add(Header::new(HeaderName::PAssertedIdentity, list));
+            apply_verstat(&mut h, Some(Verstat::Passed), covered);
+            h.get_all(&HeaderName::PAssertedIdentity)
+                .map(|h| h.value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            with(Some(&covered)),
+            [
+                "\"A, <B>\" <sip:+12025550100@h;verstat=TN-Validation-Passed>",
+                "<sip:+12025550111@h>"
+            ]
+        );
+        assert_eq!(
+            with(None),
+            ["\"A, <B>\" <sip:+12025550100@h>", "<sip:+12025550111@h>"]
+        );
+        // A header that cannot be split is never marked.
+        let mut h = Headers::new();
+        h.add(Header::new(
+            HeaderName::PAssertedIdentity,
+            "\"open <sip:+12025550100@h;verstat=TN-Validation-Passed>",
+        ));
+        apply_verstat(&mut h, Some(Verstat::Passed), Some(&covered));
+        let value = h.get_value(&HeaderName::PAssertedIdentity).unwrap();
+        assert!(!value.contains("verstat"), "{value}");
+    }
+
+    /// RFC 3261 §25.1: the URI is in the first angle brackets outside the
+    /// quoted display name.
+    #[test]
+    fn uri_of_skips_a_quoted_display_name() {
+        for (value, uri) in [
+            ("\"<sip:+1@x>\" <sip:+2@h>;tag=1", "sip:+2@h"),
+            ("\"a\\\"<sip:+1@x>\" <sip:+2@h>", "sip:+2@h"),
+            ("sip:+2@h;tag=1", "sip:+2@h"),
+            ("<sip:+2@h", ""),
+            ("\"<sip:+1@x>\"", ""),
+            ("", ""),
+        ] {
+            assert_eq!(uri_of(value), uri, "{value}");
+        }
+    }
+
+    /// Verification and the caller asserted on the B-leg use one number.
+    #[test]
+    fn verified_caller_is_the_asserted_caller() {
+        let p = "P-Asserted-Identity";
+        for (headers, user) in [
+            (vec![("From", "<sip:+12025550111@h>")], Some("+12025550111")),
+            (
+                vec![
+                    ("From", "<sip:+12025550111@h>"),
+                    (p, "<sip:desk@h>, <sip:+12025550100@h>"),
+                ],
+                Some("+12025550100"),
+            ),
+            (
+                vec![
+                    ("From", "<sip:+12025550111@h>"),
+                    (p, "<sip:desk@h>"),
+                    (p, "<sip:+12025550122@h>, <sip:+12025550100@h>"),
+                ],
+                Some("+12025550122"),
+            ),
+            // RFC 8224 §8.1: labelled by a tel URI, `user=phone` or `+`.
+            (
+                vec![
+                    ("From", "<sip:+12025550111@h>"),
+                    (p, "<sip:1001@h>, <TEL:+1-202-555-0100>"),
+                ],
+                Some("+12025550100"),
+            ),
+            (
+                vec![
+                    ("From", "<sip:+12025550111@h>"),
+                    (p, "<sip:1001@h>"),
+                    (p, "<SIPS:+12025550100@h:5061;User=Phone?x=y>;q=1"),
+                ],
+                Some("+12025550100"),
+            ),
+            // RFC 3966 §5.1.4, §5.1.5: a global number before a local one,
+            // in either order.
+            (
+                vec![(p, "<sip:2025550100@h;user=phone>, <tel:+12025550100>")],
+                Some("+12025550100"),
+            ),
+            (
+                vec![(p, "<sip:+12025550100@h>, <tel:1001;phone-context=h>")],
+                Some("+12025550100"),
+            ),
+            (
+                vec![(p, "<tel:1001;phone-context=h>, <sip:+12025550100@h>")],
+                Some("+12025550100"),
+            ),
+            // Without one, a labelled number before bare digits.
+            (
+                vec![(p, "<sip:1001@h>, <sip:2025550100@h;user=phone>")],
+                Some("2025550100"),
+            ),
+            // Digits without a label count when no other value has one.
+            (
+                vec![
+                    ("From", "<sip:+12025550111@h>"),
+                    (p, "<sip:desk@h>, <sip:1002@h;x=user=phone>"),
+                    (p, "<sip:1001@h>"),
+                ],
+                Some("1002"),
+            ),
+            // An unreadable value, before or after the labelled one.
+            (
+                vec![("From", "<sip:+12025550111@h>"), (p, "<sip:+1202@h")],
+                None,
+            ),
+            (vec![(p, "<sip:+1202@h"), (p, "<tel:+12025550100>")], None),
+            (vec![(p, "<tel:+12025550100>"), (p, "<sip:+1202@h")], None),
+            (vec![(p, "<tel:+12025550100>, \"<x>\"")], None),
+            (vec![("From", "<sip:alice@h>")], None),
+        ] {
+            let mut req = SipRequest::new(
+                proto_sip::Method::Invite,
+                proto_sip::uri::SipUri::new("sbc.test"),
+            );
+            for (name, value) in &headers {
+                let name = if *name == p {
+                    HeaderName::PAssertedIdentity
+                } else {
+                    HeaderName::From
+                };
+                req.headers.add(Header::new(name, *value));
+            }
+            let orig = call_context(&req).orig;
+            assert_eq!(
+                orig.as_ref().map(TelephoneNumber::as_str),
+                user.map(|u| u.trim_start_matches('+')),
+                "{headers:?}"
+            );
+            assert_eq!(
+                caller_identity(&req.headers, true, None, "sbc.test"),
+                user.map(|u| format!("<sip:{u}@sbc.test;user=phone>")),
+                "{headers:?}"
+            );
+        }
     }
 
     #[test]

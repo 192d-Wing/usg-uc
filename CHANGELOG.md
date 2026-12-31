@@ -7,6 +7,141 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed (BREAKING, SBC, OIDC issuers must be https)
+
+- **Four services refuse to start** unless the OIDC issuer is an `https://`
+  URL with a host and without user information, query or fragment. There is
+  no override. The error names the variable and does not repeat the value.
+
+  | Service | Setting | Exit code |
+  |---------|---------|-----------|
+  | sbc-daemon, with `SBC_AUTH_MODE=bearer` | `SBC_OIDC_ISSUER` | 1 |
+  | sbc-api-server, when OIDC is set | `SBC_OIDC_ISSUER` | 2 |
+  | central-config-api | `CENTRAL_OIDC_ISSUER` | 2 |
+  | sbc-client-config-server | `SBC_CLIENT_CONFIG_OIDC_ISSUER` | 2 |
+
+  Check these values before upgrading. If the issuer changes, the `iss` claim
+  of the tokens must change with it.
+- **The Helm charts do not render** with any other issuer: `sbcApi`,
+  `sbcClientConfig`, `sbcDaemon` and `sbcFrontend` `.oidc.issuer` in the
+  `sbc` chart, `api.oidc.issuer` in the `central-config` chart. An empty
+  value still turns OIDC off where it is optional.
+- **The `jwks_uri` of the discovery document must be `https`** as well;
+  otherwise no key is loaded and tokens get 401. None of the four services
+  follows a redirect when it fetches the document or the keys.
+- **Audit:** the daemon records the refused start as a failed key load with
+  the reason `invalid issuer`.
+
+### Changed (BREAKING, SBC, SDP on call legs)
+
+These rules apply to every call, **emergency calls included**. A refused offer
+gets 488 with a `Warning` header. A refused answer ends the call.
+
+- **Malformed SDP is refused** (`media_security:malformed_sdp`): white space
+  before a type letter or between the letter and its `=` (RFC 8866 §5), and an
+  `m=` line without a format (§5.14). LF line ends, trailing blanks, blanks
+  after the `=`, and tabs or repeated blanks between `m=` and `c=` fields are
+  still accepted; `m=` and `c=` lines are sent on in canonical form.
+- **An attribute name ends at its `:` or at the first blank.** A blank before
+  the `:` leaves the attribute without a value, so such an `a=crypto` or
+  `a=fingerprint` line does not key a stream.
+- **MSRP and WebSocket streams are declined with port 0**, because the media
+  relay cannot carry them. They are recognised by an `MSRP`, `WS` or `WSS`
+  transport, or by `a=path` or `a=websocket-uri`. This covers MSRP chat and
+  BFCP over WebSocket. The other streams of the call go on.
+- **A call with no other active stream is refused** with 488
+  (`media_security:unsupported_protocol`), and the called party is not
+  contacted. **This includes emergency calls:** one that offers only MSRP text
+  is not connected. With `media.srtp.required = true`, a non-emergency offer
+  with any active MSRP or WebSocket stream is still refused as a whole.
+- **SRTP offered only as an alternative (RFC 5939) is removed.** Some phones
+  offer plain RTP and list SRTP in capability attributes (`a=acap`). The SBC
+  does not relay those attributes. **With `media.srtp.required = false` such a
+  call is completed, and its media stays unencrypted.** To encrypt it,
+  configure the phone to offer SRTP in the `m=` line. Each SDP body concerned
+  logs a warning with the Call-ID and the number of attributes: `SRTP keying
+  offered in SDP capability attributes is not relayed; attributes removed`.
+- **More attributes are removed from anchored SDP:** `alt`, `altc`, `ccap`,
+  `multicast-rtcp`, `portmapping-req`, `source-filter`, `visited-realm` and
+  `secondary-realm`. `cpar`, `cparmin` and `cparmax` are removed only when
+  they wrap keying or a removed attribute, so T.38 and bandwidth parameters
+  are kept.
+- **500 instead of 488** when the SBC's own media address cannot be written
+  into SDP. This is a configuration fault: it is logged as an error and not
+  audited against the sender.
+- **Audit:** `media_security:emergency_cleartext` is recorded only after the
+  offer was accepted and rewritten. A refused emergency offer has only the
+  denied record.
+
+### Changed (BREAKING, SBC, STIR/SHAKEN caller number)
+
+Applies to trunks with verification on (off by default).
+
+- **One asserted caller number is verified.** It comes from the
+  P-Asserted-Identity values, in this order: the first number with a leading
+  `+` (tel or SIP), the first other tel URI or `user=phone` number, the first
+  number of digits only. The From is used when no value is a number.
+- **A PASSporT for anything else is a failed verification** and follows the
+  trunk's `failure_policy`. So is one in a request that asserts no number, or
+  that has a P-Asserted-Identity value that cannot be read. `mark` writes
+  `TN-Validation-Failed`, `reject` answers 438, `pass-through` continues.
+  Before upgrading, check trunks set to `reject` whose PASSporT covers the
+  From while P-Asserted-Identity holds a different number.
+- **`verstat=TN-Validation-Passed` is written only next to the verified
+  number.** The SBC's own From toward phones and unsigned trunks no longer
+  carries it, so phones that show a "verified" mark from it stop doing so.
+- On signed trunks the SBC builds no P-Asserted-Identity from a set with an
+  unreadable value.
+
+### Changed (BREAKING, SBC, Contacts in a REGISTER)
+
+- **At most 64 Contacts per REGISTER**, over all `Contact` headers. More, or
+  an unclosed quote or angle bracket, gets 400. The limit of 10 bindings per
+  AOR is unchanged. A comma inside quotes no longer separates two Contacts.
+- **`Contact: *` must stand alone**, with `Expires: 0` present and no other
+  expiry (RFC 3261 §10.2.2, §10.3). Otherwise the answer is 400.
+- A refused REGISTER stores and removes nothing.
+
+### Added (SBC, audit policy `register-contacts`)
+
+- **A refused Contact set is audited** as a denied `AuthorizationDecision`
+  with the policy `register-contacts`. The resource is the AOR. The identity
+  is the token subject or the authenticated AOR, else `unauthenticated:<aor>`.
+  Repeats from one source address are counted in one record per window
+  (`register-contacts;count=N`). SIEM rules that list policy names need the
+  new value. The record schema is unchanged.
+
+### Fixed (SBC)
+
+- **Expired registrations no longer use up capacity.** They do not count
+  against the 10 bindings per AOR, and a pass once a second frees their slots
+  under `general.max_registrations`, also for devices that never return. A
+  pass is limited to 512 AORs, so a large backlog takes several. A device
+  whose registration has lapsed needs a free slot again when the SBC is full.
+- **A registration ends at the same moment** in the registrar and in call
+  routing, also with less than 60 s left.
+- **The media address and port of a peer are read from the same media
+  section**, with the session-level `c=` line as the fallback.
+
+### Changed (BREAKING, Rust crates only)
+
+No operator action.
+
+- **proto-b2bua:** `SdpRewriter::rewrite_offer_for_b_leg`,
+  `rewrite_answer_for_a_leg`, `rewrite_reinvite`, `rewrite_for_hold`,
+  `rewrite_for_resume` and `rewrite_with_selection` return
+  `Result<_, SdpRewriteError>`; on an error the body must not be sent.
+  `media_policy::Secured` gains the field `capability_keying`.
+- **proto-jwt:** `JwksCache::new` returns `Result<Self, IssuerError>`. New:
+  `check_issuer`, `IssuerError`.
+- **proto-stir-shaken:** `CallContext::orig` is an `Option<TelephoneNumber>`
+  (was a `Vec`). `VerificationResult` gains `orig`, the number a passed result
+  covers.
+- **proto-registrar:** `process_register` answers 400 under the Contact rules
+  above. New: `MAX_CONTACTS_PER_REGISTER`, `EVICT_PER_REGISTER`,
+  `evict_expired` on `LocationService` and `AuthenticatedRegistrar`,
+  `Binding::expires_at` and `Binding::set_lifetime_from`.
+
 ### Upgrade notes: saved call routing goes live (SBC operators)
 
 Read these before upgrading `sbc-daemon`. There is no switch to keep the old

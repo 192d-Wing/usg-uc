@@ -127,6 +127,10 @@ struct LiveCall {
 }
 
 impl LiveCall {
+    /// `rtp_port_min`: each caller has its own, in 9_500..=9_998 with the 98
+    /// ports above it. That is below the ephemeral ports (Linux
+    /// 32768-60999), which the fake SRS and the phones bind: an SRS port
+    /// inside the SBC's RTP range is refused as the SBC's own socket.
     async fn start(
         ip: IpAddr,
         policy: RecordingFailureAction,
@@ -280,7 +284,7 @@ async fn qa_real_pipeline_forks_decryptable_media_to_the_fake_srs() {
         return;
     };
     let capture = uc_audit::capture::start();
-    let call = Box::pin(LiveCall::start(ip, REJECT, "live-1@test", 44_000)).await;
+    let call = Box::pin(LiveCall::start(ip, REJECT, "live-1@test", 9_500)).await;
 
     // The offer: this host's address, two fork ports, two distinct keys.
     let body = String::from_utf8(call.rs_invite.body.as_ref().unwrap().to_vec()).unwrap();
@@ -290,7 +294,7 @@ async fn qa_real_pipeline_forks_decryptable_media_to_the_fake_srs() {
     assert!(
         fork_ports
             .iter()
-            .all(|p| (44_000..=44_098).contains(p) && *p != 0),
+            .all(|p| (9_500..=9_598).contains(p) && *p != 0),
         "fork ports come from the RTP range: {fork_ports:?}"
     );
     let keys = offered_keys(&call.rs_invite);
@@ -391,7 +395,7 @@ async fn qa_real_pipeline_stops_forking_when_the_call_becomes_srtp_passthrough()
         );
         return;
     };
-    for (policy, port_min) in [(CONTINUE, 44_200), (REJECT, 44_400)] {
+    for (policy, port_min) in [(CONTINUE, 9_600), (REJECT, 9_700)] {
         let call = Box::pin(LiveCall::start(ip, policy, "live-up@test", port_min)).await;
         tls_legs(&call.stack, call.call_id).await;
         let fork_ports = audio_ports(call.rs_invite.body.as_ref().unwrap());
@@ -488,7 +492,7 @@ async fn qa_real_pipeline_stops_forking_when_the_call_becomes_srtp_passthrough()
 // `reject` both call legs are BYE'd. Needs no routable address.
 #[tokio::test]
 async fn qa_real_pipeline_activation_error_fails_closed() {
-    for (policy, port_min) in [(REJECT, 44_600), (CONTINUE, 44_800)] {
+    for (policy, port_min) in [(REJECT, 9_800), (CONTINUE, 9_900)] {
         let (mut stack, cdr) = cdr_stack().await;
         stack.set_media_pipeline(Arc::new(MediaPipeline::new(MediaPipelineConfig {
             srtp_required: false,

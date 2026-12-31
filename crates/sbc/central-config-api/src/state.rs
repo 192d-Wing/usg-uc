@@ -34,8 +34,8 @@ pub enum StateError {
     /// would be uselessly up. Fail fast instead.
     #[error("oidc CA cert: {0}")]
     OidcCa(String),
-    /// The OIDC issuer/audience policy was refused (empty issuer or
-    /// audience). Fatal: audience checking cannot be disabled.
+    /// The OIDC issuer/audience policy was refused (issuer not an https
+    /// URL, empty audience). Fatal: neither check can be disabled.
     #[error("oidc validator config: {0}")]
     OidcConfig(String),
 }
@@ -60,7 +60,9 @@ impl AppState {
     /// Connect the store and build the scope-specific validators.
     ///
     /// # Errors
-    /// [`StateError::Store`] if the database can't be reached or migrated.
+    /// [`StateError::Store`] if the database can't be reached or migrated,
+    /// [`StateError::OidcCa`] if the `IdP` HTTP client cannot be built, or
+    /// [`StateError::OidcConfig`] if the issuer or audience is refused.
     pub async fn build(cfg: &Config) -> Result<Arc<Self>, StateError> {
         let store = CentralConfigStore::connect_with(central_config_store::StoreConfig {
             primary_url: &cfg.database_url,
@@ -85,7 +87,10 @@ impl AppState {
             None => None,
         };
         let http = build_jwks_http_client(extra_ca.as_deref())?;
-        let jwks = Arc::new(JwksCache::new(http, cfg.oidc_issuer.clone()));
+        // NIST 800-53 Rev5: SC-8 (https issuer only)
+        let jwks = JwksCache::new(http, cfg.oidc_issuer.clone())
+            .map(Arc::new)
+            .map_err(|e| StateError::OidcConfig(format!("CENTRAL_OIDC_ISSUER: {e}")))?;
         // Prime the JWKS once at startup (best-effort) so /readyz reflects
         // real IdP reachability instead of staying unready until the first
         // token validation triggers a lazy fetch.
@@ -119,7 +124,8 @@ impl AppState {
 
 /// Builds the `IdP` (OIDC metadata / JWKS) HTTP client: CNSA suites and
 /// groups only, OS trust store plus the optional extra CA bundle
-/// (`CENTRAL_OIDC_EXTRA_CA_CERT_FILE`).
+/// (`CENTRAL_OIDC_EXTRA_CA_CERT_FILE`), no redirects (only the configured
+/// issuer and its `jwks_uri` are requested).
 ///
 /// ## NIST 800-53 Rev5: SC-8(1), SC-13, IA-5(2)
 ///
@@ -135,6 +141,7 @@ pub fn build_jwks_http_client(extra_ca_pem: Option<&[u8]>) -> Result<reqwest::Cl
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .use_preconfigured_tls(tls)
         .build()
         .map_err(|e| StateError::OidcCa(format!("build HTTP client: {e}")))
@@ -147,7 +154,14 @@ pub fn build_jwks_http_client(extra_ca_pem: Option<&[u8]>) -> Result<reqwest::Cl
 mod cnsa_reqwest_checks;
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // test code
 mod sr16_http_client_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
     use super::cnsa_reqwest_checks as checks;
 
     #[tokio::test]
@@ -158,5 +172,41 @@ mod sr16_http_client_tests {
     #[tokio::test]
     async fn central_config_api_http_client_refuses_non_cnsa_server() {
         checks::assert_refuses_non_cnsa(super::build_jwks_http_client).await;
+    }
+
+    /// A 3xx is handed back to the caller; the target is never requested.
+    #[tokio::test]
+    async fn central_config_api_http_client_does_not_follow_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let elsewhere = Arc::new(AtomicUsize::new(0));
+        let seen = elsewhere.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let resp: &[u8] = if buf.starts_with(b"GET /elsewhere ") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = sock.write_all(resp).await;
+            }
+        });
+        let http = super::build_jwks_http_client(None).unwrap();
+        let resp = http
+            .get(format!("http://{addr}/.well-known/openid-configuration"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(elsewhere.load(Ordering::SeqCst), 0);
     }
 }

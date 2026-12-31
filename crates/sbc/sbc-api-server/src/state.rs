@@ -316,7 +316,10 @@ impl AppState {
                 // rather than falling back to a client with no extra CA and
                 // no timeouts.
                 let http = oidc_http_client(extra_ca.as_deref())?;
-                let jwks = Arc::new(proto_jwt::JwksCache::new(http, issuer.clone()));
+                // NIST 800-53 Rev5: SC-8 (https issuer only)
+                let jwks = proto_jwt::JwksCache::new(http, issuer.clone())
+                    .map(Arc::new)
+                    .map_err(|e| StateError::Auth(format!("SBC_OIDC_ISSUER: {e}")))?;
                 // NIST 800-53 Rev5: IA-2, AC-3 (non-empty iss/aud enforced)
                 let validator = proto_jwt::Validator::new(
                     jwks,

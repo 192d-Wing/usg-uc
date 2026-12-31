@@ -55,6 +55,7 @@ pub mod error;
 pub mod leg;
 pub mod media_policy;
 pub mod mode;
+mod sdp_line;
 pub mod sdp_rewrite;
 
 pub use call::{Call, CallConfig, CallId, CallState};
@@ -74,7 +75,7 @@ pub use mode::{
     TopologyHidingConfig,
 };
 pub use sdp_rewrite::{
-    AnchoredStream, SdpRewriteResult, SdpRewriter, StreamKind, StreamPreference,
+    AnchoredStream, SdpRewriteError, SdpRewriteResult, SdpRewriter, StreamKind, StreamPreference,
     extract_media_address, extract_media_address_for, has_image_stream, is_connection_hold,
     is_hold_sdp, rewrite_t38_attributes, select_anchored_stream, stream_at, t38_params_at,
 };

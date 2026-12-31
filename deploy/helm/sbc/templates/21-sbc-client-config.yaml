@@ -68,7 +68,7 @@ spec:
             # OIDC trust anchors. Tokens must carry iss=issuer + aud=audience;
             # JWKS is fetched from the issuer's metadata.
             - name: SBC_CLIENT_CONFIG_OIDC_ISSUER
-              value: {{ required "sbcClientConfig.oidc.issuer is required" .Values.sbcClientConfig.oidc.issuer | quote }}
+              value: {{ include "sbc.oidcIssuer" (dict "key" "sbcClientConfig.oidc.issuer" "value" (required "sbcClientConfig.oidc.issuer is required" .Values.sbcClientConfig.oidc.issuer)) | quote }}
             - name: SBC_CLIENT_CONFIG_OIDC_CLIENT_ID
               value: {{ .Values.sbcClientConfig.oidc.clientId | quote }}
             - name: SBC_CLIENT_CONFIG_OIDC_AUDIENCE

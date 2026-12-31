@@ -67,23 +67,38 @@
 //!
 //! Without `require_srtp`, cleartext profiles are not refused here.
 //!
-//! One tokenizer classifies and rewrites. A body with a NUL or a bare CR
-//! (a CR not followed by LF) is refused as malformed, so a lenient parser
-//! further on cannot see a line this policy did not see. Line types and
-//! attribute names are matched ASCII case-insensitively and after the same
-//! whitespace trim `proto-sdp` applies. When `proto-sdp` parses the body,
-//! its m-line count and ports must agree with the tokenizer's.
+//! Keying inside a capability attribute (`a=acap`, RFC 5939, and the like)
+//! is never accepted as keying of a stream, nor does it refuse a body. It is
+//! counted ([`Secured::capability_keying`]) so that the caller can report it,
+//! and [`crate::sdp_rewrite`] drops the attributes from every anchored body.
+//!
+//! A stream whose peer is reached through a URI of its own (MSRP or WebSocket
+//! transport, `a=path`, `a=websocket-uri`) is checked like any other here, declined by
+//! [`crate::sdp_rewrite`], and never the one [`anchored_dtls`] reads.
+//!
+//! One tokenizer (`sdp_line`) classifies and strips here and anchors in
+//! [`crate::sdp_rewrite`], so a body this policy accepts is one the rewriter
+//! reads the same way. A body with a NUL, a bare CR (a CR not followed by
+//! LF), whitespace before a type letter or its `=` (RFC 8866 §5), or an
+//! m-line without a numeric port and a format (§5.14) is refused as
+//! malformed, so a lenient parser further on cannot see a line this policy
+//! did not see. Line types and attribute names are matched ASCII
+//! case-insensitively; a name ends at its `:` or at the first blank. When
+//! `proto-sdp` parses the body, its m-line count and ports must agree with
+//! the tokenizer's.
 //!
 //! ## NIST 800-53 Rev5: SC-8, SC-8(1), SC-12, SC-13, SC-23, CM-6, SI-10
 //!
 //! ## RFC 4568 §6.3, §7.1.2, §8, §9.1, §9.2; RFC 4567; RFC 7714 §14.1;
-//! RFC 5764 §8; RFC 5763 §5; RFC 8122 §5; RFC 8841 §4; RFC 3264 §6, §8
+//! RFC 5764 §8; RFC 5763 §5; RFC 8122 §5; RFC 8841 §4; RFC 3264 §6, §8;
+//! RFC 8866 §5, §5.14
 // POAM: POA&M-348 - the SDES confidentiality check is hop by hop (RFC 4568
 // §8.3): it covers the two signalling hops the SBC terminates, not hops
 // beyond them.
 
 use std::borrow::Cow;
 
+use crate::sdp_line::{LineError, MediaLine, SdpLine, sdp_lines};
 use proto_sdp::{CryptoAttribute, SessionDescription};
 
 /// The only SRTP crypto suite that may cross (RFC 7714 §14.1; CNSA 2.0).
@@ -175,11 +190,16 @@ pub struct Secured<'a> {
     pub stripped_key_mgmt: u16,
     /// `a=fingerprint` lines removed (not sha-384 or sha-512, or malformed).
     pub stripped_fingerprints: u16,
+    /// Capability attributes (RFC 5939 `a=acap` and the like) that wrap
+    /// keying: `crypto`, `key-mgmt`, `fingerprint` or `setup`. They are still
+    /// in `sdp`; every anchored rewrite ([`crate::sdp_rewrite`]) removes
+    /// them, so the stream is negotiated as its m-line says.
+    pub capability_keying: u16,
 }
 
 /// The peer's DTLS attributes for the stream the relay anchors: the first
-/// active m-line other than `m=image ... udptl`, when it is a DTLS profile.
-/// See [`anchored_dtls`].
+/// active m-line that is relayed, other than `m=image ... udptl`, when it is
+/// a DTLS profile. See [`anchored_dtls`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AnchoredDtls<'a> {
     /// Zero-based index of the m-line.
@@ -198,8 +218,10 @@ pub struct AnchoredDtls<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MediaPolicyViolation {
-    /// The body has a NUL or a bare CR, an m-line that does not parse, or
-    /// the tokenizer and `proto-sdp` disagree on its m-lines.
+    /// The body has a NUL, a bare CR, whitespace before a type letter or its
+    /// `=`, or an m-line that does not parse (a missing field, a port that
+    /// is not a number), or the tokenizer and `proto-sdp` disagree on its
+    /// m-lines.
     MalformedSdp,
     /// No SDES line is acceptable (suite, key length, session parameters),
     /// or an answer does not carry exactly one acceptable line.
@@ -351,6 +373,13 @@ impl std::fmt::Display for MediaPolicyViolation {
     }
 }
 
+/// A line the tokenizer cannot read makes the body malformed.
+impl From<LineError> for MediaPolicyViolation {
+    fn from(_: LineError) -> Self {
+        Self::MalformedSdp
+    }
+}
+
 /// What one line is, for the policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineKind {
@@ -364,6 +393,10 @@ enum LineKind {
     Fingerprint,
     /// `a=setup` (RFC 4145); crosses unchanged.
     Setup,
+    /// A capability attribute that wraps one of the four above.
+    WrappedKeying,
+    /// `a=path` or `a=websocket-uri`: the stream is not relayed.
+    StreamUri,
     /// Anything else; crosses unchanged.
     Other,
 }
@@ -393,6 +426,9 @@ struct Section {
     port_zero: bool,
     /// `m=image <port> udptl` (T.38): left to the SIP stack's T.38 rules.
     t38: bool,
+    /// Has an MSRP or WebSocket transport, or an `a=path` or
+    /// `a=websocket-uri` line: not relayed.
+    own_uri: bool,
     profile: Profile,
     /// `a=fingerprint` lines.
     fingerprints: u16,
@@ -443,21 +479,23 @@ struct Scan {
     sections: Vec<Section>,
     crypto_ok: Vec<bool>,
     fingerprint_ok: Vec<bool>,
+    /// Capability attributes that wrap keying, in the whole body.
+    capability_keying: u16,
 }
 
 /// Classifies every line of `sdp` and gathers per-section facts.
 fn scan(sdp: &str) -> Result<Scan, MediaPolicyViolation> {
-    check_line_structure(sdp)?;
     let mut out = Scan {
         session: Section::default(),
         sections: Vec::new(),
         crypto_ok: Vec::new(),
         fingerprint_ok: Vec::new(),
+        capability_keying: 0,
     };
     for raw in sdp.split_inclusive('\n') {
-        let (kind, value) = classify(raw);
+        let (kind, value) = classify(raw)?;
         if kind == LineKind::Media {
-            out.sections.push(parse_mline(value)?);
+            out.sections.push(section_of(&MediaLine::parse(value)?));
             continue;
         }
         let current = out.sections.last_mut().unwrap_or(&mut out.session);
@@ -479,6 +517,10 @@ fn scan(sdp: &str) -> Result<Scan, MediaPolicyViolation> {
                 }
                 out.fingerprint_ok.push(ok);
             }
+            LineKind::WrappedKeying => {
+                out.capability_keying = out.capability_keying.saturating_add(1);
+            }
+            LineKind::StreamUri => current.own_uri = true,
             LineKind::Media | LineKind::Setup | LineKind::Other => {}
         }
     }
@@ -520,15 +562,21 @@ pub fn apply_media_security<'a>(
             stripped_crypto: 0,
             stripped_key_mgmt: 0,
             stripped_fingerprints: 0,
+            capability_keying: scanned.capability_keying,
         });
     }
-    let mut secured = rewrite(sdp, session_plan, &plans, &scanned);
+    let mut secured = rewrite(sdp, session_plan, &plans, &scanned)?;
     secured.keying = keying;
     Ok(secured)
 }
 
 /// Pass 2: copies `sdp` without the lines the plans strip.
-fn rewrite<'a>(sdp: &str, session_plan: Plan, plans: &[Plan], scanned: &Scan) -> Secured<'a> {
+fn rewrite<'a>(
+    sdp: &str,
+    session_plan: Plan,
+    plans: &[Plan],
+    scanned: &Scan,
+) -> Result<Secured<'a>, MediaPolicyViolation> {
     let mut out = String::with_capacity(sdp.len());
     let (mut stripped_crypto, mut stripped_key_mgmt, mut stripped_fingerprints) =
         (0u16, 0u16, 0u16);
@@ -537,7 +585,7 @@ fn rewrite<'a>(sdp: &str, session_plan: Plan, plans: &[Plan], scanned: &Scan) ->
     let mut crypto_verdicts = scanned.crypto_ok.iter();
     let mut fingerprint_verdicts = scanned.fingerprint_ok.iter();
     for raw in sdp.split_inclusive('\n') {
-        let (kind, _) = classify(raw);
+        let (kind, _) = classify(raw)?;
         let (strip, counter) = match kind {
             LineKind::Media => {
                 plan = plans.get(next_section).copied().unwrap_or_default();
@@ -560,7 +608,9 @@ fn rewrite<'a>(sdp: &str, session_plan: Plan, plans: &[Plan], scanned: &Scan) ->
                     Some(&mut stripped_fingerprints),
                 )
             }
-            LineKind::Setup | LineKind::Other => (false, None),
+            LineKind::Setup | LineKind::WrappedKeying | LineKind::StreamUri | LineKind::Other => {
+                (false, None)
+            }
         };
         if strip {
             if let Some(n) = counter {
@@ -570,13 +620,14 @@ fn rewrite<'a>(sdp: &str, session_plan: Plan, plans: &[Plan], scanned: &Scan) ->
             out.push_str(raw);
         }
     }
-    Secured {
+    Ok(Secured {
         sdp: Cow::Owned(out),
         keying: LegKeying::NoActiveStream,
         stripped_crypto,
         stripped_key_mgmt,
         stripped_fingerprints,
-    }
+        capability_keying: scanned.capability_keying,
+    })
 }
 
 /// How the active streams of `sdp` are keyed, read without applying the
@@ -609,11 +660,11 @@ pub fn classify_keying(sdp: &str) -> LegKeying {
 
 /// The peer's DTLS attributes for the stream the relay anchors.
 ///
-/// Read with the policy's own tokenizer (case-insensitive names,
-/// `proto-sdp` trim) from the first active m-line other than
-/// `m=image ... udptl`. `None` when the body cannot be tokenized, that
-/// m-line is not a DTLS profile, or no accepted fingerprint applies to it.
-/// Declined sections are never read.
+/// Read with the policy's own tokenizer (case-insensitive names) from the
+/// first active m-line other than `m=image ... udptl` and streams that are
+/// not relayed (MSRP, WebSocket). `None` when the body
+/// cannot be tokenized, that m-line is not a DTLS profile, or no accepted
+/// fingerprint applies to it. Declined sections are never read.
 ///
 /// ## NIST 800-53 Rev5: SC-8, SC-23, SI-10; RFC 8122 §5; RFC 4145 §4
 #[must_use]
@@ -627,14 +678,14 @@ pub fn anchored_dtls(sdp: &str) -> Option<AnchoredDtls<'_>> {
     let index = scanned
         .sections
         .iter()
-        .position(|s| !s.port_zero && !s.t38)?;
+        .position(|s| !s.port_zero && !s.t38 && !s.own_uri)?;
     if scanned.sections.get(index)?.profile != Profile::Dtls {
         return None;
     }
     let (mut session, mut media) = (Found::default(), Found::default());
     let mut section: Option<usize> = None;
     for raw in sdp.split_inclusive('\n') {
-        let (kind, value) = classify(raw);
+        let (kind, value) = classify(raw).ok()?;
         let found = match (kind, section) {
             (LineKind::Media, _) => {
                 section = Some(section.map_or(0, |i| i + 1));
@@ -680,25 +731,22 @@ pub fn declined_answer(offer: &str, origin: std::net::IpAddr) -> Option<String> 
             && v.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'+'))
     };
-    check_line_structure(offer).ok()?;
     let ip = match origin {
         std::net::IpAddr::V4(a) => format!("IP4 {a}"),
         std::net::IpAddr::V6(a) => format!("IP6 {a}"),
     };
     let mut out = format!("v=0\r\no=- 0 0 IN {ip}\r\ns=-\r\nc=IN {ip}\r\nt=0 0\r\n");
     let mut mlines = 0usize;
-    for raw in offer.split_inclusive('\n') {
-        let (kind, value) = classify(raw);
-        if kind != LineKind::Media {
+    for line in sdp_lines(offer) {
+        let Some(value) = line.ok()?.media_value() else {
             continue;
-        }
-        parse_mline(value).ok()?;
-        let mut fields = value.split_ascii_whitespace();
-        let (Some(media), Some(_port), Some(proto), Some(fmt)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            return None;
         };
+        let MediaLine {
+            media,
+            proto,
+            format: fmt,
+            ..
+        } = MediaLine::parse(value).ok()?;
         if !(token(media) && token(proto) && token(fmt)) {
             return None;
         }
@@ -708,66 +756,39 @@ pub fn declined_answer(offer: &str, origin: std::net::IpAddr) -> Option<String> 
     (mlines > 0).then_some(out)
 }
 
-/// SI-10: refuses a NUL anywhere and a CR not followed by LF, so line
-/// boundaries are the same for every parser.
-fn check_line_structure(sdp: &str) -> Result<(), MediaPolicyViolation> {
-    let bytes = sdp.as_bytes();
-    for (i, b) in bytes.iter().enumerate() {
-        match *b {
-            0 => return Err(MediaPolicyViolation::MalformedSdp),
-            b'\r' if bytes.get(i + 1) != Some(&b'\n') => {
-                return Err(MediaPolicyViolation::MalformedSdp);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 /// Classifies one raw line (terminator included). Returns the kind and the
 /// value after `m=` or after the attribute name and its `:`.
-fn classify(raw: &str) -> (LineKind, &str) {
-    // The same trim `proto-sdp` applies before reading the type letter.
-    let line = raw.trim();
-    let Some((letter, rest)) = line.split_at_checked(2) else {
-        return (LineKind::Other, "");
+///
+/// ## NIST 800-53 Rev5: SI-10
+fn classify(raw: &str) -> Result<(LineKind, &str), LineError> {
+    let line = SdpLine::parse(raw)?;
+    if let Some(value) = line.media_value() {
+        return Ok((LineKind::Media, value));
+    }
+    let Some(attr) = line.attribute() else {
+        return Ok((LineKind::Other, ""));
     };
-    if letter.eq_ignore_ascii_case("m=") {
-        return (LineKind::Media, rest);
-    }
-    if !letter.eq_ignore_ascii_case("a=") {
-        return (LineKind::Other, "");
-    }
-    let (name, value) = rest.split_once(':').unwrap_or((rest, ""));
-    let name = name.trim();
-    let kind = if name.eq_ignore_ascii_case("crypto") {
+    let kind = if attr.name.eq_ignore_ascii_case("crypto") {
         LineKind::Crypto
-    } else if name.eq_ignore_ascii_case("key-mgmt") {
+    } else if attr.name.eq_ignore_ascii_case("key-mgmt") {
         LineKind::KeyMgmt
-    } else if name.eq_ignore_ascii_case("fingerprint") {
+    } else if attr.name.eq_ignore_ascii_case("fingerprint") {
         LineKind::Fingerprint
-    } else if name.eq_ignore_ascii_case("setup") {
+    } else if attr.name.eq_ignore_ascii_case("setup") {
         LineKind::Setup
+    } else if attr.wraps_keying() {
+        LineKind::WrappedKeying
+    } else if attr.is_stream_uri() {
+        LineKind::StreamUri
     } else {
         LineKind::Other
     };
-    (kind, value)
+    Ok((kind, attr.value))
 }
 
-/// Parses `<media> <port>[/<n>] <proto> ...` (RFC 8866 §5.14).
-fn parse_mline(value: &str) -> Result<Section, MediaPolicyViolation> {
-    let mut fields = value.split_ascii_whitespace();
-    let (Some(media), Some(port), Some(proto)) = (fields.next(), fields.next(), fields.next())
-    else {
-        return Err(MediaPolicyViolation::MalformedSdp);
-    };
-    let port = port.split_once('/').map_or(port, |(p, _)| p);
-    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(MediaPolicyViolation::MalformedSdp);
-    }
-    let port: u16 = port
-        .parse()
-        .map_err(|_| MediaPolicyViolation::MalformedSdp)?;
+/// The policy's facts about one `m=` line.
+fn section_of(line: &MediaLine<'_>) -> Section {
+    let proto = line.proto;
     // RFC 5764 §8 (UDP/TLS), RFC 7850 §3 (TCP/DTLS), RFC 8841 §4 (DTLS/SCTP
     // data channels). TCP/TLS/RTP/SAVP(F) stays on the list so SDES never
     // crosses on it either.
@@ -800,14 +821,15 @@ fn parse_mline(value: &str) -> Result<Section, MediaPolicyViolation> {
     } else {
         Profile::Other
     };
-    Ok(Section {
-        port_zero: port == 0,
+    Section {
+        port_zero: line.port == 0,
         // Only UDPTL is T.38 (RFC 3362); any other `m=image` protocol is
         // policed like any m-line.
-        t38: media.eq_ignore_ascii_case("image") && proto.eq_ignore_ascii_case("udptl"),
+        t38: line.is_udptl_image(),
+        own_uri: line.is_uri_transport(),
         profile,
         ..Section::default()
-    })
+    }
 }
 
 /// SI-10: when `proto-sdp` reads the body, it must see the same m-lines
@@ -1224,7 +1246,7 @@ mod tests {
         let body = format!(
             "v=0\r\na=Fingerprint: {FP}\r\na=SETUP:actpass\r\n\
              m=audio 0 UDP/TLS/RTP/SAVP 0\r\na=fingerprint:{sha256}\r\na=setup:active\r\n\
-             m=audio 4000 UDP/TLS/RTP/SAVP 0\r\n A=fingerprint:{sha256}\r\n"
+             m=audio 4000 UDP/TLS/RTP/SAVP 0\r\nA= fingerprint:{sha256}\r\n"
         );
         let a = anchored_dtls(&body).unwrap();
         assert_eq!(a.index, 1);
@@ -1292,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn leading_whitespace_does_not_hide_a_line() {
+    fn leading_whitespace_is_malformed() {
         let body = format!(
             "v=0\r\nm=audio 4000 RTP/SAVP 0\r\n  a=crypto:1 AEAD_AES_256_GCM inline:{KEY_256}\r\n"
         );
@@ -1306,7 +1328,7 @@ mod tests {
         };
         assert!(matches!(
             apply_media_security(&body, SdpRole::Offer, &policy, &legs),
-            Err(MediaPolicyViolation::SdesOverInsecureSignalling { index: 0 })
+            Err(MediaPolicyViolation::MalformedSdp)
         ));
     }
 
