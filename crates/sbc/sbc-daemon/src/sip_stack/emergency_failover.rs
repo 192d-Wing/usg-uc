@@ -53,6 +53,16 @@ pub(super) struct FailoverTarget {
 }
 
 impl FailoverTarget {
+    /// Takes the ignored block off the `later` targets if this one reports
+    /// it: once per call.
+    pub(super) fn drop_reported_block(&self, later: &mut [Self]) {
+        if self.ignored_block.is_some() {
+            for target in later {
+                target.ignored_block = None;
+            }
+        }
+    }
+
     /// A trunk of the route the call already has.
     pub(super) fn same_route((group_id, trunk_id): (String, String)) -> Self {
         Self {

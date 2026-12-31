@@ -7114,6 +7114,66 @@ impl SipStack {
         retry
     }
 
+    /// Reserves the next of the `remaining` failover targets that has an
+    /// address, and removes it and those before it from the list.
+    async fn reachable_target(
+        router_lock: &RwLock<Router>,
+        addrs: &CallAddresses,
+        old_lease: &TrunkLease,
+        remaining: &mut Vec<FailoverTarget>,
+    ) -> Option<(TrunkLease, FailoverTarget, SbcSocketAddr, TrunkEndpoint)> {
+        // Bounded: each pass takes at least one target off the list.
+        loop {
+            let (next, endpoint) = {
+                let mut router = router_lock.write().await;
+                let next = acquire_next_target(
+                    &mut router,
+                    remaining,
+                    old_lease.admission,
+                    old_lease.tls_only,
+                )?;
+                let endpoint =
+                    TrunkEndpoint::of(&router, &next.lease.group_id, &next.lease.trunk_id);
+                (next, endpoint)
+            };
+            // DNS (if any) runs outside the router lock.
+            let resolved = match endpoint {
+                Some(e) if addrs.emergency => e.resolve_in_time().await.map(|d| (e, d)),
+                Some(e) => e.resolve().map(|d| (e, d)),
+                None => None,
+            };
+            if let Some((endpoint, dest)) = resolved {
+                return Some((next.lease, next.target, dest, endpoint));
+            }
+            warn!(trunk_id = %next.lease.trunk_id, trunk_uri = %next.uri, "Could not resolve failover trunk URI");
+            router_lock.write().await.release_trunk(
+                &next.lease.group_id,
+                &next.lease.trunk_id,
+                TrunkOutcome::Failed,
+            );
+        }
+    }
+
+    /// Gives back the slot of the trunk that a call left because of `cause`.
+    async fn release_left_trunk(
+        router_lock: &RwLock<Router>,
+        failed: &TrunkLease,
+        cause: FailoverCause,
+    ) {
+        // A silent trunk may only be slow: it has failed when Timer B fires
+        // (`count_dead_trunks`).
+        let outcome = if cause == FailoverCause::Silent {
+            TrunkOutcome::Abandoned
+        } else {
+            TrunkOutcome::Failed
+        };
+        let mut router = router_lock.write().await;
+        router.release_trunk(&failed.group_id, &failed.trunk_id, outcome);
+        if let FailoverCause::Status(503, retry_after) = cause {
+            router.cooldown_trunk(&failed.group_id, &failed.trunk_id, retry_after);
+        }
+    }
+
     /// [`Self::try_failover`] as far as the snapshot `addrs` goes.
     async fn failover_attempt(
         &self,
@@ -7132,35 +7192,8 @@ impl SipStack {
         }
 
         let mut remaining = addrs.failover_targets.clone();
-        let (lease, target, new_dest, endpoint) = loop {
-            let (next, endpoint) = {
-                let mut router = router_lock.write().await;
-                let next = acquire_next_target(
-                    &mut router,
-                    &mut remaining,
-                    old_lease.admission,
-                    old_lease.tls_only,
-                )?;
-                let endpoint =
-                    TrunkEndpoint::of(&router, &next.lease.group_id, &next.lease.trunk_id);
-                (next, endpoint)
-            };
-            // DNS (if any) runs outside the router lock.
-            let resolved = match endpoint {
-                Some(e) if addrs.emergency => e.resolve_in_time().await.map(|d| (e, d)),
-                Some(e) => e.resolve().map(|d| (e, d)),
-                None => None,
-            };
-            if let Some((endpoint, dest)) = resolved {
-                break (next.lease, next.target, dest, endpoint);
-            }
-            warn!(trunk_id = %next.lease.trunk_id, trunk_uri = %next.uri, "Could not resolve failover trunk URI");
-            router_lock.write().await.release_trunk(
-                &next.lease.group_id,
-                &next.lease.trunk_id,
-                TrunkOutcome::Failed,
-            );
-        };
+        let (lease, target, new_dest, endpoint) =
+            Self::reachable_target(router_lock, addrs, old_lease, &mut remaining).await?;
 
         // Same request (translated user, SDP, manipulated headers), new
         // client transaction and B-leg dialog: fresh Call-ID, branch, From tag.
@@ -7249,12 +7282,7 @@ impl SipStack {
         // responded in the meantime (a name lookup above can take seconds).
         let silent = cause == FailoverCause::Silent;
         let kept = silent && !self.is_invite_unanswered(&addrs.b_leg_branch).await;
-        if target.ignored_block.is_some() {
-            // Reported below, once per call.
-            for later in &mut remaining {
-                later.ignored_block = None;
-            }
-        }
+        target.drop_reported_block(&mut remaining);
         let swapped = {
             let mut corr = self.call_correlation.write().await;
             let current = !kept
@@ -7311,20 +7339,7 @@ impl SipStack {
             );
             return Some(ProcessResult::NoAction);
         };
-        {
-            let mut router = router_lock.write().await;
-            // A silent trunk may only be slow: it has failed when Timer B
-            // fires (`count_dead_trunks`).
-            let outcome = if silent {
-                TrunkOutcome::Abandoned
-            } else {
-                TrunkOutcome::Failed
-            };
-            router.release_trunk(&failed.group_id, &failed.trunk_id, outcome);
-            if let FailoverCause::Status(503, retry_after) = cause {
-                router.cooldown_trunk(&failed.group_id, &failed.trunk_id, retry_after);
-            }
-        }
+        Self::release_left_trunk(router_lock, &failed, cause).await;
         warn!(
             call_id = %addrs.a_leg_sip_call_id,
             failed_trunk = %old_lease.trunk_id,
