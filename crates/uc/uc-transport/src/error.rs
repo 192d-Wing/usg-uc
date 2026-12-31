@@ -67,6 +67,9 @@ pub enum TransportError {
         address: SbcSocketAddr,
         /// Error description.
         reason: String,
+        /// This host could not make the attempt, so the failure says
+        /// nothing about the remote (see [`crate::is_local_fault`]).
+        local_fault: bool,
     },
 
     /// Send operation failed.
@@ -275,6 +278,7 @@ mod sr22_accept_error_tests {
             TransportError::ConnectFailed {
                 address: addr,
                 reason: String::new(),
+                local_fault: true,
             },
             TransportError::SendFailed {
                 address: addr,

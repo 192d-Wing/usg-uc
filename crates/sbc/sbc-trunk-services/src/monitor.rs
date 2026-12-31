@@ -2,21 +2,19 @@
 //!
 //! Periodically sends SIP OPTIONS to configured trunks to track
 //! availability and response time. Trunks with `options_ping_enabled`
-//! are polled at the configured interval.
+//! are polled at the configured interval, each over its own transport
+//! (see [`crate::ping`]). A trunk that cannot be pinged the way its calls
+//! go is not reported as down: its reachability stays unknown.
 //!
 //! ## NIST 800-53 Rev5 Controls
 //!
 //! - **SC-7**: Boundary Protection (trunk availability monitoring)
 //! - **SI-4**: System Monitoring
 
-use proto_sip::SipMessage;
-use proto_sip::builder::{RequestBuilder, generate_branch, generate_call_id};
-use proto_sip::uri::SipUri;
+use crate::ping::{PingFailure, PingTransport};
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::net::UdpSocket;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
@@ -25,7 +23,8 @@ use tracing::{debug, info, warn};
 pub struct TrunkHealthStatus {
     /// Trunk ID.
     pub trunk_id: String,
-    /// Whether the trunk is currently reachable.
+    /// Whether the trunk is currently reachable. Unknown, not down, while
+    /// `total_pings` is 0 ([`Self::known_down`]).
     pub reachable: bool,
     /// Last response time in milliseconds.
     pub last_response_ms: Option<u64>,
@@ -109,16 +108,25 @@ impl TrunkHealthStatus {
 }
 
 impl TrunkHealthStatus {
+    /// Whether a ping has shown the trunk to be down. A trunk without a ping
+    /// result is not known to be down, so calls may use it.
+    #[must_use]
+    pub const fn known_down(&self) -> bool {
+        self.total_pings > 0 && !self.reachable
+    }
+
     /// Records one ping result. Returns the new reachability when it
     /// differs from what was last reported: on the first result (the
     /// initial `reachable = false` is "unknown", not "down") and on every
-    /// up/down flip. Steady state returns `None`.
-    fn apply_ping(&mut self, result: &Result<u64, String>) -> Option<bool> {
+    /// up/down flip. Steady state returns `None`. A ping this host could
+    /// not send says nothing about the trunk and changes nothing.
+    fn apply_ping(&mut self, result: &Result<u64, PingFailure>) -> Option<bool> {
         let first = self.total_pings == 0;
         let was = self.reachable;
         match result {
             Ok(response_ms) => self.record_success(*response_ms),
-            Err(_) => self.record_failure(),
+            Err(PingFailure::Trunk(_)) => self.record_failure(),
+            Err(PingFailure::Local(_)) => return None,
         }
         (first || was != self.reachable).then_some(self.reachable)
     }
@@ -131,7 +139,8 @@ impl TrunkHealthStatus {
 pub struct TrunkReachability {
     /// Trunk ID.
     pub trunk_id: String,
-    /// Whether the trunk now answers OPTIONS with 2xx.
+    /// Whether calls may use the trunk: it answers OPTIONS with 2xx, or it
+    /// was down and is unknown again.
     pub reachable: bool,
 }
 
@@ -139,18 +148,30 @@ pub struct TrunkReachability {
 /// only, so this is ample; a lagging consumer resyncs from [`TrunkMonitor::health`].
 const REACHABILITY_CHANNEL_CAPACITY: usize = 256;
 
+/// Pings in a row this host could not send after which a trunk shown to be
+/// down is unknown again, so that it is not skipped for as long as the fault
+/// of this host lasts.
+const MAX_UNSENT_WHILE_DOWN: u32 = 3;
+
 /// Configuration for a trunk to monitor.
 #[derive(Debug, Clone)]
 pub struct MonitoredTrunk {
     /// Trunk ID.
     pub trunk_id: String,
-    /// Target host.
+    /// Target host: a name, an IPv4 address or an IPv6 address (with or
+    /// without brackets).
     pub host: String,
     /// Target port.
     pub port: u16,
+    /// How the trunk is pinged: over the transport of its calls.
+    ///
+    /// ## NIST 800-53 Rev5: SC-8
+    pub transport: PingTransport,
     /// Ping interval in seconds.
     pub interval_secs: u32,
-    /// Zone signaling IP to bind from (if zones configured).
+    /// Zone signaling IP a UDP ping leaves from (if zones configured), used
+    /// when the trunk's address is of the same family. TCP and TLS pings
+    /// leave the way calls do: from the address the system routes from.
     pub bind_ip: Option<std::net::IpAddr>,
 }
 
@@ -189,10 +210,15 @@ impl TrunkMonitor {
 
     /// Stops monitoring a trunk and removes its health entry.
     pub async fn stop_trunk(&self, trunk_id: &str) {
-        if let Ok(mut tasks) = self.tasks.lock()
-            && let Some(handle) = tasks.remove(trunk_id)
-        {
+        let task = self
+            .tasks
+            .lock()
+            .ok()
+            .and_then(|mut tasks| tasks.remove(trunk_id));
+        if let Some(handle) = task {
             handle.abort();
+            // Ended before the entry is removed, so it cannot put it back.
+            let _ = handle.await;
             info!(trunk_id, "Stopped OPTIONS health monitor");
         }
         self.health.write().await.remove(trunk_id);
@@ -212,248 +238,155 @@ impl TrunkMonitor {
         Arc::clone(&self.health)
     }
 
-    /// Starts (or replaces) monitoring for a trunk.
-    // significant_drop_tightening: the write-lock guard in the ping loop is
-    // already scoped to the mutation; the lint's suggested rewrite does not
-    // compile (Entry method called on the guard).
-    #[allow(clippy::significant_drop_tightening)]
+    /// Starts (or replaces) monitoring for a trunk. Its status starts afresh
+    /// as unknown: what was learned with another configuration does not
+    /// count.
     pub fn monitor_trunk(&self, trunk: MonitoredTrunk) {
         let health = Arc::clone(&self.health);
         let domain = self.local_domain.clone();
-        let registry_id = trunk.trunk_id.clone();
         let events = self.events.clone();
-
-        let interval = Duration::from_secs(u64::from(trunk.interval_secs.max(5)));
-
+        let Ok(mut tasks) = self.tasks.lock() else {
+            return;
+        };
+        let previous = tasks.remove(&trunk.trunk_id);
+        // Aborted here, not in the new task: that one may itself be aborted
+        // before it first runs, and would leave the old loop running.
+        if let Some(previous) = &previous {
+            previous.abort();
+        }
+        let trunk_id = trunk.trunk_id.clone();
         let handle = tokio::spawn(async move {
-            // Initialize health entry in this task (a separately spawned
-            // init raced the first ping result).
-            health
-                .write()
-                .await
-                .entry(trunk.trunk_id.clone())
-                .or_insert_with(|| TrunkHealthStatus::new(&trunk.trunk_id));
-            info!(
+            // The old loop has ended before the status is reset, so it
+            // cannot write a result of the old configuration into it.
+            if let Some(previous) = previous {
+                let _ = previous.await;
+                info!(trunk_id = %trunk.trunk_id, "Replaced existing OPTIONS monitor task");
+            }
+            let status = TrunkHealthStatus::new(&trunk.trunk_id);
+            health.write().await.insert(trunk.trunk_id.clone(), status);
+            Self::run(&trunk, &domain, &health, &events).await;
+        });
+        tasks.insert(trunk_id, handle);
+    }
+
+    /// The ping loop of one trunk. Runs until its task is aborted, or
+    /// returns at once when the trunk cannot be pinged.
+    ///
+    /// ## NIST 800-53 Rev5: SI-4, SC-8
+    async fn run(
+        trunk: &MonitoredTrunk,
+        domain: &str,
+        health: &RwLock<HashMap<String, TrunkHealthStatus>>,
+        events: &tokio::sync::broadcast::Sender<TrunkReachability>,
+    ) {
+        if let PingTransport::Unavailable { reason } = &trunk.transport {
+            warn!(
                 trunk_id = %trunk.trunk_id,
                 host = %trunk.host,
-                port = trunk.port,
-                interval_secs = trunk.interval_secs,
-                "Starting OPTIONS health monitor"
+                reason,
+                "Trunk cannot be pinged over its own protocol; its OPTIONS health stays unknown and calls still use it"
             );
-
-            let mut ticker = tokio::time::interval(interval);
-            // Skip the immediate first tick
+            return;
+        }
+        info!(
+            trunk_id = %trunk.trunk_id,
+            host = %trunk.host,
+            port = trunk.port,
+            transport = ?trunk.transport,
+            interval_secs = trunk.interval_secs,
+            "Starting OPTIONS health monitor"
+        );
+        let interval = Duration::from_secs(u64::from(trunk.interval_secs.max(5)));
+        let mut ticker = tokio::time::interval(interval);
+        // A ping can take longer than a short interval: no burst after it.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate first tick
+        ticker.tick().await;
+        let mut unsent = 0u32;
+        loop {
             ticker.tick().await;
-
-            loop {
-                ticker.tick().await;
-
-                let result = Self::send_options_ping(
-                    &trunk.trunk_id,
-                    &trunk.host,
-                    trunk.port,
-                    &domain,
-                    trunk.bind_ip,
-                )
-                .await;
-
-                // Update under the lock, then release it before logging.
-                let (uptime_pct, consecutive_failures, changed) = {
-                    let mut h = health.write().await;
-                    let status = h
-                        .entry(trunk.trunk_id.clone())
-                        .or_insert_with(|| TrunkHealthStatus::new(&trunk.trunk_id));
-
-                    let changed = status.apply_ping(&result);
-                    (status.uptime_pct, status.consecutive_failures, changed)
-                };
-                if let Some(reachable) = changed {
-                    // No receivers is fine (nothing routes on health yet).
-                    let _ = events.send(TrunkReachability {
-                        trunk_id: trunk.trunk_id.clone(),
-                        reachable,
-                    });
-                }
-
-                match result {
-                    Ok(response_ms) => {
-                        debug!(
-                            trunk_id = %trunk.trunk_id,
-                            response_ms,
-                            uptime = format!("{uptime_pct:.1}%"),
-                            "OPTIONS ping OK"
-                        );
-                    }
-                    Err(reason) => {
-                        warn!(
-                            trunk_id = %trunk.trunk_id,
-                            reason = %reason,
-                            consecutive_failures,
-                            "OPTIONS ping FAILED"
-                        );
-                    }
-                }
+            let result = crate::ping::ping(trunk, domain).await;
+            Self::record(trunk, &result, health, events).await;
+            unsent = match result {
+                Err(PingFailure::Local(_)) => unsent.saturating_add(1),
+                _ => 0,
+            };
+            if unsent == MAX_UNSENT_WHILE_DOWN {
+                Self::forget_down(&trunk.trunk_id, health, events).await;
             }
-        });
-
-        if let Ok(mut tasks) = self.tasks.lock()
-            && let Some(previous) = tasks.insert(registry_id.clone(), handle)
-        {
-            previous.abort();
-            info!(trunk_id = %registry_id, "Replaced existing OPTIONS monitor task");
         }
     }
 
-    /// Sends a single OPTIONS ping and returns response time in ms.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "linear request/response exchange; splitting it would scatter the socket handling"
-    )]
-    async fn send_options_ping(
+    /// Makes a trunk known to be down unknown again, and usable.
+    ///
+    /// ## NIST 800-53 Rev5: CP-8
+    async fn forget_down(
         trunk_id: &str,
-        host: &str,
-        port: u16,
-        domain: &str,
-        bind_ip: Option<std::net::IpAddr>,
-    ) -> Result<u64, String> {
-        // Resolve target address
-        let addr_str = format!("{host}:{port}");
-        // Async DNS — std::net::ToSocketAddrs blocks the tokio worker
-        // thread for up to the resolver timeout (5s per nameserver).
-        let target: SocketAddr = match addr_str.parse() {
-            Ok(addr) => addr,
-            Err(_) => tokio::net::lookup_host(&addr_str)
-                .await
-                .map_err(|e| format!("Cannot resolve {addr_str}: {e}"))?
-                .next()
-                .ok_or_else(|| format!("DNS resolution failed for {addr_str}"))?,
+        health: &RwLock<HashMap<String, TrunkHealthStatus>>,
+        events: &tokio::sync::broadcast::Sender<TrunkReachability>,
+    ) {
+        {
+            let mut health = health.write().await;
+            let Some(status) = health.get_mut(trunk_id).filter(|s| s.known_down()) else {
+                return;
+            };
+            *status = TrunkHealthStatus::new(trunk_id);
+            drop(health);
+        }
+        warn!(
+            trunk_id,
+            "Trunk was down and can no longer be pinged from this host; its health is unknown and calls use it again"
+        );
+        // No receivers is fine.
+        let _ = events.send(TrunkReachability {
+            trunk_id: trunk_id.to_string(),
+            reachable: true,
+        });
+    }
+
+    /// Records one ping result, and reports and logs it.
+    async fn record(
+        trunk: &MonitoredTrunk,
+        result: &Result<u64, PingFailure>,
+        health: &RwLock<HashMap<String, TrunkHealthStatus>>,
+        events: &tokio::sync::broadcast::Sender<TrunkReachability>,
+    ) {
+        // Update under the lock, then release it before logging.
+        let (uptime_pct, consecutive_failures, changed) = {
+            let mut health = health.write().await;
+            let status = health
+                .entry(trunk.trunk_id.clone())
+                .or_insert_with(|| TrunkHealthStatus::new(&trunk.trunk_id));
+            let changed = status.apply_ping(result);
+            let seen = (status.uptime_pct, status.consecutive_failures, changed);
+            drop(health);
+            seen
         };
-
-        // Bind to zone IP on port 5060 (matching the SIP listener) so the
-        // OPTIONS goes out the correct interface and the response comes back.
-        let socket = if let Some(ip) = bind_ip {
-            let bind_addr = std::net::SocketAddr::new(ip, 5060);
-            let sock2 = socket2::Socket::new(
-                socket2::Domain::IPV4,
-                socket2::Type::DGRAM,
-                Some(socket2::Protocol::UDP),
-            )
-            .map_err(|e| format!("Socket create failed: {e}"))?;
-            sock2.set_reuse_address(true).ok();
-            #[cfg(target_os = "linux")]
-            sock2.set_reuse_port(true).ok();
-            sock2
-                .set_nonblocking(true)
-                .map_err(|e| format!("Set nonblocking failed: {e}"))?;
-            sock2
-                .bind(&bind_addr.into())
-                .map_err(|e| format!("Bind to {bind_addr} failed: {e}"))?;
-            UdpSocket::from_std(sock2.into())
-                .map_err(|e| format!("Convert to tokio socket failed: {e}"))?
-        } else {
-            UdpSocket::bind("0.0.0.0:0")
-                .await
-                .map_err(|e| format!("Bind failed: {e}"))?
-        };
-
-        // Build OPTIONS request
-        let uri = SipUri::new(host).with_port(port);
-        let _branch = generate_branch();
-        let call_id = generate_call_id(domain);
-        let local_addr = socket
-            .local_addr()
-            .map_or_else(|_| "0.0.0.0:0".to_string(), |a| a.to_string());
-
-        let request = RequestBuilder::options(uri)
-            .via_auto(
-                "UDP",
-                local_addr.split(':').next().unwrap_or("0.0.0.0"),
-                None,
-            )
-            .from_auto(SipUri::new(domain).with_user("sbc-monitor"), None)
-            .to_uri(SipUri::new(host), None)
-            .call_id(&call_id)
-            .cseq(1)
-            .max_forwards(70)
-            .build_with_defaults()
-            .map_err(|e| format!("Build OPTIONS failed: {e}"))?;
-
-        let msg_bytes = SipMessage::Request(request).to_bytes();
-
-        // Send and time the response
-        let start = Instant::now();
-
-        socket
-            .send_to(&msg_bytes, target)
-            .await
-            .map_err(|e| format!("Send failed: {e}"))?;
-
-        // Wait for a MATCHING response: same source IP as the target and
-        // our Call-ID. The socket shares port 5060 with the SIP listener,
-        // so an unmatched first datagram (stray traffic, spoofed packet)
-        // must not be mistaken for the OPTIONS response.
-        let mut buf = [0u8; 4096];
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let n = loop {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or_else(|| format!("Timeout waiting for response from {trunk_id}"))?;
-            let (n, from) = tokio::time::timeout(remaining, socket.recv_from(&mut buf))
-                .await
-                .map_err(|_| format!("Timeout waiting for response from {trunk_id}"))?
-                .map_err(|e| format!("Recv failed: {e}"))?;
-            if from.ip() != target.ip() {
-                debug!(trunk_id, source = %from, "Ignoring datagram from unexpected source");
-                continue;
-            }
-            let text = String::from_utf8_lossy(&buf[..n]);
-            // Must be a SIP response (not a request).
-            if !text.starts_with("SIP/2.0") {
-                debug!(trunk_id, "Ignoring non-SIP-response datagram");
-                continue;
-            }
-            // Must carry our Call-ID.
-            if !text.contains(call_id.as_str()) {
-                debug!(trunk_id, "Ignoring SIP message with foreign Call-ID");
-                continue;
-            }
-            // CSeq method must match OPTIONS.
-            let cseq_ok = text.lines().any(|line| {
-                let line = line.trim();
-                line.strip_prefix("CSeq:")
-                    .is_some_and(|rest| rest.trim().ends_with("OPTIONS"))
+        if let Some(reachable) = changed {
+            // No receivers is fine (nothing routes on health yet).
+            let _ = events.send(TrunkReachability {
+                trunk_id: trunk.trunk_id.clone(),
+                reachable,
             });
-            if !cseq_ok {
-                debug!(
-                    trunk_id,
-                    "Ignoring SIP response with non-matching CSeq method"
-                );
-                continue;
-            }
-            break n;
-        };
-
-        // An OPTIONS ping RTT always fits in u64 milliseconds.
-        #[allow(clippy::cast_possible_truncation)]
-        let elapsed_ms = start.elapsed().as_millis() as u64;
-
-        // Check for a valid SIP response
-        let resp_str = String::from_utf8_lossy(&buf[..n]);
-        if resp_str.starts_with("SIP/2.0 ") {
-            let status_line = resp_str.lines().next().unwrap_or("");
-            let status_code: u16 = status_line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-
-            if (200..300).contains(&status_code) {
-                Ok(elapsed_ms)
-            } else {
-                Err(format!("Trunk responded with {status_code}"))
-            }
-        } else {
-            Err("Invalid SIP response".to_string())
+        }
+        match result {
+            Ok(response_ms) => debug!(
+                trunk_id = %trunk.trunk_id,
+                response_ms,
+                uptime = format!("{uptime_pct:.1}%"),
+                "OPTIONS ping OK"
+            ),
+            Err(reason @ PingFailure::Trunk(_)) => warn!(
+                trunk_id = %trunk.trunk_id,
+                %reason,
+                consecutive_failures,
+                "OPTIONS ping FAILED"
+            ),
+            Err(reason @ PingFailure::Local(_)) => warn!(
+                trunk_id = %trunk.trunk_id,
+                %reason,
+                "OPTIONS ping could not be sent; trunk health left as it was"
+            ),
         }
     }
 
@@ -506,16 +439,145 @@ mod tests {
     fn test_apply_ping_reports_first_result_and_transitions_only() {
         let mut status = TrunkHealthStatus::new("t");
         // First result is always reported, even "down" (initial state is unknown).
-        assert_eq!(status.apply_ping(&Err("timeout".to_string())), Some(false));
-        assert_eq!(status.apply_ping(&Err("timeout".to_string())), None);
+        assert_eq!(
+            status.apply_ping(&Err(PingFailure::Trunk("timeout".to_string()))),
+            Some(false)
+        );
+        assert_eq!(
+            status.apply_ping(&Err(PingFailure::Trunk("timeout".to_string()))),
+            None
+        );
         assert_eq!(status.apply_ping(&Ok(5)), Some(true));
         assert_eq!(status.apply_ping(&Ok(5)), None);
         assert_eq!(status.apply_ping(&Ok(7)), None);
-        assert_eq!(status.apply_ping(&Err("503".to_string())), Some(false));
+        assert_eq!(
+            status.apply_ping(&Err(PingFailure::Trunk("503".to_string()))),
+            Some(false)
+        );
 
         let mut up_first = TrunkHealthStatus::new("u");
         assert_eq!(up_first.apply_ping(&Ok(1)), Some(true));
         assert_eq!(up_first.apply_ping(&Ok(1)), None);
+    }
+
+    /// A ping this host could not send does not take a trunk down.
+    #[test]
+    fn test_local_ping_failure_changes_nothing() {
+        let local = Err(PingFailure::Local("bind failed".to_string()));
+        let mut status = TrunkHealthStatus::new("t");
+        assert_eq!(status.apply_ping(&local), None);
+        assert!(!status.known_down());
+        assert_eq!(status.apply_ping(&Ok(5)), Some(true));
+        assert_eq!(status.apply_ping(&local), None);
+        assert!(status.reachable);
+        assert_eq!(status.total_pings, 1);
+        let down = Err(PingFailure::Trunk("timeout".to_string()));
+        assert_eq!(status.apply_ping(&down), Some(false));
+        assert!(status.known_down());
+    }
+
+    fn unavailable(trunk_id: &str) -> MonitoredTrunk {
+        MonitoredTrunk {
+            trunk_id: trunk_id.to_string(),
+            host: "192.0.2.1".to_string(),
+            port: 5061,
+            transport: PingTransport::tls("192.0.2.1", None, None),
+            interval_secs: 5,
+            bind_ip: None,
+        }
+    }
+
+    /// A trunk that cannot be pinged is listed as unknown, reports no
+    /// change, and forgets what an earlier configuration had shown.
+    #[tokio::test(start_paused = true)]
+    async fn test_unavailable_trunk_stays_unknown() {
+        let monitor = TrunkMonitor::new("sbc.example.com");
+        let mut events = monitor.subscribe();
+        let mut old = TrunkHealthStatus::new("t");
+        old.record_failure();
+        monitor.health.write().await.insert("t".to_string(), old);
+        monitor.monitor_trunk(unavailable("t"));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let status = monitor.get_status("t").await.unwrap();
+        assert_eq!(status.total_pings, 0);
+        assert!(!status.known_down());
+        assert!(events.try_recv().is_err());
+    }
+
+    /// A down trunk that this host can no longer ping is not skipped for good.
+    #[tokio::test(start_paused = true)]
+    async fn test_down_trunk_that_cannot_be_pinged_becomes_unknown() {
+        let monitor = TrunkMonitor::new("sbc.example.com");
+        let mut events = monitor.subscribe();
+        monitor.monitor_trunk(MonitoredTrunk {
+            // Not an address of this host, so no ping can be sent.
+            bind_ip: Some("192.0.2.1".parse().unwrap()),
+            transport: PingTransport::Udp,
+            ..unavailable("t")
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut down = TrunkHealthStatus::new("t");
+        down.record_failure();
+        monitor.health.write().await.insert("t".to_string(), down);
+        // Two unsent pings leave it down, the third does not.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(monitor.get_status("t").await.unwrap().known_down());
+        assert!(events.try_recv().is_err());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!monitor.get_status("t").await.unwrap().known_down());
+        assert!(events.try_recv().unwrap().reachable);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(events.try_recv().is_err());
+    }
+
+    /// Replacing a loop twice before the new one runs leaves one loop, and
+    /// stopping it leaves none: every task drops its handle on the status.
+    #[tokio::test]
+    async fn test_replaced_and_stopped_loops_end() {
+        let monitor = TrunkMonitor::new("sbc.example.com");
+        let running = |id| MonitoredTrunk {
+            transport: PingTransport::Udp,
+            ..unavailable(id)
+        };
+        monitor.monitor_trunk(running("t"));
+        tokio::task::yield_now().await;
+        monitor.monitor_trunk(running("t"));
+        monitor.monitor_trunk(running("t"));
+        monitor.stop_trunk("t").await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&monitor.health), 1);
+        assert!(monitor.get_status("t").await.is_none());
+    }
+
+    /// The whole loop: a TCP trunk that answers is reported as up.
+    #[tokio::test]
+    async fn test_monitored_tcp_trunk_is_reported_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = conn.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let (_, headers) = request.split_once("\r\n").unwrap();
+            let reply = format!("SIP/2.0 200 OK\r\n{headers}");
+            conn.write_all(reply.as_bytes()).await.unwrap();
+            let _ = conn.read(&mut buf).await;
+        });
+        let monitor = TrunkMonitor::new("sbc.example.com");
+        let mut events = monitor.subscribe();
+        monitor.monitor_trunk(MonitoredTrunk {
+            host: "::1".to_string(),
+            port,
+            transport: PingTransport::Tcp,
+            ..unavailable("t")
+        });
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv());
+        assert!(event.await.unwrap().unwrap().reachable);
+        monitor.stop_all();
     }
 
     #[tokio::test]

@@ -6412,6 +6412,7 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
+ "uc-transport",
 ]
 
 [[package]]
@@ -6421,10 +6422,14 @@ dependencies = [
  "bytes",
  "proto-sip",
  "rand 0.8.8",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "socket2",
  "tokio",
  "tracing",
+ "uc-transport",
 ]
 
 [[package]]

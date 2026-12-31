@@ -11,7 +11,7 @@
 //! trunk loops — two concurrent writers would make trunk status flap
 //! between sources.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,7 +20,7 @@ use sbc_grpc_api::sbc::{PublishTrunkStatusRequest, PublishTrunkStatusResponse};
 use tonic::{Request, Response, Status};
 use tracing::{debug, warn};
 
-use crate::api_server::AppState;
+use crate::api_server::{AppState, RemoteTrunkStatus};
 use crate::trunk_monitor::TrunkHealthStatus;
 use crate::trunk_registrar::TrunkRegistrationStatus;
 
@@ -48,24 +48,41 @@ impl TrunkStatusPublishServiceImpl {
 /// ## NIST 800-53 Rev5: SC-5 (Denial-of-Service Protection)
 const MAX_PUBLISHED_TRUNKS: usize = 4096;
 
-/// Trunks whose OPTIONS reachability differs between two snapshots, plus
-/// trunks seen for the first time with at least one ping result. Trunks
-/// missing from `next` are left alone (the agent may publish partially).
+/// Trunks whose OPTIONS reachability differs from what was last reported for
+/// them, plus trunks new in this snapshot that a ping has shown to be up.
+/// Trunks missing from `next` are left alone (the agent may publish
+/// partially, or nothing yet after a restart). `down` holds the trunks last
+/// reported down, across such gaps, and is updated.
+///
+/// A trunk without a ping result (the agent restarted, or cannot ping it) is
+/// not known to be down: it does not go down, and one that was down is used
+/// again until a ping fails.
+///
+/// ## NIST 800-53 Rev5: CP-8, SC-5
 fn reachability_changes(
+    down: &mut HashSet<String>,
     prev: &[TrunkHealthStatus],
     next: &[TrunkHealthStatus],
 ) -> Vec<(String, bool)> {
-    let prev: HashMap<&str, bool> = prev
-        .iter()
-        .map(|p| (p.trunk_id.as_str(), p.reachable))
-        .collect();
-    next.iter()
-        .filter(|n| {
-            prev.get(n.trunk_id.as_str())
-                .map_or(n.total_pings > 0, |&reachable| reachable != n.reachable)
-        })
-        .map(|n| (n.trunk_id.clone(), n.reachable))
-        .collect()
+    let prev: HashSet<&str> = prev.iter().map(|p| p.trunk_id.as_str()).collect();
+    let mut changes = Vec::new();
+    for status in next {
+        let id = status.trunk_id.as_str();
+        let report = if status.known_down() {
+            down.insert(id.to_string())
+        } else {
+            down.remove(id) || (status.reachable && !prev.contains(id))
+        };
+        if report {
+            changes.push((id.to_string(), !status.known_down()));
+        }
+    }
+    // Trunk IDs no longer published must not pile up.
+    if down.len() > MAX_PUBLISHED_TRUNKS {
+        let published: HashSet<&str> = next.iter().map(|n| n.trunk_id.as_str()).collect();
+        down.retain(|id| published.contains(id.as_str()));
+    }
+    changes
 }
 
 /// 0 means "absent" on the wire (proto3 scalar defaults).
@@ -163,7 +180,10 @@ impl TrunkStatusPublishService for TrunkStatusPublishServiceImpl {
             registrations = registrations.len(),
             "Stored trunk status snapshot"
         );
-        let changes = reachability_changes(&snapshot.health, &health);
+        let RemoteTrunkStatus {
+            down, health: prev, ..
+        } = &mut *snapshot;
+        let changes = reachability_changes(down, prev, &health);
         snapshot.agent_id = req.agent_id;
         snapshot.health = health;
         snapshot.registrations = registrations;
@@ -227,10 +247,56 @@ mod tests {
             status("c", true, 1),  // new with a result
             status("d", false, 0), // new, never pinged
         ];
+        let mut down = HashSet::from(["b".to_string()]);
         assert_eq!(
-            reachability_changes(&prev, &next),
+            reachability_changes(&mut down, &prev, &next),
             vec![("a".to_string(), false), ("c".to_string(), true)]
         );
-        assert_eq!(reachability_changes(&next, &next), Vec::new());
+        assert_eq!(reachability_changes(&mut down, &next, &next), Vec::new());
+    }
+
+    /// An agent restart, or a trunk it can no longer ping, takes no trunk
+    /// down and leaves none down.
+    #[test]
+    fn a_trunk_without_a_ping_result_is_not_down() {
+        let prev = vec![status("up", true, 3), status("down", false, 3)];
+        let next = vec![status("up", false, 0), status("down", false, 0)];
+        let mut down = HashSet::from(["down".to_string()]);
+        assert_eq!(
+            reachability_changes(&mut down, &prev, &next),
+            vec![("down".to_string(), true)]
+        );
+        // The first failed ping after that takes it down again.
+        let failed = vec![status("up", true, 1), status("down", false, 1)];
+        assert_eq!(
+            reachability_changes(&mut down, &next, &failed),
+            vec![("down".to_string(), false)]
+        );
+    }
+
+    /// The first publish of a restarted agent can be empty. A trunk that was
+    /// down before it does not stay down in routing.
+    #[test]
+    fn a_down_trunk_comes_back_after_an_empty_publish() {
+        let mut down = HashSet::new();
+        let failed = vec![status("t", false, 3)];
+        assert_eq!(
+            reachability_changes(&mut down, &[], &failed),
+            vec![("t".to_string(), false)]
+        );
+        assert_eq!(reachability_changes(&mut down, &failed, &[]), Vec::new());
+        // Still down, then unknown: used again.
+        assert_eq!(reachability_changes(&mut down, &[], &failed), Vec::new());
+        assert_eq!(
+            reachability_changes(&mut down, &[], &[status("t", false, 0)]),
+            vec![("t".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn trunks_no_longer_published_do_not_pile_up() {
+        let mut down: HashSet<String> = (0..MAX_PUBLISHED_TRUNKS).map(|i| i.to_string()).collect();
+        reachability_changes(&mut down, &[], &[status("new", false, 1)]);
+        assert_eq!(down, HashSet::from(["new".to_string()]));
     }
 }

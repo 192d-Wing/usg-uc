@@ -435,9 +435,10 @@ sbcTrunkAgent:
   # public IP (or a NAT'd public IP visible to carriers). Warning: if
   # unset, carriers may route inbound calls here instead of the daemon.
   sipContactIp: ""
-  # Bind local UDP :5060 on this IP so the SIP source port matches what
-  # carriers expect for NAT keepalive. Requires CAP_NET_BIND_SERVICE
-  # (set in the Dockerfile via setcap).
+  # Send REGISTER from UDP :5060 on this IP so the SIP source port matches
+  # what carriers expect for NAT keepalive. UDP OPTIONS pings leave from the
+  # same IP and another port. Requires CAP_NET_BIND_SERVICE (set in the
+  # Dockerfile via setcap).
   trunkBindIp: ""
   # How often to poll Postgres for trunk config changes (seconds).
   trunkPollSecs: 30
@@ -597,7 +598,8 @@ sbcDaemon:
   # ConfigMap or Secret (key below) holding a PEM bundle of the CAs that issue
   # trunk server certificates, mounted at /etc/sbc/trunk-ca. Required before
   # any trunk with protocol = "tls" can connect: without it the daemon has no
-  # trunk TLS client and TLS trunks fail closed (never downgrade). Kept apart
+  # trunk TLS client and TLS trunks fail closed (never downgrade). Also
+  # mounted in the trunk agent, for its OPTIONS pings of TLS trunks. Kept apart
   # from the client-issuing CA used for mTLS.
   trunkTls:
     caConfigMap: ""

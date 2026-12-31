@@ -1072,7 +1072,7 @@ Each admitted emergency call is audited as an `AuthorizationDecision` with `poli
 
 ### Trunk OPTIONS Health
 
-Config-file trunks can be probed with SIP OPTIONS:
+Trunks can be probed with SIP OPTIONS. For a config-file trunk:
 
 ```toml
   [[trunk_groups.trunks]]
@@ -1083,6 +1083,18 @@ Config-file trunks can be probed with SIP OPTIONS:
 ```
 
 A trunk that the OPTIONS monitor (or, in agent mode, a gRPC `PublishTrunkStatus` report) marks down is skipped by new calls; in-flight calls are not affected. It is used again when it is marked up. Trunks created through the API are monitored the same way.
+
+Each trunk is pinged over its own `protocol`, on IPv4 or IPv6:
+
+| `protocol` | How it is pinged |
+| --- | --- |
+| `udp` | From the IP address of the trunk's zone and a port of its own, never the SIP port. The Via carries that port and `rport` (RFC 3581). With no zone address of the trunk's address family (IPv4 or IPv6), the ping leaves from the address the system routes from. A firewall between the SBC and the trunk must let the answer back to that port. |
+| `tcp` | On a new connection for each ping, closed after the answer. |
+| `tls` | As `tcp`, over TLS with the certificate checks of the trunk's calls: `security.trunk_tls_ca_path`, `security.trunk_tls_crl_path`, `security.min_tls_version`, and the trunk's `tls_server_name` and `tls_client_cert`. A `tls` trunk is never pinged over TCP or UDP. |
+
+A trunk is up when it answers 2xx within 5 seconds of the request. On UDP the request is sent again after 0.5, 1.5 and 3.5 seconds without an answer (RFC 3261 Timer E). No answer, any other final status, a refused connection or a failed TLS handshake marks it down after one ping. Enable the ping only for trunks that answer OPTIONS with 2xx: a carrier that answers 403, 404 or 405 is marked down although it takes calls.
+
+The health of a trunk is **unknown**, and calls still use it, until its first ping has a result. It stays unknown when the trunk cannot be pinged the way its calls go: a `tls` trunk without `security.trunk_tls_ca_path`, or with `tls_client_cert` and no client certificate loaded. The log then says `Trunk cannot be pinged over its own protocol`. When the SBC itself cannot send a ping, the health is left as it was and the log says `OPTIONS ping could not be sent`: the zone address is not on the host, the trunk name does not resolve, a local limit or firewall rule stops the send, or the host has no network. After three such pings in a row a trunk that was down becomes unknown, and calls use it again. `sbc-cli trunk list` shows `unknown`; in the API and gRPC, `reachable` is `false` with `total_pings` 0.
 
 ### Number Translation
 
@@ -2558,10 +2570,18 @@ own loops are disabled — no CLI or dashboard changes are required.
 | `SBC_DAEMON_GRPC_URL` | *(required)* | gRPC URL of the daemon's management port (`:9091`). |
 | `SBC_AGENT_GRPC_LISTEN` | `0.0.0.0:9096` | gRPC health probe listener. |
 | `SBC_INSTANCE_NAME` | `$HOSTNAME` | Agent identity reported in status snapshots. |
-| `SBC_SIP_CONTACT_IP` | *(unset)* | SIP Contact IP for REGISTER/OPTIONS. Must be the public IP visible to carriers. If unset, carriers may route inbound calls to the agent pod IP instead of the daemon — set this in almost all deployments. |
-| `SBC_TRUNK_BIND_IP` | *(unset)* | Bind local UDP `:5060` on this IP for NAT keepalive (requires `CAP_NET_BIND_SERVICE`). |
+| `SBC_SIP_CONTACT_IP` | *(unset)* | SIP Contact IP for REGISTER. Must be the public IP visible to carriers. If unset, carriers may route inbound calls to the agent pod IP instead of the daemon — set this in almost all deployments. |
+| `SBC_TRUNK_BIND_IP` | *(unset)* | Local IP. REGISTER leaves from UDP `:5060` on it, for NAT keepalive (requires `CAP_NET_BIND_SERVICE`); UDP OPTIONS pings leave from another port of it. |
+| `SBC_TRUNK_TLS_CA_FILE` | *(unset)* | PEM trust anchors for pinging `tls` trunks; use the file the daemon has as `security.trunk_tls_ca_path`. If unset, `tls` trunks are not pinged and their health stays unknown. An unreadable file stops the agent. The Helm chart sets it from `sbcDaemon.trunkTls`. |
+| `SBC_TRUNK_TLS_MIN_VERSION` | `1.3` | `1.3` or `1.2`; use the daemon's `security.min_tls_version`. |
 | `SBC_TRUNK_POLL_SECS` | `30` | How often to poll Postgres for trunk config changes. |
 | `SBC_PUBLISH_INTERVAL_SECS` | `10` | How often to push a status snapshot to the daemon. |
+
+Trunks are pinged as described in [Trunk OPTIONS Health](#trunk-options-health),
+with two limits: the agent has no client certificate, so the health of a trunk
+with `tls_client_cert` stays unknown, and it does not check CRLs (POA&M-401),
+so a trunk whose certificate is revoked can show as up while the daemon refuses
+its calls.
 
 ### Monitoring trunk health from the CLI
 
