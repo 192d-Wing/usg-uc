@@ -3,11 +3,13 @@
 //!
 //! ## NIST 800-53 Rev5: SC-5
 
-use super::super::*;
+use super::super::Server;
+use crate::shutdown::ShutdownSignal;
 use crate::trunk_registrar::{TrunkRegConfig, TrunkRegistrar};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tokio::net::UdpSocket;
+use uc_transport::Transport as _;
 
 const LOCALHOST: &str = "127.0.0.1:0";
 const WAIT: Duration = Duration::from_secs(3);

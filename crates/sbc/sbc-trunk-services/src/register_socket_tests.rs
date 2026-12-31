@@ -1,10 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use super::*;
-use proto_sip::StatusCode;
+use super::{RegisterResponses, RegisterSockets, SIP_PORT, pick};
 use proto_sip::builder::RequestBuilder;
 use proto_sip::uri::SipUri;
-use uc_transport::SbcSocketAddr;
+use proto_sip::{SipMessage, SipRequest, SipResponse, StatusCode};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use tokio::net::UdpSocket;
+use uc_transport::udp::UdpTransport;
+use uc_transport::{SbcSocketAddr, Transport as _};
 
 const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
