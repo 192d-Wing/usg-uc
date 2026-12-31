@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 use tokio::net::UdpSocket;
 use uc_routing::TrunkState;
 
-use super::*;
+use super::{
+    Arc, RemoveTrunkGroupRequest, Request, SyncTrunkGroupRequest, TrunkSyncService,
+    TrunkSyncServiceImpl,
+};
 use crate::grpc_server::trunk_status_publish_service::TrunkStatusPublishServiceImpl;
 use crate::routing_policy::tests::{Fixture, fixture};
 use crate::trunk_monitor::TrunkMonitor;
