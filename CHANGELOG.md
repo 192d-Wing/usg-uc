@@ -182,9 +182,10 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
    reaches a trunk after a start until the database has been read, 911
    included** (emergency calls then get 503). Make sure the database is up
    before you restart or upgrade the daemon, and keep another way to place
-   emergency calls. In a self-maintained `sbc.toml`, an emergency trunk with an
-   IP address as `host`, named by `routing.emergency_trunk_group`, works
-   without the database. The chart has no value for that yet (POA&M-536).
+   emergency calls. **Helm sites: set `sbcDaemon.emergencyTrunks`**, a trunk
+   that works without the database. In a self-maintained `sbc.toml`, add an
+   emergency trunk with an IP address as `host`, named by
+   `routing.emergency_trunk_group`.
 7. **Emergency numbers cannot be extensions.** REGISTER for a number in `[vps]
    emergency_numbers` gets 403; without that key the list is 911, 933 and 112,
    also when the VPS is disabled. Give such a phone another extension before
@@ -202,7 +203,8 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
    files once their content is in the database.
 10. **Rollback.** There is no database schema change. 0.11.0 does not load a
     file whose only trunk group is the emergency one, and does not apply saved
-    route patterns.
+    route patterns. Remove `sbcDaemon.emergencyTrunks` from the Helm values
+    before a rollback to a 0.11.0 daemon image.
 
 ### Security
 
@@ -232,6 +234,13 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
 - **SBC:** `routing.allow_unauthenticated_trunk_calls` (Helm
   `sbcDaemon.config.allow_unauthenticated_trunk_calls`), default `false`. Read
   at start only; a warning says when it has no effect.
+- **SBC Helm chart:** `sbcDaemon.emergencyTrunks`, a list of trunks for
+  emergency calls that work while the database cannot be read (POA&M-536).
+  Empty by default; the install notes then warn. `host` must be an IP address,
+  `protocol` defaults to `tls`, and the chart does not render with a value the
+  daemon would refuse. These trunks come before the saved routes, and a call
+  sent to one that does not answer does not go on to the saved routes: list
+  two or more and test each. Needs a daemon newer than 0.11.0.
 - **SBC:** a configuration file whose only trunk group is the one
   `routing.emergency_trunk_group` names is accepted. It did not load before, so
   no existing site is newly refused. Upgrade note 4 applies to such a site, and
@@ -291,6 +300,51 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
 
 ### Fixed
 
+- **SBC:** the OPTIONS health monitor no longer marks working trunks down.
+  - Trunks are pinged over their own `protocol` (UDP, TCP or TLS) and on IPv6.
+    Before, every ping was UDP over IPv4, so a `tcp`, `tls` or IPv6 trunk with
+    `options_ping_enabled` never answered and calls skipped it. TLS pings use
+    the trust anchors, CRLs, server name and client certificate of the trunk's
+    calls and never fall back to cleartext. The first ping of such a trunk is
+    a new connection the carrier will see.
+  - A trunk that cannot be pinged that way keeps an unknown health and stays in
+    use, with a warning in the log. `sbc-cli trunk list` shows `unknown`
+    instead of `down` for a trunk without a ping result.
+  - UDP pings leave from a port of their own, not from the SIP port of the
+    zone address. Firewalls that allow only source port 5060 toward a carrier need a rule.
+  - A provisional response (1xx) no longer counts as a failed ping, and a UDP
+    ping without an answer is sent again within its 5 seconds, so one lost
+    datagram does not mark a trunk down.
+  - A ping the SBC itself cannot send (no local address, a trunk name that does
+    not resolve, a local limit) does not mark a trunk down.
+  - A restart of `sbc-trunk-agent` no longer marks trunks down until their
+    first ping.
+- **SBC:** the REGISTER of a trunk leaves from the UDP SIP listener itself, not
+  from a second socket on its port.
+  - On Linux the second socket took the SIP datagrams sent to the zone address
+    while it waited for the carrier, up to 5 seconds per attempt.
+  - The source port, and the port in the Via and Contact, is the listener's
+    port. Before, it was always 5060. A registration therefore keeps the NAT
+    mapping of the port that takes the calls open. The source address is the
+    listener's; with a listener on all addresses the system routes it, as for
+    calls.
+  - A trunk registers once the listener is read, after the saved configuration
+    is loaded.
+  - REGISTER works over IPv6 and carries `rport` (RFC 3581). A provisional
+    response (1xx) no longer counts as a failed registration.
+  - A REGISTER of more than 1300 bytes is not sent, as for other SIP over UDP;
+    `sbc-cli trunk registrations` says so.
+- **SBC trunk agent:** all trunks register from one socket on UDP port 5060 of
+  `SBC_TRUNK_BIND_IP`, so they no longer take each other's responses. The agent
+  does not share that port: while another process on the same address has it,
+  registration fails with an error and is tried again. An agent in the network
+  namespace of the daemon needs an address the daemon does not listen on, or no
+  `SBC_TRUNK_BIND_IP`.
+- **SBC trunk agent:** new `SBC_TRUNK_TLS_CA_FILE` and
+  `SBC_TRUNK_TLS_MIN_VERSION` for pinging `tls` trunks. The Helm chart mounts
+  the CA of `sbcDaemon.trunkTls` in the agent. Without a CA the agent does not
+  ping `tls` trunks. A trunk without a `port` is pinged on the default port of
+  its protocol (5061 for `tls`).
 - **CDR:** a file name that retention has freed is not used again in the same
   second. The newest file could sort as the oldest, so `sbc-cli cdrs verify`
   failed in name order and retention deleted it first. This needs more file

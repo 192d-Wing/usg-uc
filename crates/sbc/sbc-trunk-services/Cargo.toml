@@ -16,7 +16,16 @@ workspace = true
 bytes.workspace = true
 proto-sip = { workspace = true, features = ["digest-auth"] }
 rand = "0.8"
+# Client configuration type of TLS trunk pings; built by the caller on
+# uc_transport::tls::cnsa_provider().
+rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
-socket2.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tracing.workspace = true
+uc-transport.workspace = true
+
+[dev-dependencies]
+# P-384 test CA and trunk certificates.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
+rustls-pki-types.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

@@ -744,7 +744,7 @@ emergency_trunk_group = "psap"
 - **`default_css`**: without it, a blocked route pattern in **any** partition refuses a call to a trunk that has no calling search space, and no route pattern routes it. With it, the blocks and routes of that calling search space apply. If the ID does not exist, every block stays in force; the daemon logs an error, writes the audit record `default-css-unknown` and sets `sbc_route_default_css_unknown` to 1. Read at startup only.
 - **`allow_unauthenticated_trunk_calls`**: where REGISTER is not authenticated (neither digest nor bearer) and this file has no trunk groups, dial plans or `[routing]` section for normal calls, calls from phones to the saved trunks are refused with 403. Emergency calls, calls from trunks and calls between phones are not affected. An emergency trunk group in this file does not lift the refusal; an empty `[routing]` section does. Require authentication, or set this key to `true` where nobody but your phones can reach the SIP ports. Elsewhere the key has no effect and gives a warning. Read at startup only.
 - A file whose only trunk group is the one `emergency_trunk_group` names loads, and has no default trunk group unless it names one. An unknown key in `[routing]` is ignored with a warning that names it.
-- **Saved configuration not loaded.** If the database cannot be read at startup, the daemon tries again every 30 seconds. Until the saved route patterns are loaded, non-emergency calls to trunks get 500 with `Retry-After: 30`; while any saved part is missing, a call without a route gets the same. A seed file that cannot be read or parsed refuses all non-emergency calls to trunks in the same way until it is corrected and the daemon restarted. With trunks only in the database, no call, 911 included, reaches a trunk after a start until the database has been read (POA&M-536). An emergency trunk group in this file, with an IP address as `host`, works without the database.
+- **Saved configuration not loaded.** If the database cannot be read at startup, the daemon tries again every 30 seconds. Until the saved route patterns are loaded, non-emergency calls to trunks get 500 with `Retry-After: 30`; while any saved part is missing, a call without a route gets the same. A seed file that cannot be read or parsed refuses all non-emergency calls to trunks in the same way until it is corrected and the daemon restarted. With trunks only in the database, no call, 911 included, reaches a trunk after a start until the database has been read. An emergency trunk group in this file, with an IP address as `host`, works without the database; the Helm chart writes one from `sbcDaemon.emergencyTrunks`.
 - Gauges: `sbc_route_patterns_active`, `sbc_route_patterns_blocked`, `sbc_route_blocks_unenforceable`, `sbc_route_policy_unavailable`, `sbc_route_default_css_unknown`, `sbc_route_css_unresolved_total`, `sbc_register_emergency_refused_total`. Alert when `sbc_route_policy_unavailable`, `sbc_route_default_css_unknown` or `sbc_route_blocks_unenforceable` is above 0.
 
 ### Dial Plans
@@ -982,6 +982,15 @@ require_tls = true              # default false
 - **Signaling only:** `require_tls` does not require SRTP on the B-leg. Configure media security separately. Trunk TLS is limited to CNSA 2.0 suites (POA&M-26 closed).
 - **Clusters:** upgrade every node before enabling the flag. Older nodes ignore it and also send API trunks over UDP.
 
+### Trunk registration socket
+
+A trunk with `register_enabled` registers over UDP (POA&M-275).
+
+- **In the daemon** REGISTER leaves from the UDP SIP listener, so that the registration keeps the NAT mapping of the port that takes the calls open. The listener on the signaling address of the trunk's `zone` is used, else one on all addresses (`[::]`, `0.0.0.0`), else any other that can reach the registrar. If none can, for example an IPv6 registrar with only an IPv4 listener, the registration fails; `sbc-cli trunk registrations` shows the reason.
+- The Via names the listener's address, or the zone's signaling address for a listener on all addresses. The Contact names the zone's `external_ip` if there is one. Both have the listener's port. For a listener on all addresses the system's routing selects the source address of the packet, as for calls.
+- The first REGISTER goes out when the daemon starts to read its listeners, after the saved configuration is loaded. Until then the state is `Initializing`.
+- **In `sbc-trunk-agent`** see `SBC_TRUNK_BIND_IP` under [Trunk Agent](#trunk-agent).
+
 ### Trunk registration digest: MD5 policy (POA&M-255)
 
 Applies to trunks that REGISTER (`register_enabled`), which come only from the trunk store / REST API / TrunkSync JSON. Set it on the trunk object:
@@ -1097,7 +1106,7 @@ Each admitted emergency call is audited as an `AuthorizationDecision` with `poli
 
 ### Trunk OPTIONS Health
 
-Config-file trunks can be probed with SIP OPTIONS:
+Trunks can be probed with SIP OPTIONS. For a config-file trunk:
 
 ```toml
   [[trunk_groups.trunks]]
@@ -1108,6 +1117,18 @@ Config-file trunks can be probed with SIP OPTIONS:
 ```
 
 A trunk that the OPTIONS monitor (or, in agent mode, a gRPC `PublishTrunkStatus` report) marks down is skipped by new calls; in-flight calls are not affected. It is used again when it is marked up. Trunks created through the API are monitored the same way.
+
+Each trunk is pinged over its own `protocol`, on IPv4 or IPv6:
+
+| `protocol` | How it is pinged |
+| --- | --- |
+| `udp` | From the IP address of the trunk's zone and a port of its own, never the SIP port. The Via carries that port and `rport` (RFC 3581). With no zone address of the trunk's address family (IPv4 or IPv6), the ping leaves from the address the system routes from. A firewall between the SBC and the trunk must let the answer back to that port. |
+| `tcp` | On a new connection for each ping, closed after the answer. |
+| `tls` | As `tcp`, over TLS with the certificate checks of the trunk's calls: `security.trunk_tls_ca_path`, `security.trunk_tls_crl_path`, `security.min_tls_version`, and the trunk's `tls_server_name` and `tls_client_cert`. A `tls` trunk is never pinged over TCP or UDP. |
+
+A trunk is up when it answers 2xx within 5 seconds of the request. On UDP the request is sent again after 0.5, 1.5 and 3.5 seconds without an answer (RFC 3261 Timer E). No answer, any other final status, a refused connection or a failed TLS handshake marks it down after one ping. Enable the ping only for trunks that answer OPTIONS with 2xx: a carrier that answers 403, 404 or 405 is marked down although it takes calls.
+
+The health of a trunk is **unknown**, and calls still use it, until its first ping has a result. It stays unknown when the trunk cannot be pinged the way its calls go: a `tls` trunk without `security.trunk_tls_ca_path`, or with `tls_client_cert` and no client certificate loaded. The log then says `Trunk cannot be pinged over its own protocol`. When the SBC itself cannot send a ping, the health is left as it was and the log says `OPTIONS ping could not be sent`: the zone address is not on the host, the trunk name does not resolve, a local limit or firewall rule stops the send, or the host has no network. After three such pings in a row a trunk that was down becomes unknown, and calls use it again. `sbc-cli trunk list` shows `unknown`; in the API and gRPC, `reachable` is `false` with `total_pings` 0.
 
 ### Number Translation
 
@@ -2670,10 +2691,18 @@ own loops are disabled — no CLI or dashboard changes are required.
 | `SBC_DAEMON_GRPC_URL` | *(required)* | gRPC URL of the daemon's management port (`:9091`). |
 | `SBC_AGENT_GRPC_LISTEN` | `0.0.0.0:9096` | gRPC health probe listener. |
 | `SBC_INSTANCE_NAME` | `$HOSTNAME` | Agent identity reported in status snapshots. |
-| `SBC_SIP_CONTACT_IP` | *(unset)* | SIP Contact IP for REGISTER/OPTIONS. Must be the public IP visible to carriers. If unset, carriers may route inbound calls to the agent pod IP instead of the daemon — set this in almost all deployments. |
-| `SBC_TRUNK_BIND_IP` | *(unset)* | Bind local UDP `:5060` on this IP for NAT keepalive (requires `CAP_NET_BIND_SERVICE`). |
+| `SBC_SIP_CONTACT_IP` | *(unset)* | SIP Contact IP for REGISTER. Must be the public IP visible to carriers. If unset, carriers may route inbound calls to the agent pod IP instead of the daemon — set this in almost all deployments. |
+| `SBC_TRUNK_BIND_IP` | *(unset)* | Local IP. The REGISTERs of all trunks leave from one socket on UDP `:5060` of it, for NAT keepalive; UDP OPTIONS pings leave from another port of it. The agent does not share that port: while another process has it (the daemon in the same network namespace, say), registration fails with an error in `sbc-cli trunk registrations` and is tried again. If unset, REGISTER leaves from any free port. |
+| `SBC_TRUNK_TLS_CA_FILE` | *(unset)* | PEM trust anchors for pinging `tls` trunks; use the file the daemon has as `security.trunk_tls_ca_path`. If unset, `tls` trunks are not pinged and their health stays unknown. An unreadable file stops the agent. The Helm chart sets it from `sbcDaemon.trunkTls`. |
+| `SBC_TRUNK_TLS_MIN_VERSION` | `1.3` | `1.3` or `1.2`; use the daemon's `security.min_tls_version`. |
 | `SBC_TRUNK_POLL_SECS` | `30` | How often to poll Postgres for trunk config changes. |
 | `SBC_PUBLISH_INTERVAL_SECS` | `10` | How often to push a status snapshot to the daemon. |
+
+Trunks are pinged as described in [Trunk OPTIONS Health](#trunk-options-health),
+with two limits: the agent has no client certificate, so the health of a trunk
+with `tls_client_cert` stays unknown, and it does not check CRLs (POA&M-401),
+so a trunk whose certificate is revoked can show as up while the daemon refuses
+its calls.
 
 ### Monitoring trunk health from the CLI
 

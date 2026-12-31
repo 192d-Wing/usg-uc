@@ -59,7 +59,12 @@ async fn run_async(args: &Args, cmd: TrunkCommand) -> CommandResult {
             );
             println!("{}", "-".repeat(90));
             for t in &resp.trunks {
-                let status = if t.reachable { "up" } else { "down" };
+                // No ping yet, or none possible: not known to be down.
+                let status = match (t.reachable, t.total_pings) {
+                    (true, _) => "up",
+                    (false, 0) => "unknown",
+                    (false, _) => "down",
+                };
                 println!(
                     "{:<30}  {:<10}  {:>8}  {:>8.1}  {:>7}  {:>7}  {:>9}",
                     t.trunk_id,

@@ -92,6 +92,7 @@ mod stir_binding;
 mod stream_framer;
 mod t38;
 mod tls_revocation;
+mod trunk_ping;
 mod user_limiter;
 mod zone;
 

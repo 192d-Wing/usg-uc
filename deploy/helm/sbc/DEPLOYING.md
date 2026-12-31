@@ -262,11 +262,13 @@ The daemon logs how many patterns, and how many blocks, are active.
 
 The daemon uses the trunk groups and dial plans saved in the database also
 when `sbc.toml` has no `[routing]` section, which is what this chart renders
-unless `default_css` or `allow_unauthenticated_trunk_calls` is set. Earlier
+unless `default_css`, `allow_unauthenticated_trunk_calls` or `emergencyTrunks`
+is set. Earlier
 releases ignored them in that case. There is no default trunk group in this
 chart: a call that no dial plan and no route pattern matches does not go to a
-trunk. **This includes emergency calls**: make sure a saved dial plan or route
-pattern matches every emergency number. The daemon logs an error at start for
+trunk. **This includes emergency calls**: set `sbcDaemon.emergencyTrunks` (see
+the next section), or make sure a saved dial plan or route pattern matches
+every emergency number. The daemon logs an error at start for
 each one without a route. Review the saved trunk groups and dial plans before
 the upgrade.
 
@@ -278,24 +280,76 @@ the row is corrected.
 
 ### Emergency calls while the database is away
 
-With this chart the trunks are **only in the database**. When the daemon
-starts and cannot read it, there is no trunk: **no call reaches a trunk, and
-that includes 911 and every other emergency number**, which get `503`. This
-lasts until the trunk groups have been read; the daemon tries every 30 seconds
-and logs an error that says so. A daemon that is already running keeps its
-trunks when the database goes away.
+The trunks saved through the dashboard or the API are **only in the
+database**. When the daemon starts and cannot read it, and
+`sbcDaemon.emergencyTrunks` is empty (the default), there is no trunk: **no
+call reaches a trunk, and that includes 911 and every other emergency
+number**, which get `503`. This lasts until the trunk groups have been read;
+the daemon tries every 30 seconds and logs an error that says so. A daemon
+that is already running keeps its trunks when the database goes away.
 
-- This chart has no value for a trunk in the daemon's configuration file, and
-  it mounts no seed file. The way out is therefore operational: keep the
-  database available before you restart or upgrade the daemon (with
-  `sbcPostgres.enabled: false`, a managed database with failover), and keep a
-  way to place emergency calls that does not need this SBC.
+**Set `sbcDaemon.emergencyTrunks` at every site that carries emergency
+calls.** These trunks are in the daemon's configuration file and work without
+the database. The daemon still waits up to about a minute for the database
+when it starts, and handles no call until then:
+
+```yaml
+sbcDaemon:
+  trunkTls:
+    caConfigMap: carrier-ca            # CAs that issue the trunk certificates
+  emergencyTrunks:
+    - host: "203.0.113.20"             # tried first
+      tlsServerName: "sip.carrier.example"
+    - host: "2001:db8::20"             # tried when the first does not take the call
+      tlsServerName: "sip.carrier.example"
+```
+
+- **The daemon image must be newer than 0.11.0.** Release 0.11.0 does not start
+  with this setting. Remove it before you roll the daemon back to 0.11.0.
+- `host` must be an IP address, so that an emergency call does not depend on
+  DNS. If the carrier changes the address, change the value.
+- `protocol` is `tls` unless you set `tcp` or `udp`. TLS needs
+  `sbcDaemon.trunkTls.caConfigMap` or `caSecretName`. `values.yaml` lists the
+  other keys. With `tcp` or `udp`, emergency calls from phones that use SDES
+  keys or `sips:` are refused, because they would lose their protection. The
+  chart does not render with a value the daemon would refuse,
+  or with an unknown key.
+- Emergency calls go to these trunks **first, always**, also when the database
+  is available and has a route of its own for the number. **The saved routes
+  are tried only when every trunk of this list is already known to be full or
+  down.** A call that was sent to a trunk that does not answer goes on to the
+  next trunk of the list, after up to 32 seconds, and fails after the last one.
+  A wrong or outdated address here therefore breaks 911 at a site whose saved
+  routes work: list at least two trunks (at most four) and test each of them.
+- The trunk receives the emergency
+  number as it is, without a prefix: a carrier that expects another form is
+  not suitable here.
+- Other calls do not go to them, and the refusal in the next section stays as
+  it is. Calls **from** these addresses are accepted as calls from a trunk,
+  like those of any saved trunk. If a saved trunk has the same address, use the
+  same `protocol` here. The saved trunk group is then the one its inbound calls
+  belong to; with another protocol, calls that arrive over it belong to this
+  group, which has no calling search space. If that saved trunk is deleted or
+  gets another address, restart the daemon: until then calls from the address,
+  such as callbacks from the emergency centre, are refused.
+- The trunk group has the ID `helm-emergency`. Do not save a trunk group with
+  this ID: it would replace this one.
+- A trunk that needs REGISTER cannot be used here. The carrier must accept
+  calls from the site's address.
+- A change restarts the daemon and ends the calls in progress.
+- Place a test call through each trunk after every change, in the way agreed with the carrier or
+  the emergency call centre (933 is a test number at many US carriers).
+- The setting does not cover the loss of the daemon, the node or the network:
+  keep a way to place emergency calls that does not need this SBC.
+
+Without the setting, make sure that the database is available before you
+restart or upgrade the daemon.
+
 - Where you maintain `sbc.toml` yourself, put the emergency trunk there, as a
-  `[[trunk_groups]]` entry that `routing.emergency_trunk_group` names. It is in
-  force without a database. Give the trunk an **IP address** as `host`: a name
-  is looked up at start and for the call, and a name server that does not
-  answer can delay the start until the startup probe fails. The refusal in the
-  next section stays as it is.
+  `[[trunk_groups]]` entry that `routing.emergency_trunk_group` names. The same
+  rules apply; give the trunk an **IP address** as `host`: a name is looked up
+  at start and for the call, and a name server that does not answer can delay
+  the start until the startup probe fails.
 - Trunk groups and DIDs in JSON files of an earlier single-pod installation
   (`/var/lib/sbc/trunk_groups.json`, `directory_numbers.json`) are used while
   the database cannot be read, and while their own import into it fails. After

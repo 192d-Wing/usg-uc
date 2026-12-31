@@ -28,5 +28,7 @@ rustls.workspace = true
 sbc-grpc-api.workspace = true
 sbc-trunk-services.workspace = true
 sbc-config-store.workspace = true
+# CNSA TLS client for the OPTIONS pings of TLS trunks.
+uc-transport.workspace = true
 
 serde_json.workspace = true

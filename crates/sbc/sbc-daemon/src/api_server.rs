@@ -322,6 +322,9 @@ pub struct RemoteTrunkStatus {
     pub health: Vec<crate::trunk_monitor::TrunkHealthStatus>,
     /// Carrier-registration status per trunk.
     pub registrations: Vec<crate::trunk_registrar::TrunkRegistrationStatus>,
+    /// Trunks whose last reported change was "down". Kept apart from
+    /// `health`, which loses a trunk that one publish leaves out.
+    pub down: std::collections::HashSet<String>,
     /// When the snapshot was received (staleness detection).
     pub received_at: Option<Instant>,
 }
@@ -1669,6 +1672,9 @@ async fn get_dial_plan_entries(
 /// trunk change. The REST handler that used to wrap this got moved to
 /// sbc-api / removed in PR8.
 pub fn start_trunk_services(state: &Arc<AppState>, trunk: &serde_json::Value) {
+    use sbc_config_store::trunk_policy::{
+        trunk_tls_client_cert, trunk_tls_server_name, trunk_transport,
+    };
     let trunk_id = trunk.get("id").and_then(|v| v.as_str()).unwrap_or_default();
     let host = trunk
         .get("host")
@@ -1678,7 +1684,7 @@ pub fn start_trunk_services(state: &Arc<AppState>, trunk: &serde_json::Value) {
     if trunk_id.is_empty() || host.is_empty() {
         return;
     }
-    let Some(port) = trunk_json_port(trunk) else {
+    let (Ok(transport), Some(port)) = (trunk_transport(trunk), trunk_json_port(trunk)) else {
         tracing::warn!(
             trunk_id,
             "Not starting trunk services: invalid protocol or port"
@@ -1717,6 +1723,12 @@ pub fn start_trunk_services(state: &Arc<AppState>, trunk: &serde_json::Value) {
             trunk_id: trunk_id.to_string(),
             host: host.to_string(),
             port,
+            transport: crate::trunk_ping::transport(
+                state.flows.as_deref(),
+                router_protocol(transport),
+                trunk_tls_server_name(trunk, transport).unwrap_or(host),
+                trunk_tls_client_cert(trunk, transport),
+            ),
             interval_secs: interval,
             bind_ip,
         });
@@ -1807,6 +1819,19 @@ fn trunk_json_port(trunk: &serde_json::Value) -> Option<u16> {
     trunk_port(trunk, transport).ok()
 }
 
+/// The router's name for a trunk's transport.
+const fn router_protocol(
+    transport: sbc_config_store::trunk_policy::TrunkTransport,
+) -> uc_routing::TrunkProtocol {
+    use sbc_config_store::trunk_policy::TrunkTransport;
+    use uc_routing::TrunkProtocol;
+    match transport {
+        TrunkTransport::Udp => TrunkProtocol::Udp,
+        TrunkTransport::Tcp => TrunkProtocol::Tcp,
+        TrunkTransport::Tls => TrunkProtocol::Tls,
+    }
+}
+
 /// Arrival transport of a trunk JSON body's `protocol` (falling back to
 /// `transport`; absent means UDP). `None` for an unknown protocol.
 ///
@@ -1853,7 +1878,9 @@ fn trunk_group_from_json_admitted(
     group_json: &serde_json::Value,
     max_calls: impl Fn(&str, u64) -> Result<u32, String>,
 ) -> Result<Option<uc_routing::TrunkGroup>, String> {
-    use sbc_config_store::trunk_policy::{TrunkTransport, group_require_tls, trunk_transport};
+    use sbc_config_store::trunk_policy::{
+        group_require_tls, trunk_tls_client_cert, trunk_tls_server_name, trunk_transport,
+    };
 
     let id = group_json
         .get("id")
@@ -1882,10 +1909,8 @@ fn trunk_group_from_json_admitted(
             }
             // NIST 800-53 Rev5: SC-8 — the trunk's own transport, never a
             // hard-coded UDP (RFC 3261 §26.2: TLS where configured).
-            let protocol = match trunk_transport(t) {
-                Ok(TrunkTransport::Udp) => uc_routing::TrunkProtocol::Udp,
-                Ok(TrunkTransport::Tcp) => uc_routing::TrunkProtocol::Tcp,
-                Ok(TrunkTransport::Tls) => uc_routing::TrunkProtocol::Tls,
+            let transport = match trunk_transport(t) {
+                Ok(transport) => transport,
                 Err(e) => {
                     tracing::warn!(trunk_group = id, trunk_id, error = %e, "Skipping trunk with invalid protocol");
                     continue;
@@ -1901,18 +1926,10 @@ fn trunk_group_from_json_admitted(
                 );
                 continue;
             };
-            let is_tls = protocol == uc_routing::TrunkProtocol::Tls;
             // NIST 800-53 Rev5: SC-23; RFC 5922 §7 — TLS settings apply to TLS
             // trunks only. An empty name verifies against `host`.
-            let tls_server_name = t
-                .get("tls_server_name")
-                .and_then(|v| v.as_str())
-                .filter(|n| is_tls && !n.is_empty())
-                .map(String::from);
-            let tls_client_cert = is_tls
-                && t.get("tls_client_cert")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
+            let tls_server_name = trunk_tls_server_name(t, transport).map(String::from);
+            let tls_client_cert = trunk_tls_client_cert(t, transport);
 
             // NIST 800-53 Rev5: SC-5 — this node's share of the trunk cap.
             let max_calls = max_calls(
@@ -1926,7 +1943,7 @@ fn trunk_group_from_json_admitted(
                 name: trunk_id.to_string(),
                 host: host.to_string(),
                 port,
-                protocol,
+                protocol: router_protocol(transport),
                 priority: t
                     .get("priority")
                     .and_then(serde_json::Value::as_u64)

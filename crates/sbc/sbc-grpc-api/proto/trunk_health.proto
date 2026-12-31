@@ -29,6 +29,7 @@ service TrunkHealthService {
 
 message TrunkHealthInfo {
     string trunk_id = 1;
+    // False with total_pings = 0 means unknown, not down.
     bool reachable = 2;
     // Last OPTIONS response time in ms; absent before first reply.
     int64 last_response_ms = 3;

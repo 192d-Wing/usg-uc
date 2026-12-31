@@ -290,6 +290,20 @@ impl FlowTable {
         }
     }
 
+    /// The TLS client config calls to a trunk are dialled with, with or
+    /// without the SBC client certificate. `None` when it is not loaded:
+    /// calls to such a trunk fail closed.
+    ///
+    /// ## NIST 800-53 Rev5: SC-8, IA-3
+    pub fn trunk_tls_client(&self, client_cert: bool) -> Option<Arc<rustls::ClientConfig>> {
+        let client = if client_cert {
+            &self.tls_client_mtls
+        } else {
+            &self.tls_client
+        };
+        client.get().cloned()
+    }
+
     /// Sets the TLS client config of the SIPREC recorder flow: trust anchors
     /// from `recording.srs_tls_ca_file` only. First call wins. Without it a
     /// recorder flow fails closed ([`FlowError::NoTlsClient`]); it never
