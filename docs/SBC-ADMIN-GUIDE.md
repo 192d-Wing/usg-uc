@@ -1115,7 +1115,7 @@ The health of a trunk is **unknown**, and calls still use it, until its first pi
 
 - A new trunk, or one with any changed setting, starts with new pings and a new registration. Its health is unknown, so calls use it until its first ping has a result.
 - A trunk that did not change keeps its registration and its health. If it is down, it stays down.
-- A deleted trunk, or one with `options_ping_enabled` or `register_enabled` switched off, is no longer pinged or registered. The SBC does not send the carrier an un-REGISTER, so the carrier's binding lasts until it expires.
+- A deleted trunk, or one with `options_ping_enabled` or `register_enabled` switched off, is no longer pinged or registered. The same goes for registration when `sip_username` or `sip_password` is missing. The SBC does not send the carrier an un-REGISTER, so the carrier's binding lasts until it expires.
 
 Health and registration are kept by trunk `id`: use each `id` in one trunk group only. In agent mode the agent makes the change at its next poll; see [Trunk Agent](#trunk-agent).
 
@@ -2483,7 +2483,7 @@ Available gRPC services and their wiring state:
 - **SystemService** — `GetVersion`, `GetStats`, `GetMetrics`, `ReloadTls`, `GetTlsStatus` wired; `Shutdown` returns `UNIMPLEMENTED`
 - **Health** — standard gRPC health check (includes cluster components with `--features cluster`)
 - **TrunkHealthService** — List trunk health and registration status (reads from in-process monitor or `sbc-trunk-agent` snapshot, transparently)
-- **TrunkStatusPublishService** — Receives status snapshots from `sbc-trunk-agent` (consumed by the agent pod, not by operators directly)
+- **TrunkStatusPublishService** — Receives status snapshots from `sbc-trunk-agent` (consumed by the agent pod, not by operators directly); served by every build with `--features grpc`, also together with `cluster` or `grpc-reflection`
 - **TrunkSyncService**, **DialPlanSyncService**, **DidMappingSyncService**, **SbcSyncService** — push trunk-group / dial-plan / DID / partition-CSS-route-pattern-route-list changes from `sbc-api-server` into the live router
 - **ClusterService** (with `--features cluster`) — `GetClusterStatus`, `ListNodes`, `GetNodeStatus`, `DrainNode`, `WatchCluster` wired; `InitiateFailover` and `UndoFailover` return `UNIMPLEMENTED`
 
