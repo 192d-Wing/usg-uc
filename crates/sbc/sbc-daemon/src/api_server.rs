@@ -322,9 +322,13 @@ pub struct RemoteTrunkStatus {
     pub health: Vec<crate::trunk_monitor::TrunkHealthStatus>,
     /// Carrier-registration status per trunk.
     pub registrations: Vec<crate::trunk_registrar::TrunkRegistrationStatus>,
-    /// Trunks whose last reported change was "down". Kept apart from
-    /// `health`, which loses a trunk that one publish leaves out.
-    pub down: std::collections::HashSet<String>,
+    /// Trunks last reported down, with the time of the latest such report.
+    /// Kept apart from `health`, which loses a trunk that one publish leaves
+    /// out.
+    pub down: std::collections::HashMap<String, tokio::time::Instant>,
+    /// How long a "down" counts without a new report
+    /// ([`crate::trunk_services::expire_agent_reports`]).
+    pub down_ttl: std::time::Duration,
     /// When the snapshot was received (staleness detection).
     pub received_at: Option<Instant>,
 }

@@ -610,23 +610,48 @@ pub const fn classify(err: &rustls::Error) -> Option<RevocationFailure> {
 /// wrap handshake errors in.
 #[must_use]
 pub fn classify_io(err: &std::io::Error) -> Option<RevocationFailure> {
+    rustls_error(err).and_then(classify)
+}
+
+fn rustls_error(err: &std::io::Error) -> Option<&rustls::Error> {
     err.get_ref()
         .and_then(<dyn std::error::Error + Send + Sync>::downcast_ref::<rustls::Error>)
-        .and_then(classify)
+}
+
+/// Whether the handshake failed on what the two sides are configured to
+/// accept, and not because the peer is broken or gone.
+const fn is_not_accepted(err: &rustls::Error) -> bool {
+    use rustls::AlertDescription as A;
+    matches!(
+        err,
+        rustls::Error::InvalidCertificate(_)
+            | rustls::Error::PeerIncompatible(_)
+            | rustls::Error::AlertReceived(
+                A::ProtocolVersion
+                    | A::HandshakeFailure
+                    | A::InsufficientSecurity
+                    | A::BadCertificate
+                    | A::UnsupportedCertificate
+                    | A::CertificateUnknown
+                    | A::CertificateRequired
+                    | A::UnknownCA
+                    | A::AccessDenied
+            )
+    )
 }
 
 /// The transport error for a failed handshake: a revocation failure gets
-/// its own variant so callers can count and audit it.
+/// its own variant so callers can count and audit it, and so does a failure
+/// that depends on the settings of the two sides.
 pub(crate) fn handshake_error(err: &std::io::Error) -> TransportError {
-    classify_io(err).map_or_else(
-        || TransportError::TlsHandshakeFailed {
-            reason: err.to_string(),
-        },
-        |reason| TransportError::TlsPeerCertificateRejected {
-            reason,
-            detail: err.to_string(),
-        },
-    )
+    let detail = err.to_string();
+    if let Some(reason) = classify_io(err) {
+        return TransportError::TlsPeerCertificateRejected { reason, detail };
+    }
+    if rustls_error(err).is_some_and(is_not_accepted) {
+        return TransportError::TlsNotAccepted { reason: detail };
+    }
+    TransportError::TlsHandshakeFailed { reason: detail }
 }
 
 #[cfg(test)]

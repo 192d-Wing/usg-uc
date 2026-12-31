@@ -10,10 +10,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde_json::Value;
+use tracing::warn;
+use uc_audit::event::ReachabilitySource;
 
 use crate::api_server::{self, AppState};
+use crate::shutdown::ShutdownSignal;
 use crate::sip_stack::SipStack;
 
 /// A trunk whose services follow its configuration.
@@ -153,6 +157,58 @@ async fn stop(state: &AppState, stack: &SipStack, trunk: &str) {
     stack.set_trunk_reachable(trunk, true).await;
 }
 
+/// How often agent reports are checked for being overdue.
+const REPORT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Runs [`expire_agent_reports`] until shutdown.
+pub fn spawn_agent_report_expiry(
+    state: Arc<AppState>,
+    stack: Arc<SipStack>,
+    signal: ShutdownSignal,
+) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(REPORT_CHECK_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = signal.wait_for_shutdown() => break,
+                _ = ticker.tick() => expire_agent_reports(&state, &stack).await,
+            }
+        }
+    });
+}
+
+/// Lets calls use a trunk again that the agent reported down and has not
+/// reported since, for longer than
+/// [`RemoteTrunkStatus::down_ttl`](api_server::RemoteTrunkStatus): the agent
+/// is gone or cut off, or no longer has the trunk. Nothing else would, and
+/// the trunk may have recovered long ago. A call to one that has not fails
+/// over.
+///
+/// ## NIST 800-53 Rev5: CP-8, AU-2, SI-17
+pub async fn expire_agent_reports(state: &AppState, stack: &SipStack) {
+    // No publish or trunk group change between reading and applying.
+    let _sync = stack.trunk_sync_guard().await;
+    let expired: Vec<String> = {
+        let mut remote = state.remote_trunk_status.write().await;
+        let ttl = remote.down_ttl;
+        let expired = remote.down.extract_if(|_, at| at.elapsed() > ttl);
+        expired.map(|(id, _)| id).collect()
+    };
+    for trunk in expired {
+        if !stack.has_trunk(&trunk).await {
+            continue;
+        }
+        warn!(
+            trunk_id = %trunk,
+            "The trunk agent reported this trunk down and has not reported it since; its health is unknown and calls use it again"
+        );
+        stack
+            .apply_trunk_reachability_change(&trunk, true, ReachabilitySource::AgentSilent)
+            .await;
+    }
+}
+
 /// Whether the last ping results, of this process or of the external agent,
 /// show `trunk` to be down.
 async fn is_known_down(state: &AppState, trunk: &str) -> bool {
@@ -161,6 +217,11 @@ async fn is_known_down(state: &AppState, trunk: &str) -> bool {
             let status = monitor.get_status(trunk).await;
             status.is_some_and(|s| s.known_down())
         }
-        None => state.remote_trunk_status.read().await.down.contains(trunk),
+        None => state
+            .remote_trunk_status
+            .read()
+            .await
+            .down
+            .contains_key(trunk),
     }
 }

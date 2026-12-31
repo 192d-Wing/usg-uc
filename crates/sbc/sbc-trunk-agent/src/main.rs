@@ -31,13 +31,16 @@
 //! - `SBC_INSTANCE_NAME` — local SIP domain for From/Call-ID in OPTIONS
 //!   and REGISTER (default `sbc-trunk-agent`)
 //! - `SBC_TRUNK_POLL_SECS` — Postgres config re-poll interval (default 30)
-//! - `SBC_PUBLISH_INTERVAL_SECS` — status push interval (default 10)
+//! - `SBC_PUBLISH_INTERVAL_SECS` — status push interval (default 10,
+//!   at most 600)
 //! - `SBC_TRUNK_BIND_IP` — local IP that REGISTER and UDP OPTIONS leave
 //!   from (optional)
 //! - `SBC_TRUNK_TLS_CA_FILE` — PEM trust anchors of TLS trunks, the file the
 //!   daemon has as `security.trunk_tls_ca_path` (optional; without it TLS
 //!   trunks are not pinged and their health stays unknown). An unreadable
-//!   file stops the agent.
+//!   file stops the agent. Read at start only: restart the agent when the
+//!   file changes. Until then a trunk whose certificate it cannot verify is
+//!   left as it was, not marked down.
 //! - `SBC_TRUNK_TLS_MIN_VERSION` — `1.3` (default) or `1.2`, as the daemon's
 //!   `security.min_tls_version`
 //! - `SBC_SIP_CONTACT_IP` — IP written into REGISTER Contact headers.
@@ -185,6 +188,10 @@ fn trunk_tls_client(
     .map_err(|e| format!("trunk TLS client: {e}"))
 }
 
+/// Longest status push interval. The daemon does not wait longer than three
+/// of these before it stops counting a "down".
+const MAX_PUBLISH_SECS: u64 = 600;
+
 /// Agent configuration, parsed from env at startup.
 #[derive(Debug, Clone)]
 struct Config {
@@ -231,7 +238,7 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10)
-                .max(1),
+                .clamp(1, MAX_PUBLISH_SECS),
         );
         let bind_ip = ip_from_env("SBC_TRUNK_BIND_IP")?;
         let contact_ip = ip_from_env("SBC_SIP_CONTACT_IP")?;
@@ -335,7 +342,7 @@ fn monitored_trunk(
             let client = config.trunk_tls.clone();
             let client = client.filter(|_| !trunk_tls_client_cert(trunk, transport));
             let name = trunk_tls_server_name(trunk, transport).unwrap_or(host);
-            PingTransport::tls(name, client, None)
+            PingTransport::tls(name, client, None).with_own_tls_settings()
         }
     };
     let interval = trunk
@@ -487,6 +494,7 @@ async fn build_snapshot(
         agent_id: config.agent_id.clone(),
         health,
         registrations,
+        publish_interval_secs: u32::try_from(config.publish_interval.as_secs()).unwrap_or(u32::MAX),
     }
 }
 
@@ -813,6 +821,37 @@ mod trunk_ping_tests {
                 PingTransport::Unavailable { .. }
             ));
         }
+    }
+
+    /// The daemon expires reports by it.
+    #[tokio::test]
+    async fn a_snapshot_carries_the_publish_interval() {
+        let (monitor, registrar) = (TrunkMonitor::new("a"), TrunkRegistrar::new("a"));
+        let snapshot = build_snapshot(&config(None), &monitor, &registrar).await;
+        assert_eq!(snapshot.publish_interval_secs, 10);
+    }
+
+    /// NIST 800-53 Rev5: CP-8 — the agent's TLS settings can differ from
+    /// those of the daemon, whose calls may work: not a trunk failure.
+    #[tokio::test]
+    async fn a_trunk_that_refuses_the_agents_tls_settings_is_not_down() {
+        use sbc_trunk_services::ping::{PingFailure, ping};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut hello = [0u8; 4096];
+            let _ = conn.read(&mut hello).await.unwrap();
+            // Fatal alert protocol_version.
+            conn.write_all(&[21, 3, 3, 0, 2, 2, 70]).await.unwrap();
+        });
+        let trunk = json!({"protocol": "tls", "port": port});
+        let config = config(Some(tls_client()));
+        let monitored = monitored_trunk(&config, "t1", "127.0.0.1", &trunk).unwrap();
+        let failed = ping(&monitored, "agent").await;
+        let is_settings = matches!(failed, Err(PingFailure::TlsSettings(_)));
+        assert!(is_settings, "{failed:?}");
     }
 
     #[test]

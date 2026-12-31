@@ -2595,10 +2595,10 @@ own loops are disabled — no CLI or dashboard changes are required.
 | `SBC_INSTANCE_NAME` | `$HOSTNAME` | Agent identity reported in status snapshots. |
 | `SBC_SIP_CONTACT_IP` | *(unset)* | SIP Contact IP for REGISTER. Must be the public IP visible to carriers. If unset, carriers may route inbound calls to the agent pod IP instead of the daemon — set this in almost all deployments. |
 | `SBC_TRUNK_BIND_IP` | *(unset)* | Local IP. The REGISTERs of all trunks leave from one socket on UDP `:5060` of it, for NAT keepalive; UDP OPTIONS pings leave from another port of it. The agent does not share that port: while another process has it (the daemon in the same network namespace, say), registration fails with an error in `sbc-cli trunk registrations` and is tried again. If unset, REGISTER leaves from any free port. |
-| `SBC_TRUNK_TLS_CA_FILE` | *(unset)* | PEM trust anchors for pinging `tls` trunks; use the file the daemon has as `security.trunk_tls_ca_path`. If unset, `tls` trunks are not pinged and their health stays unknown. An unreadable file stops the agent. The Helm chart sets it from `sbcDaemon.trunkTls`. |
+| `SBC_TRUNK_TLS_CA_FILE` | *(unset)* | PEM trust anchors for pinging `tls` trunks; use the file the daemon has as `security.trunk_tls_ca_path`. If unset, `tls` trunks are not pinged and their health stays unknown. An unreadable file stops the agent. The file is read at start only: **restart the agent when it changes.** The Helm chart sets it from `sbcDaemon.trunkTls`. |
 | `SBC_TRUNK_TLS_MIN_VERSION` | `1.3` | `1.3` or `1.2`; use the daemon's `security.min_tls_version`. |
 | `SBC_TRUNK_POLL_SECS` | `30` | How often to poll Postgres for trunk config changes. |
-| `SBC_PUBLISH_INTERVAL_SECS` | `10` | How often to push a status snapshot to the daemon. |
+| `SBC_PUBLISH_INTERVAL_SECS` | `10` | How often to push a status snapshot to the daemon, at most `600`. A trunk reported down is used again after three intervals without a new report; see below. |
 
 The agent applies a change to a saved trunk at its next poll
 (`SBC_TRUNK_POLL_SECS`). Until then it pings and registers the trunk as it was.
@@ -2612,6 +2612,27 @@ with two limits: the agent has no client certificate, so the health of a trunk
 with `tls_client_cert` stays unknown, and it does not check CRLs (POA&M-401),
 so a trunk whose certificate is revoked can show as up while the daemon refuses
 its calls.
+
+**The agent does not judge a trunk by its own TLS settings.** Its trust anchors
+and lowest TLS version can differ from those of the daemon, for example after a
+CA change when only the daemon was restarted. When the agent cannot verify a
+trunk's certificate, or has no TLS version or cipher suite in common with the
+trunk, it leaves the health as it was and logs `OPTIONS ping failed on TLS
+settings`. After three such pings in a row a trunk that was down becomes
+unknown, and calls use it again. Until the settings are corrected the agent does
+not notice an outage behind the TLS handshake. A refused connection, a timeout
+or any other failure of the trunk still marks it down. That includes a trunk
+that only closes the connection when it does not accept the TLS version, so keep
+`SBC_TRUNK_TLS_MIN_VERSION` the same as the daemon's setting.
+
+**A "down" from the agent expires.** The daemon uses a trunk again when the agent
+has not repeated its report for three publish intervals (at least 30 seconds, at
+most 30 minutes; 3 minutes for an agent that does not send its interval). This
+covers an agent that was stopped, has crashed or cannot reach the daemon. The
+check runs every 5 seconds, logs `has not reported it since` and writes a
+`trunk_reachability_changed` audit record with source `agent_silent`. A call to
+a trunk that is still down then waits for the failover to the next trunk. The
+last snapshot stays visible in `sbc-cli trunk list` with its age.
 
 ### Monitoring trunk health from the CLI
 

@@ -27,9 +27,8 @@ fn in_process() -> Fixture {
     let monitor = Arc::new(TrunkMonitor::new("sbc.test"));
     let state = Arc::get_mut(&mut f.state).unwrap();
     state.trunk_registrar = Some(Arc::new(TrunkRegistrar::new("sbc.test")));
-    state.trunk_monitor = Some(Arc::clone(&monitor));
-    let stack = state.sip_stack.clone().unwrap();
-    crate::runtime::spawn_trunk_health_feed(&monitor, stack, f.signal.clone());
+    state.trunk_monitor = Some(monitor);
+    crate::runtime::spawn_trunk_health(&f.state, &f.signal);
     f
 }
 
@@ -160,6 +159,10 @@ async fn a_down_trunk_stays_down_unless_it_was_edited() {
 
 /// One publish of the external agent: trunk `t` with its last ping result.
 async fn publish(f: &Fixture, results: &[(bool, u64)]) {
+    publish_every(f, 10, results).await;
+}
+
+async fn publish_every(f: &Fixture, publish_interval_secs: u32, results: &[(bool, u64)]) {
     let health = results
         .iter()
         .map(|&(reachable, total_pings)| TrunkHealthInfo {
@@ -172,6 +175,7 @@ async fn publish(f: &Fixture, results: &[(bool, u64)]) {
     let request = PublishTrunkStatusRequest {
         agent_id: "agent".to_string(),
         health,
+        publish_interval_secs,
         ..PublishTrunkStatusRequest::default()
     };
     let service = TrunkStatusPublishServiceImpl::new(Arc::clone(&f.state));
@@ -199,6 +203,70 @@ async fn with_an_external_agent_a_down_trunk_stays_down_unless_it_was_edited() {
     assert_eq!(state_of(&f, "t").await, TrunkState::Available);
     publish(&f, &[(false, 1)]).await;
     assert_eq!(state_of(&f, "t").await, TrunkState::Failed);
+}
+
+/// A fixture whose external agent's reports expire.
+fn external() -> Fixture {
+    let f = fixture(true);
+    crate::runtime::spawn_trunk_health(&f.state, &f.signal);
+    f
+}
+
+/// NIST 800-53 Rev5: CP-8 — an agent that is gone, or publishes without the
+/// trunk, does not keep it out of use.
+#[tokio::test(start_paused = true)]
+async fn a_down_report_expires_when_it_is_not_repeated() {
+    let f = external();
+    save(&f, &[trunk("t", 5060)]).await;
+    // Repeated reports keep it down.
+    for pings in 1..=10 {
+        publish(&f, &[(false, pings)]).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(state_of(&f, "t").await, TrunkState::Failed);
+    }
+    // 10 s have passed since the last one; three intervals are 30 s.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(state_of(&f, "t").await, TrunkState::Failed);
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(state_of(&f, "t").await, TrunkState::Available);
+    // The agent is back.
+    publish(&f, &[(false, 11)]).await;
+    assert_eq!(state_of(&f, "t").await, TrunkState::Failed);
+    // It publishes, but no longer this trunk.
+    for _ in 0..5 {
+        publish(&f, &[]).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+    assert_eq!(state_of(&f, "t").await, TrunkState::Available);
+    assert!(f.state.remote_trunk_status.read().await.down.is_empty());
+}
+
+/// NIST 800-53 Rev5: CP-8, SI-17 — a publish that the agent gives up on
+/// while it waits for the router is still applied whole.
+#[tokio::test(start_paused = true)]
+async fn a_publish_that_is_given_up_does_not_leave_a_trunk_down() {
+    let f = external();
+    save(&f, &[trunk("t", 5060)]).await;
+    publish(&f, &[(false, 1)]).await;
+    {
+        let _busy = f.stack().router().unwrap().read().await;
+        let up = publish(&f, &[(true, 2)]);
+        let given_up = tokio::time::timeout(Duration::from_secs(1), up).await;
+        assert!(given_up.is_err());
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(state_of(&f, "t").await, TrunkState::Available);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_agent_has_longer_to_repeat_a_down_report() {
+    let f = external();
+    save(&f, &[trunk("t", 5060)]).await;
+    publish_every(&f, 60, &[(false, 1)]).await;
+    tokio::time::sleep(Duration::from_secs(170)).await;
+    assert_eq!(state_of(&f, "t").await, TrunkState::Failed);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(state_of(&f, "t").await, TrunkState::Available);
 }
 
 /// The agent drops a trunk that is no longer pinged from its publishes, so

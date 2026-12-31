@@ -107,6 +107,9 @@ message PublishTrunkStatusRequest {
     string agent_id = 1;
     repeated TrunkHealthInfo health = 2;
     repeated TrunkRegistrationInfo registrations = 3;
+    // Seconds between two publishes, so that the daemon knows when reports
+    // are overdue. 0 from an agent that does not send it.
+    uint32 publish_interval_secs = 4;
 }
 
 message PublishTrunkStatusResponse {

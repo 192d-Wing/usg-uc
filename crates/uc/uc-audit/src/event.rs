@@ -567,6 +567,9 @@ pub enum ReachabilitySource {
     Options,
     /// Trunk-services agent status publish.
     Agent,
+    /// The agent stopped reporting the trunk, so its last "down" no longer
+    /// counts.
+    AgentSilent,
 }
 
 /// Trunk reachability change event.
@@ -1575,6 +1578,8 @@ mod tests {
         let json = serde_json::to_string(&reach).unwrap();
         assert!(json.contains(r#""type":"trunk_reachability_changed""#));
         assert!(json.contains(r#""source":"options""#));
+        let silent = serde_json::to_string(&ReachabilitySource::AgentSilent).unwrap();
+        assert_eq!(silent, r#""agent_silent""#);
         let back: AuditEvent = serde_json::from_str(&json).unwrap();
         assert!(matches!(back, AuditEvent::TrunkReachabilityChanged(r) if !r.reachable));
     }
