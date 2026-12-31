@@ -6426,7 +6426,6 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "serde",
- "socket2",
  "tokio",
  "tracing",
  "uc-transport",

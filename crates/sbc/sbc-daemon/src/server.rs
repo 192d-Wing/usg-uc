@@ -1785,6 +1785,19 @@ impl Server {
         &self.sip_stack
     }
 
+    /// The registrar of the trunks: REGISTER leaves from the UDP listeners,
+    /// so there is no second socket on their port that would take SIP meant
+    /// for them. Call it after [`Self::start`]; nothing is sent before
+    /// [`Self::run`].
+    ///
+    /// ## NIST 800-53 Rev5: SC-5
+    pub async fn trunk_registrar(&self, name: &str) -> crate::trunk_registrar::TrunkRegistrar {
+        crate::trunk_registrar::TrunkRegistrar::new(name).with_listeners(
+            self.udp_transports.read().await.clone(),
+            Arc::clone(self.sip_stack.register_responses()),
+        )
+    }
+
     /// Starts the server and binds to transport addresses.
     pub async fn start(&mut self) -> Result<(), ServerError> {
         // NIST 800-53 Rev5: CM-6, SC-7 - refuse to start with an internal
@@ -2590,6 +2603,7 @@ impl Server {
             handles.push(handle);
         }
         drop(transports);
+        self.sip_stack.register_responses().set_reading();
 
         // Transaction timer loop: RFC 3261 §17 retransmissions and timeouts
         // plus §13.3.1.4 2xx retransmission. Re-sends go out the first UDP
@@ -5141,6 +5155,8 @@ mod tests {
     // Calls to saved trunks without phone authentication
     // (server/tests/trunk_call_guard.rs).
     mod trunk_call_guard;
+    // Trunk REGISTER on the UDP listener (server/tests/trunk_register.rs).
+    mod trunk_register;
 
     /// Writes a fresh PKCS#8 EC key with mode 0600 into `dir`.
     #[cfg(unix)]

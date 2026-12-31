@@ -957,6 +957,15 @@ require_tls = true              # default false
 - **Signaling only:** `require_tls` does not require SRTP on the B-leg. Configure media security separately. Trunk TLS is limited to CNSA 2.0 suites (POA&M-26 closed).
 - **Clusters:** upgrade every node before enabling the flag. Older nodes ignore it and also send API trunks over UDP.
 
+### Trunk registration socket
+
+A trunk with `register_enabled` registers over UDP (POA&M-275).
+
+- **In the daemon** REGISTER leaves from the UDP SIP listener, so that the registration keeps the NAT mapping of the port that takes the calls open. The listener on the signaling address of the trunk's `zone` is used, else one on all addresses (`[::]`, `0.0.0.0`), else any other that can reach the registrar. If none can, for example an IPv6 registrar with only an IPv4 listener, the registration fails; `sbc-cli trunk registrations` shows the reason.
+- The Via names the listener's address, or the zone's signaling address for a listener on all addresses. The Contact names the zone's `external_ip` if there is one. Both have the listener's port. For a listener on all addresses the system's routing selects the source address of the packet, as for calls.
+- The first REGISTER goes out when the daemon starts to read its listeners, after the saved configuration is loaded. Until then the state is `Initializing`.
+- **In `sbc-trunk-agent`** see `SBC_TRUNK_BIND_IP` under [Trunk Agent](#trunk-agent).
+
 ### Trunk registration digest: MD5 policy (POA&M-255)
 
 Applies to trunks that REGISTER (`register_enabled`), which come only from the trunk store / REST API / TrunkSync JSON. Set it on the trunk object:
@@ -2571,7 +2580,7 @@ own loops are disabled — no CLI or dashboard changes are required.
 | `SBC_AGENT_GRPC_LISTEN` | `0.0.0.0:9096` | gRPC health probe listener. |
 | `SBC_INSTANCE_NAME` | `$HOSTNAME` | Agent identity reported in status snapshots. |
 | `SBC_SIP_CONTACT_IP` | *(unset)* | SIP Contact IP for REGISTER. Must be the public IP visible to carriers. If unset, carriers may route inbound calls to the agent pod IP instead of the daemon — set this in almost all deployments. |
-| `SBC_TRUNK_BIND_IP` | *(unset)* | Local IP. REGISTER leaves from UDP `:5060` on it, for NAT keepalive (requires `CAP_NET_BIND_SERVICE`); UDP OPTIONS pings leave from another port of it. |
+| `SBC_TRUNK_BIND_IP` | *(unset)* | Local IP. The REGISTERs of all trunks leave from one socket on UDP `:5060` of it, for NAT keepalive; UDP OPTIONS pings leave from another port of it. The agent does not share that port: while another process has it (the daemon in the same network namespace, say), registration fails with an error in `sbc-cli trunk registrations` and is tried again. If unset, REGISTER leaves from any free port. |
 | `SBC_TRUNK_TLS_CA_FILE` | *(unset)* | PEM trust anchors for pinging `tls` trunks; use the file the daemon has as `security.trunk_tls_ca_path`. If unset, `tls` trunks are not pinged and their health stays unknown. An unreadable file stops the agent. The Helm chart sets it from `sbcDaemon.trunkTls`. |
 | `SBC_TRUNK_TLS_MIN_VERSION` | `1.3` | `1.3` or `1.2`; use the daemon's `security.min_tls_version`. |
 | `SBC_TRUNK_POLL_SECS` | `30` | How often to poll Postgres for trunk config changes. |

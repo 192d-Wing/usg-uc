@@ -437,8 +437,9 @@ sbcTrunkAgent:
   sipContactIp: ""
   # Send REGISTER from UDP :5060 on this IP so the SIP source port matches
   # what carriers expect for NAT keepalive. UDP OPTIONS pings leave from the
-  # same IP and another port. Requires CAP_NET_BIND_SERVICE (set in the
-  # Dockerfile via setcap).
+  # same IP and another port. The port is not shared: registration fails while
+  # another process on this IP has it. Requires CAP_NET_BIND_SERVICE (set in
+  # the Dockerfile via setcap).
   trunkBindIp: ""
   # How often to poll Postgres for trunk config changes (seconds).
   trunkPollSecs: 30

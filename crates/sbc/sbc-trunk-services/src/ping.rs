@@ -203,7 +203,7 @@ pub async fn ping(trunk: &MonitoredTrunk, domain: &str) -> Result<u64, PingFailu
 }
 
 /// `host` without the brackets of an IPv6 reference.
-fn bare_host(host: &str) -> &str {
+pub(crate) fn bare_host(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host)
