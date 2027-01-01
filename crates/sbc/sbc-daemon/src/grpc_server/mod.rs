@@ -17,6 +17,8 @@
 //! - `DidMappingSyncService` - Same shape, for DID→user mappings.
 //! - `SbcSyncService` - Same shape, for partitions / CSS / route patterns /
 //!   route lists (PR11).
+//! - `TrunkHealthService` - Trunk health and registration status (read-only)
+//! - `TrunkStatusPublishService` - Trunk status reports from sbc-trunk-agent
 //! - `ClusterService` - Cluster management (requires `cluster` feature)
 //! - `Health` - Standard gRPC health checking
 //! - `ServerReflection` - gRPC reflection service (requires `grpc-reflection` feature)
@@ -44,6 +46,8 @@ mod mtls_handshake_tests;
 mod peer_identity;
 mod registration_service;
 mod sbc_sync_service;
+#[cfg(test)]
+mod services_tests;
 mod system_service;
 mod trunk_health_service;
 mod trunk_status_publish_service;
@@ -245,8 +249,8 @@ impl GrpcServer {
             Server::builder().layer(tonic::service::InterceptorLayer::new(gate))
         };
 
-        // Build router with core services (no cluster, no reflection)
-        #[cfg(all(not(feature = "cluster"), not(feature = "grpc-reflection")))]
+        // The services of every build. A service that needs a feature is
+        // added below, so that no build lacks one of these.
         let router = server
             .add_service(ConfigServiceServer::new(config_svc))
             .add_service(SystemServiceServer::new(system_svc))
@@ -263,103 +267,27 @@ impl GrpcServer {
             .add_service(SbcSyncServiceServer::new(sbc_sync_svc))
             .add_optional_service(cdr_svc);
 
-        // Build router with reflection but no cluster
-        #[cfg(all(not(feature = "cluster"), feature = "grpc-reflection"))]
-        let router = {
-            let base = server
-                .add_service(ConfigServiceServer::new(config_svc))
-                .add_service(SystemServiceServer::new(system_svc))
-                .add_service(HealthServer::new(health_svc))
-                .add_service(CallServiceServer::new(call_svc))
-                .add_service(RegistrationServiceServer::new(registration_svc))
-                .add_service(TrunkSyncServiceServer::new(trunk_sync_svc))
-                .add_service(DialPlanSyncServiceServer::new(dial_plan_sync_svc))
-                .add_service(DidMappingSyncServiceServer::new(did_mapping_sync_svc))
-                .add_service(TrunkHealthServiceServer::new(trunk_health_svc))
-                .add_service(SbcSyncServiceServer::new(sbc_sync_svc))
-                .add_optional_service(cdr_svc);
-
-            // Add reflection service if enabled in config
-            if self.config.enable_reflection {
-                let reflection_svc = tonic_reflection::server::Builder::configure()
-                    .register_encoded_file_descriptor_set(sbc_grpc_api::FILE_DESCRIPTOR_SET)
-                    .build_v1()
-                    .map_err(|e| GrpcServerError::ServerError {
-                        reason: format!("Failed to build reflection service: {e}"),
-                    })?;
-                info!("gRPC reflection service enabled");
-                base.add_service(reflection_svc)
-            } else {
-                base
-            }
+        #[cfg(feature = "cluster")]
+        let router = if let Some(cluster) = &self.cluster {
+            let cluster_svc = ClusterServiceImpl::new(Arc::clone(&self.state), Arc::clone(cluster));
+            info!("ClusterService enabled");
+            router.add_service(ClusterServiceServer::new(cluster_svc))
+        } else {
+            router
         };
 
-        // Build router with cluster but no reflection
-        #[cfg(all(feature = "cluster", not(feature = "grpc-reflection")))]
-        let router = {
-            let base = server
-                .add_service(ConfigServiceServer::new(config_svc))
-                .add_service(SystemServiceServer::new(system_svc))
-                .add_service(HealthServer::new(health_svc))
-                .add_service(CallServiceServer::new(call_svc))
-                .add_service(RegistrationServiceServer::new(registration_svc))
-                .add_service(TrunkSyncServiceServer::new(trunk_sync_svc))
-                .add_service(DialPlanSyncServiceServer::new(dial_plan_sync_svc))
-                .add_service(DidMappingSyncServiceServer::new(did_mapping_sync_svc))
-                .add_service(TrunkHealthServiceServer::new(trunk_health_svc))
-                .add_service(SbcSyncServiceServer::new(sbc_sync_svc))
-                .add_optional_service(cdr_svc);
-
-            // Add ClusterService if cluster manager is available
-            if let Some(cluster) = &self.cluster {
-                let cluster_svc =
-                    ClusterServiceImpl::new(Arc::clone(&self.state), Arc::clone(cluster));
-                info!("ClusterService enabled");
-                base.add_service(ClusterServiceServer::new(cluster_svc))
-            } else {
-                base
-            }
-        };
-
-        // Build router with both cluster and reflection
-        #[cfg(all(feature = "cluster", feature = "grpc-reflection"))]
-        let router = {
-            let base = server
-                .add_service(ConfigServiceServer::new(config_svc))
-                .add_service(SystemServiceServer::new(system_svc))
-                .add_service(HealthServer::new(health_svc))
-                .add_service(CallServiceServer::new(call_svc))
-                .add_service(RegistrationServiceServer::new(registration_svc))
-                .add_service(TrunkSyncServiceServer::new(trunk_sync_svc))
-                .add_service(DialPlanSyncServiceServer::new(dial_plan_sync_svc))
-                .add_service(DidMappingSyncServiceServer::new(did_mapping_sync_svc))
-                .add_service(TrunkHealthServiceServer::new(trunk_health_svc))
-                .add_service(SbcSyncServiceServer::new(sbc_sync_svc))
-                .add_optional_service(cdr_svc);
-
-            // Add ClusterService if cluster manager is available
-            let with_cluster = if let Some(cluster) = &self.cluster {
-                let cluster_svc =
-                    ClusterServiceImpl::new(Arc::clone(&self.state), Arc::clone(cluster));
-                info!("ClusterService enabled");
-                base.add_service(ClusterServiceServer::new(cluster_svc))
-            } else {
-                base
-            };
-
-            // Add reflection service if enabled in config
-            if self.config.enable_reflection {
-                let reflection_svc = tonic_reflection::server::Builder::configure()
-                    .register_encoded_file_descriptor_set(sbc_grpc_api::FILE_DESCRIPTOR_SET)
-                    .build_v1()
-                    .map_err(|e| GrpcServerError::ServerError {
-                        reason: format!("Failed to build reflection service: {e}"),
-                    })?;
-                info!("gRPC reflection service enabled");
-                with_cluster.add_service(reflection_svc)
-            } else {
-                with_cluster
-            }
+        #[cfg(feature = "grpc-reflection")]
+        let router = if self.config.enable_reflection {
+            let reflection_svc = tonic_reflection::server::Builder::configure()
+                .register_encoded_file_descriptor_set(sbc_grpc_api::FILE_DESCRIPTOR_SET)
+                .build_v1()
+                .map_err(|e| GrpcServerError::ServerError {
+                    reason: format!("Failed to build reflection service: {e}"),
+                })?;
+            info!("gRPC reflection service enabled");
+            router.add_service(reflection_svc)
+        } else {
+            router
         };
 
         // Run with graceful shutdown

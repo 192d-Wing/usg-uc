@@ -314,6 +314,12 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
   until a restart, also for a deleted trunk. An edit elsewhere in the group no
   longer puts a trunk that is down back into use, with `sbc-trunk-agent` too.
   An edited trunk is used until its first ping has a result.
+- **SBC:** a daemon built with the `cluster` or `grpc-reflection` feature now
+  accepts the trunk status that `sbc-trunk-agent` sends. The container image is
+  built without them and was not affected.
+- **SBC trunk agent:** a trunk whose SIP user name or password is removed is no
+  longer registered, and one without a `host` is no longer pinged or
+  registered. Before, both went on with the old settings until a restart.
 - **SBC:** the OPTIONS health monitor no longer marks working trunks down.
   - Trunks are pinged over their own `protocol` (UDP, TCP or TLS) and on IPv6.
     Before, every ping was UDP over IPv4, so a `tcp`, `tls` or IPv6 trunk with
