@@ -962,12 +962,10 @@ impl Runtime {
         // OPTIONS health → trunk selection: a trunk that stops answering is
         // skipped by routing and failover until it answers again. Subscribe
         // before any monitor starts so no first result is missed.
-        if let (Some(monitor), Some(stack)) =
-            (app_state.trunk_monitor.clone(), app_state.sip_stack.clone())
-        {
-            spawn_trunk_health_feed(&monitor, stack, signal.clone());
+        spawn_trunk_health(&app_state, &signal);
+        if let (Some(monitor), Some(_)) = (&app_state.trunk_monitor, &app_state.sip_stack) {
             start_config_trunk_monitors(
-                &monitor,
+                monitor,
                 &app_state.trunk_services,
                 &config_trunk_groups,
                 zone_registry.as_deref(),
@@ -1431,13 +1429,31 @@ fn start_config_trunk_monitors(
     }
 }
 
+/// Starts what keeps trunk selection in line with trunk health: the feed of
+/// the in-process monitor, or the expiry of what the external agent reported.
+///
+/// ## NIST 800-53 Rev5: CP-8
+pub fn spawn_trunk_health(state: &Arc<AppState>, signal: &ShutdownSignal) {
+    let Some(stack) = state.sip_stack.clone() else {
+        return;
+    };
+    match state.trunk_monitor {
+        Some(ref monitor) => spawn_trunk_health_feed(monitor, stack, signal.clone()),
+        None => crate::trunk_services::spawn_agent_report_expiry(
+            Arc::clone(state),
+            stack,
+            signal.clone(),
+        ),
+    }
+}
+
 /// Applies OPTIONS reachability transitions from the in-process trunk
 /// monitor to the SIP stack's router. One task, owned by the runtime and
 /// stopped on shutdown. On start and on broadcast lag it reconciles from
 /// the full health snapshot.
 ///
 /// ## NIST 800-53 Rev5: SC-5, CP-8 (Telecommunications Services)
-pub fn spawn_trunk_health_feed(
+fn spawn_trunk_health_feed(
     monitor: &Arc<crate::trunk_monitor::TrunkMonitor>,
     stack: Arc<crate::sip_stack::SipStack>,
     signal: ShutdownSignal,

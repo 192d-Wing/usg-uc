@@ -341,6 +341,7 @@ mod trunk_status_proto_tests {
     #[test]
     fn test_publish_request_with_data() {
         let req = PublishTrunkStatusRequest {
+            publish_interval_secs: 10,
             agent_id: "trunk-agent-0".to_string(),
             health: vec![TrunkHealthInfo {
                 trunk_id: "bulkvs-1".to_string(),
@@ -428,6 +429,7 @@ mod trunk_status_proto_tests {
     #[test]
     fn test_publish_request_encode_decode() {
         let original = PublishTrunkStatusRequest {
+            publish_interval_secs: 10,
             agent_id: "pod-abc123".to_string(),
             health: vec![TrunkHealthInfo {
                 trunk_id: "carrier-1".to_string(),
@@ -519,6 +521,7 @@ mod trunk_status_service_smoke {
 
         let resp = client
             .publish_trunk_status(PublishTrunkStatusRequest {
+                publish_interval_secs: 10,
                 agent_id: "trunk-agent-0".to_string(),
                 health: vec![TrunkHealthInfo {
                     trunk_id: "bulkvs-1".to_string(),
@@ -550,6 +553,7 @@ mod trunk_status_service_smoke {
 
         let resp = client
             .publish_trunk_status(PublishTrunkStatusRequest {
+                publish_interval_secs: 10,
                 agent_id: "trunk-agent-0".to_string(),
                 health: vec![],
                 registrations: vec![],
@@ -571,6 +575,7 @@ mod trunk_status_service_smoke {
 
         let resp = client
             .publish_trunk_status(PublishTrunkStatusRequest {
+                publish_interval_secs: 10,
                 agent_id: "rogue-agent".to_string(),
                 health: vec![],
                 registrations: vec![],
@@ -592,6 +597,7 @@ mod trunk_status_service_smoke {
 
         let resp = client
             .publish_trunk_status(PublishTrunkStatusRequest {
+                publish_interval_secs: 10,
                 agent_id: "trunk-agent-0".to_string(),
                 health: vec![
                     TrunkHealthInfo {

@@ -243,6 +243,63 @@ async fn a_tls_ping_never_falls_back_to_cleartext() {
     }
 }
 
+/// A trunk that answers any TLS `ClientHello` with `reply` and closes.
+async fn tls_answer(reply: &'static [u8]) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut hello = [0u8; 4096];
+        let _ = conn.read(&mut hello).await.unwrap();
+        conn.write_all(reply).await.unwrap();
+    });
+    port
+}
+
+/// A fatal TLS alert record with `code`.
+macro_rules! alert {
+    ($code:literal) => {
+        &[21, 3, 3, 0, 2, 2, $code]
+    };
+}
+
+/// NIST 800-53 Rev5: CP-8 — with TLS settings that are not those of the
+/// calls, what they do not accept is no trunk failure; a trunk that is
+/// broken or gone still is one. Nothing gets through unverified.
+#[tokio::test]
+async fn own_tls_settings_do_not_take_a_trunk_down() {
+    let good = pki("trunk.example.test");
+    let other = pki("trunk.example.test");
+    let (port, seen) = tls_trunk("127.0.0.1", &good).await;
+    let mut cases = vec![(port, true)];
+    // protocol_version, handshake_failure, unknown_ca; internal_error, no
+    // TLS at all, and a closed connection.
+    let answers: [(&[u8], bool); 6] = [
+        (alert!(70), true),
+        (alert!(40), true),
+        (alert!(48), true),
+        (alert!(80), false),
+        (b"SIP/2.0 400 Bad Request\r\n\r\n", false),
+        (b"", false),
+    ];
+    for (reply, settings) in answers {
+        cases.push((tls_answer(reply).await, settings));
+    }
+    for (port, settings) in cases {
+        let transport = tls("trunk.example.test", &other.roots).with_own_tls_settings();
+        let failed = ping_once(&trunk("127.0.0.1", port, transport)).await;
+        let is_settings = matches!(failed, Err(PingFailure::TlsSettings(_)));
+        let is_trunk = matches!(failed, Err(PingFailure::Trunk(_)));
+        assert_eq!((is_settings, is_trunk), (settings, !settings), "{failed:?}");
+    }
+    assert_eq!(seen.await.unwrap(), None);
+    // With the settings of the calls, the calls fail too.
+    let port = tls_answer(alert!(70)).await;
+    let transport = tls("trunk.example.test", &good.roots);
+    let failed = ping_once(&trunk("127.0.0.1", port, transport)).await;
+    assert!(matches!(failed, Err(PingFailure::Trunk(_))), "{failed:?}");
+}
+
 #[tokio::test]
 async fn a_failed_tls_handshake_reaches_the_observer() {
     static SEEN: std::sync::Mutex<Vec<IpAddr>> = std::sync::Mutex::new(Vec::new());

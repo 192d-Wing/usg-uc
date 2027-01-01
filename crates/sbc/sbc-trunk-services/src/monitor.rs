@@ -118,15 +118,15 @@ impl TrunkHealthStatus {
     /// Records one ping result. Returns the new reachability when it
     /// differs from what was last reported: on the first result (the
     /// initial `reachable = false` is "unknown", not "down") and on every
-    /// up/down flip. Steady state returns `None`. A ping this host could
-    /// not send says nothing about the trunk and changes nothing.
+    /// up/down flip. Steady state returns `None`. A failure that may be this
+    /// host's says nothing about the trunk and changes nothing.
     fn apply_ping(&mut self, result: &Result<u64, PingFailure>) -> Option<bool> {
         let first = self.total_pings == 0;
         let was = self.reachable;
         match result {
             Ok(response_ms) => self.record_success(*response_ms),
-            Err(PingFailure::Trunk(_)) => self.record_failure(),
-            Err(PingFailure::Local(_)) => return None,
+            Err(failure) if failure.is_unclear() => return None,
+            Err(_) => self.record_failure(),
         }
         (first || was != self.reachable).then_some(self.reachable)
     }
@@ -148,10 +148,10 @@ pub struct TrunkReachability {
 /// only, so this is ample; a lagging consumer resyncs from [`TrunkMonitor::health`].
 const REACHABILITY_CHANNEL_CAPACITY: usize = 256;
 
-/// Pings in a row this host could not send after which a trunk shown to be
-/// down is unknown again, so that it is not skipped for as long as the fault
-/// of this host lasts.
-const MAX_UNSENT_WHILE_DOWN: u32 = 3;
+/// Pings in a row that say nothing about the trunk after which one shown to
+/// be down is unknown again, so that it is not skipped for as long as the
+/// fault of this host lasts.
+const MAX_UNCLEAR_WHILE_DOWN: u32 = 3;
 
 /// Configuration for a trunk to monitor.
 #[derive(Debug, Clone)]
@@ -302,16 +302,16 @@ impl TrunkMonitor {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Skip the immediate first tick
         ticker.tick().await;
-        let mut unsent = 0u32;
+        let mut unclear = 0u32;
         loop {
             ticker.tick().await;
             let result = crate::ping::ping(trunk, domain).await;
             Self::record(trunk, &result, health, events).await;
-            unsent = match result {
-                Err(PingFailure::Local(_)) => unsent.saturating_add(1),
+            unclear = match result {
+                Err(failure) if failure.is_unclear() => unclear.saturating_add(1),
                 _ => 0,
             };
-            if unsent == MAX_UNSENT_WHILE_DOWN {
+            if unclear == MAX_UNCLEAR_WHILE_DOWN {
                 Self::forget_down(&trunk.trunk_id, health, events).await;
             }
         }
@@ -387,6 +387,11 @@ impl TrunkMonitor {
                 %reason,
                 "OPTIONS ping could not be sent; trunk health left as it was"
             ),
+            Err(reason @ PingFailure::TlsSettings(_)) => warn!(
+                trunk_id = %trunk.trunk_id,
+                %reason,
+                "OPTIONS ping failed on TLS settings; trunk health left as it was"
+            ),
         }
     }
 
@@ -460,15 +465,20 @@ mod tests {
         assert_eq!(up_first.apply_ping(&Ok(1)), None);
     }
 
-    /// A ping this host could not send does not take a trunk down.
+    /// A failure that may be this host's does not take a trunk down.
     #[test]
-    fn test_local_ping_failure_changes_nothing() {
-        let local = Err(PingFailure::Local("bind failed".to_string()));
+    fn test_unclear_ping_failure_changes_nothing() {
+        for failure in [PingFailure::Local, PingFailure::TlsSettings] {
+            unclear_failure_changes_nothing(&Err(failure("reason".to_string())));
+        }
+    }
+
+    fn unclear_failure_changes_nothing(unclear: &Result<u64, PingFailure>) {
         let mut status = TrunkHealthStatus::new("t");
-        assert_eq!(status.apply_ping(&local), None);
+        assert_eq!(status.apply_ping(unclear), None);
         assert!(!status.known_down());
         assert_eq!(status.apply_ping(&Ok(5)), Some(true));
-        assert_eq!(status.apply_ping(&local), None);
+        assert_eq!(status.apply_ping(unclear), None);
         assert!(status.reachable);
         assert_eq!(status.total_pings, 1);
         let down = Err(PingFailure::Trunk("timeout".to_string()));

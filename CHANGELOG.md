@@ -314,6 +314,18 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
   until a restart, also for a deleted trunk. An edit elsewhere in the group no
   longer puts a trunk that is down back into use, with `sbc-trunk-agent` too.
   An edited trunk is used until its first ping has a result.
+- **SBC trunk agent:** a TLS trunk is no longer marked down because the agent
+  does not accept its certificate or TLS version. The agent's settings can
+  differ from those of the daemon, which places the calls. A trunk that closes
+  the connection without a TLS alert is still marked down. Restart the agent
+  when `SBC_TRUNK_TLS_CA_FILE` changes: it is read at start only.
+- **SBC:** a trunk that `sbc-trunk-agent` reported down is used again when the
+  agent has not repeated the report for three publish intervals (30 seconds by
+  default). Before, it stayed out of use for as long as the agent was gone. The
+  audit record `trunk_reachability_changed` has a new `source` value,
+  `agent_silent`, and `PublishTrunkStatusRequest` a new field,
+  `publish_interval_secs`. With an older agent the daemon waits 3 minutes.
+  `SBC_PUBLISH_INTERVAL_SECS` is limited to 600.
 - **SBC:** a daemon built with the `cluster` or `grpc-reflection` feature now
   accepts the trunk status that `sbc-trunk-agent` sends. The container image is
   built without them and was not affected.

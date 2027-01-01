@@ -80,6 +80,9 @@ pub struct TlsPing {
     /// Client configuration of the trunk's calls.
     client: Arc<rustls::ClientConfig>,
     on_error: Option<TlsErrorObserver>,
+    /// `client` is not the one of the trunk's calls, so what it does not
+    /// accept says nothing about them.
+    own_settings: bool,
 }
 
 impl std::fmt::Debug for TlsPing {
@@ -112,7 +115,22 @@ impl PingTransport {
             server_name: bare_host(server_name).to_string(),
             client,
             on_error,
+            own_settings: false,
         })
+    }
+
+    /// For a process that does not place the trunk's calls and has TLS
+    /// settings of its own: trust anchors that are out of date here, or
+    /// another lowest TLS version, must not take a working trunk down.
+    /// Verification stays as strict; only the conclusion changes.
+    ///
+    /// ## NIST 800-53 Rev5: CP-8, SC-23
+    #[must_use]
+    pub const fn with_own_tls_settings(mut self) -> Self {
+        if let Self::Tls(tls) = &mut self {
+            tls.own_settings = true;
+        }
+        self
     }
 
     /// Via transport token (RFC 3261 §20.42).
@@ -140,9 +158,18 @@ pub enum PingFailure {
     Trunk(String),
     /// This host could not send the ping, so it says nothing about the trunk.
     Local(String),
+    /// The trunk answered, but its TLS handshake failed on settings that its
+    /// calls may not share ([`PingTransport::with_own_tls_settings`]).
+    TlsSettings(String),
 }
 
 impl PingFailure {
+    /// Whether the fault may be this host's, so that the failure says
+    /// nothing about the trunk.
+    pub(crate) const fn is_unclear(&self) -> bool {
+        matches!(self, Self::Local(_) | Self::TlsSettings(_))
+    }
+
     /// A failed send or connect: this host's fault or the trunk's.
     ///
     /// ## NIST 800-53 Rev5: CP-8, SC-5
@@ -161,6 +188,10 @@ impl std::fmt::Display for PingFailure {
         match self {
             Self::Trunk(reason) => f.write_str(reason),
             Self::Local(reason) => write!(f, "ping not sent: {reason}"),
+            Self::TlsSettings(reason) => write!(
+                f,
+                "{reason} (are the trust anchors and the lowest TLS version here those of the daemon?)"
+            ),
         }
     }
 }
@@ -179,7 +210,8 @@ struct Ping {
 /// # Errors
 ///
 /// [`PingFailure::Trunk`] when the trunk cannot be reached or gives no 2xx,
-/// [`PingFailure::Local`] when this host could not send the ping.
+/// [`PingFailure::Local`] when this host could not send the ping,
+/// [`PingFailure::TlsSettings`] when the TLS settings here may be at fault.
 ///
 /// ## NIST 800-53 Rev5: SC-5, SC-8
 pub async fn ping(trunk: &MonitoredTrunk, domain: &str) -> Result<u64, PingFailure> {
@@ -195,7 +227,7 @@ pub async fn ping(trunk: &MonitoredTrunk, domain: &str) -> Result<u64, PingFailu
         PingTransport::Tls(tls) => {
             let client = Arc::clone(&tls.client);
             let connect = TlsTransport::connect(target.into(), &tls.server_name, client);
-            let conn = connect_within(connect, target, tls.on_error).await?;
+            let conn = connect_within(connect, target, Some(tls)).await?;
             ping_stream(&conn, trunk, domain).await
         }
         PingTransport::Unavailable { reason } => Err(PingFailure::Local((*reason).to_string())),
@@ -229,19 +261,25 @@ async fn resolve(host: &str, port: u16) -> Result<SocketAddr, PingFailure> {
 async fn connect_within<T>(
     connect: impl Future<Output = Result<T, TransportError>>,
     target: SocketAddr,
-    on_error: Option<TlsErrorObserver>,
+    tls: Option<&TlsPing>,
 ) -> Result<T, PingFailure> {
     let connected = timeout(CONNECT_TIMEOUT, connect)
         .await
         .map_err(|_| PingFailure::Trunk(format!("Timeout connecting to {target}")))?;
     connected.map_err(|e| {
-        if let Some(observe) = on_error {
+        if let Some(observe) = tls.and_then(|tls| tls.on_error) {
             observe(&e, target.ip());
         }
         match e {
             TransportError::ConnectFailed {
                 local_fault: true, ..
             } => PingFailure::Local(e.to_string()),
+            TransportError::TlsNotAccepted { .. }
+            | TransportError::TlsPeerCertificateRejected { .. }
+                if tls.is_some_and(|tls| tls.own_settings) =>
+            {
+                PingFailure::TlsSettings(e.to_string())
+            }
             _ => PingFailure::Trunk(e.to_string()),
         }
     })

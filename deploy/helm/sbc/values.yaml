@@ -443,7 +443,8 @@ sbcTrunkAgent:
   trunkBindIp: ""
   # How often to poll Postgres for trunk config changes (seconds).
   trunkPollSecs: 30
-  # How often to push status snapshots to the daemon (seconds).
+  # How often to push status snapshots to the daemon (seconds). A trunk
+  # reported down is used again after three intervals without a new report.
   publishIntervalSecs: 10
 
 # sbc-config-sync — per-site config sync agent. Pulls this site's shard
@@ -603,6 +604,8 @@ sbcDaemon:
   # mounted in the trunk agent, for its OPTIONS pings of TLS trunks. Kept apart
   # from the client-issuing CA used for mTLS.
   trunkTls:
+    # Read at startup only: after a change, roll the daemon and, when it is
+    # enabled, the trunk agent.
     caConfigMap: ""
     caSecretName: ""
     caKey: "ca.crt"

@@ -108,6 +108,16 @@ pub enum TransportError {
         reason: String,
     },
 
+    /// The TLS handshake failed because the two sides did not accept each
+    /// other: the certificate was not verified, or there was no common
+    /// version, cipher suite or group. The peer answered; another client
+    /// with other trust anchors or versions may succeed.
+    #[error("TLS handshake failed: {reason}")]
+    TlsNotAccepted {
+        /// rustls error text.
+        reason: String,
+    },
+
     /// The TLS handshake failed because the peer certificate did not pass
     /// the revocation check (only possible when CRLs are configured).
     ///
