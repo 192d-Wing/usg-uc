@@ -7,7 +7,8 @@
 //!    yields the `x5u` to resolve.
 //! 2. [`Verifier::verify`] checks the signature with the resolved key, the
 //!    `iat` freshness window, `orig`/`dest` binding to the SIP request, and
-//!    the certificate's TNAuthList scope.
+//!    the certificate's TNAuthList scope. `orig` is compared with the one
+//!    asserted caller identity, and a pass names the number it covers.
 //!
 //! ## NIST 800-53 Rev5: IA-9, SC-8, SC-23 (Session Authenticity), SI-10
 
@@ -245,6 +246,10 @@ pub struct VerificationResult {
     pub attest: Option<Attestation>,
     /// Failure reason (only when failed).
     pub reason: Option<FailureReason>,
+    /// The number the PASSporT covers (only when passed). `verstat` and
+    /// `attest` hold for this number and for no other identity in the
+    /// request.
+    pub orig: Option<TelephoneNumber>,
 }
 
 impl VerificationResult {
@@ -255,6 +260,7 @@ impl VerificationResult {
             verstat: Verstat::Failed,
             attest: None,
             reason: Some(reason),
+            orig: None,
         }
     }
 
@@ -265,6 +271,7 @@ impl VerificationResult {
             verstat: Verstat::NoValidation,
             attest: None,
             reason: None,
+            orig: None,
         }
     }
 }
@@ -289,8 +296,11 @@ impl PreparedIdentity {
 /// SIP request identities to bind `orig`/`dest` to (already canonicalised).
 #[derive(Debug, Clone, Default)]
 pub struct CallContext {
-    /// From and P-Asserted-Identity TNs (any may match `orig`).
-    pub orig: Vec<TelephoneNumber>,
+    /// The asserted caller identity, the only one `orig` is compared with:
+    /// the first P-Asserted-Identity that is a telephone number, or the From
+    /// when there is none (ATIS-1000074 §5.3.1). `None`, no identity is a
+    /// telephone number, matches no PASSporT.
+    pub orig: Option<TelephoneNumber>,
     /// Request-URI and To TNs (any may match a `dest`).
     pub dest: Vec<TelephoneNumber>,
 }
@@ -400,8 +410,11 @@ impl Verifier {
         if now.saturating_sub(iat) > self.max_age_secs {
             return VerificationResult::failed(FailureReason::ExpiredIat);
         }
-        // RFC 8224 §6.2 step 4: orig/dest must match the request.
-        if !ctx.orig.contains(&p.claims.orig) {
+        // RFC 8224 §6.2 steps 2 and 5, §8.1: orig/dest must match the
+        // request. `orig` must be the asserted identity (ATIS-1000074
+        // §5.3.1).
+        // NIST 800-53 Rev5: IA-9, SC-23 (Session Authenticity)
+        if ctx.orig.as_ref() != Some(&p.claims.orig) {
             return VerificationResult::failed(FailureReason::OrigMismatch);
         }
         if !p.claims.dest.iter().any(|d| ctx.dest.contains(d)) {
@@ -414,6 +427,7 @@ impl Verifier {
             verstat: Verstat::Passed,
             attest: Some(p.claims.attest),
             reason: None,
+            orig: Some(p.claims.orig.clone()),
         }
     }
 }
@@ -454,7 +468,7 @@ mod tests {
 
     fn ctx() -> CallContext {
         CallContext {
-            orig: vec![canonicalize_tn("+12025550100").unwrap()],
+            orig: canonicalize_tn("+12025550100"),
             dest: vec![canonicalize_tn("+12025550101").unwrap()],
         }
     }
@@ -475,12 +489,72 @@ mod tests {
         let r = run(&header_for(&claims()), &ctx(), &key(), NOW);
         assert_eq!(r.verstat, Verstat::Passed);
         assert_eq!(r.attest, Some(Attestation::Full));
+        assert_eq!(r.orig, canonicalize_tn("+12025550100"));
+    }
+
+    /// ATIS-1000074 §5.3.1, RFC 8224 §6.2 steps 2 and 5: a PASSporT passes
+    /// only for the asserted identity, whatever its spelling, and names that number.
+    #[test]
+    fn only_the_asserted_identity_is_compared() {
+        let h = header_for(&claims());
+        for (asserted, covered) in [
+            ("tel:+12025550100", true),
+            ("sip:+1-202-555-0100@example.invalid;user=phone", true),
+            ("tel:+12025550199", false),
+            ("tel:+2025550100", false),
+            ("sip:alice@example.invalid", false),
+        ] {
+            let c = CallContext {
+                orig: canonicalize_tn(asserted),
+                ..ctx()
+            };
+            let r = run(&h, &c, &key(), NOW);
+            let want = if covered {
+                VerificationResult {
+                    verstat: Verstat::Passed,
+                    attest: Some(Attestation::Full),
+                    reason: None,
+                    orig: c.orig,
+                }
+            } else {
+                VerificationResult::failed(FailureReason::OrigMismatch)
+            };
+            assert_eq!(r, want, "{asserted}");
+        }
+    }
+
+    #[test]
+    fn covered_number_is_absent_unless_passed() {
+        assert_eq!(VerificationResult::no_validation().orig, None);
+        assert_eq!(
+            VerificationResult::failed(FailureReason::Missing).orig,
+            None
+        );
+        // The asserted identity matches, a later check fails.
+        let h = header_for(&claims());
+        let c = CallContext {
+            dest: Vec::new(),
+            ..ctx()
+        };
+        let r = run(&h, &c, &key(), NOW);
+        assert_eq!(r, VerificationResult::failed(FailureReason::DestMismatch));
+        assert_eq!(r.orig, None);
+        let mut k = key();
+        k.tn_auth.entries = vec![TnAuthEntry::One("12025559999".into())];
+        let r = run(&h, &ctx(), &k, NOW);
+        assert_eq!(r, VerificationResult::failed(FailureReason::TnNotInScope));
+        assert_eq!(r.orig, None);
     }
 
     #[test]
     fn every_failure_reason() {
         let h = header_for(&claims());
-        let f = |r: VerificationResult| r.reason;
+        // No failure names a covered number or an attestation.
+        let f = |r: VerificationResult| {
+            assert_eq!((r.verstat, r.attest), (Verstat::Failed, None));
+            assert_eq!(r.orig, None);
+            r.reason
+        };
         assert_eq!(
             f(run(&h, &ctx(), &key(), NOW + 61)),
             Some(FailureReason::ExpiredIat)
@@ -490,7 +564,7 @@ mod tests {
             Some(FailureReason::FutureIat)
         );
         let mut c = ctx();
-        c.orig = vec![canonicalize_tn("12025559999").unwrap()];
+        c.orig = canonicalize_tn("12025559999");
         assert_eq!(
             f(run(&h, &c, &key(), NOW)),
             Some(FailureReason::OrigMismatch)
@@ -563,7 +637,7 @@ mod tests {
     #[test]
     fn div_is_ignored() {
         let r = run("x.y.z;info=<https://a/b>;ppt=\"div\"", &ctx(), &key(), NOW);
-        assert_eq!(r.verstat, Verstat::NoValidation);
+        assert_eq!(r, VerificationResult::no_validation());
         let v = Verifier::default();
         let good = header_for(&claims());
         let p = v

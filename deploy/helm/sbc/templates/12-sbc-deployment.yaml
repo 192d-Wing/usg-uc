@@ -215,7 +215,7 @@ spec:
             - name: SBC_AUTH_MODE
               value: "bearer"
             - name: SBC_OIDC_ISSUER
-              value: {{ .Values.sbcDaemon.oidc.issuer | default .Values.sbcClientConfig.oidc.issuer | quote }}
+              value: {{ include "sbc.oidcIssuer" (dict "key" (ternary "sbcDaemon.oidc.issuer" "sbcClientConfig.oidc.issuer" (not (empty .Values.sbcDaemon.oidc.issuer))) "value" (.Values.sbcDaemon.oidc.issuer | default .Values.sbcClientConfig.oidc.issuer)) | quote }}
             - name: SBC_OIDC_AUDIENCE
               value: {{ .Values.sbcDaemon.oidc.audience | quote }}
             {{- if .Values.sbcDaemon.oidc.realm }}

@@ -88,8 +88,10 @@ pub fn parse_peer_dtls(sdp: &str) -> Option<PeerDtls> {
     })
 }
 
-/// `a=<name>:` at the start of a line, after the trim `proto-sdp` applies
-/// and ASCII case-insensitively, as the media security policy reads it.
+/// `a=<name>:` at the start of a line, trimmed, ASCII case-insensitively.
+/// The name needs its `:` here. The media security policy also ends a name
+/// at a blank, but such a line has no value there: it never counts as an
+/// accepted fingerprint or as a role.
 fn is_attribute(line: &str, name: &str) -> bool {
     let line = line.trim();
     let Some(rest) = line
@@ -106,8 +108,9 @@ fn is_attribute(line: &str, name: &str) -> bool {
 /// Rewrites the `a=fingerprint`/`a=setup` lines in `sdp` to advertise the
 /// SBC's own `fingerprint` and the given `setup` role: in each section (and
 /// at session level) the first `a=fingerprint` line becomes the SBC's and
-/// any further one is dropped, so no peer fingerprint crosses. Names are
-/// matched as [`parse_peer_dtls`] reads them. Only touches SDP that carries
+/// any further one is dropped, so no fingerprint the policy accepted
+/// crosses. A line without the `:` after the name is left alone
+/// ([`is_attribute`]). Only touches SDP that carries
 /// `a=fingerprint` (DTLS-SRTP); plain SDP is returned as-is so this is safe
 /// to call unconditionally on terminated calls.
 ///
@@ -194,18 +197,23 @@ mod tests {
 
     /// The anchored (first active) stream's fingerprint, matched as the
     /// policy matches it: a declined section's line and an unaccepted hash
-    /// are never taken, upper-case names and spaces are read.
+    /// are never taken, upper-case names and a blank before the value are
+    /// read.
     #[test]
     fn parses_the_anchored_streams_accepted_fingerprint() {
         let sha256 = format!("sha-256 {}", ["AB"; 32].join(":"));
         let sdp = format!(
             "v=0\r\nm=audio 0 UDP/TLS/RTP/SAVP 8\r\na=fingerprint:{sha256}\r\n\
              m=audio 5004 UDP/TLS/RTP/SAVP 8\r\nA=Fingerprint: {sha256}\r\n\
-             a=FINGERPRINT : {FP}\r\na=Setup:active\r\n"
+             a=FINGERPRINT: {FP}\r\na=Setup:active\r\n"
         );
         let peer = parse_peer_dtls(&sdp).unwrap();
         assert_eq!(peer.fingerprint, FP);
         assert_eq!(peer.setup, Some(SetupRole::Active));
+        // RFC 8866 §9: nothing stands between the name and its `:`. A blank
+        // there ends the name, and the line carries no value.
+        let blank = sdp.replace("FINGERPRINT:", "FINGERPRINT :");
+        assert!(parse_peer_dtls(&blank).is_none());
         // Only an unaccepted hash, or a short value: no peer DTLS.
         let only_256 =
             format!("v=0\r\nm=audio 5004 UDP/TLS/RTP/SAVP 8\r\na=fingerprint:{sha256}\r\n");

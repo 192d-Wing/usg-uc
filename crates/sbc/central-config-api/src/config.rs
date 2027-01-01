@@ -35,7 +35,9 @@ pub struct Config {
     /// Max connections per database pool. Defaults to 10.
     pub db_max_connections: u32,
     /// OIDC issuer the site service-account tokens are minted by (must
-    /// round-trip exactly with the `IdP` discovery doc).
+    /// round-trip exactly with the `IdP` discovery doc). Must be an
+    /// `https://` URL ([`proto_jwt::check_issuer`]); anything else stops
+    /// startup.
     pub oidc_issuer: String,
     /// Accepted token audience for this API (e.g. `usg-uc-config-sync`).
     pub oidc_audience: String,
@@ -100,6 +102,11 @@ impl Config {
         };
         let oidc_issuer =
             lookup("CENTRAL_OIDC_ISSUER").ok_or(ConfigError::Missing("CENTRAL_OIDC_ISSUER"))?;
+        // NIST 800-53 Rev5: SC-8, CM-6
+        proto_jwt::check_issuer(&oidc_issuer).map_err(|e| ConfigError::Invalid {
+            var: "CENTRAL_OIDC_ISSUER",
+            reason: e.to_string(),
+        })?;
         let oidc_audience =
             lookup("CENTRAL_OIDC_AUDIENCE").ok_or(ConfigError::Missing("CENTRAL_OIDC_AUDIENCE"))?;
         let oidc_extra_ca_cert_file =
@@ -262,6 +269,36 @@ mod tests {
             })
         ));
         Ok(())
+    }
+
+    #[test]
+    fn oidc_issuer_must_be_https() {
+        for iss in [
+            "http://idp.example/realms/voice",
+            "http://[2001:db8::10]:8080/realms/voice",
+            "https://qa-user:qa-word@idp.example",
+            "idp.example",
+            "",
+        ] {
+            let err = Config::from_lookup(lookup_with(&[("CENTRAL_OIDC_ISSUER", iss)])).err();
+            assert!(
+                matches!(
+                    err,
+                    Some(ConfigError::Invalid {
+                        var: "CENTRAL_OIDC_ISSUER",
+                        ..
+                    })
+                ),
+                "{iss}: {err:?}"
+            );
+            let text = err.map_or_else(String::new, |e| e.to_string());
+            assert!(!text.contains("qa-"), "{text}");
+        }
+        let cfg = Config::from_lookup(lookup_with(&[])).ok();
+        assert_eq!(
+            cfg.map(|c| c.oidc_issuer).as_deref(),
+            Some("https://idp/realms/x")
+        );
     }
 
     #[test]

@@ -4,7 +4,9 @@
 //! registrar can reuse the exact same battle-tested logic:
 //!
 //! - [`JwksCache`] — fetches and caches an issuer's `JWKS` (rate-limited
-//!   refresh on unknown `kid`, stale-serve on `IdP` outage).
+//!   refresh on unknown `kid`, stale-serve on `IdP` outage). The issuer and
+//!   its `jwks_uri` must be `https`: [`check_issuer`] is part of
+//!   construction and has no override.
 //! - [`Validator`] — validates a token's signature (ES384 over an EC P-384
 //!   JWK only, per CNSA 2.0), `iss`, `aud`, `exp`, `nbf` when present, and
 //!   required scope, returning the voice [`Claims`]. Construction fails
@@ -21,9 +23,11 @@
 // Linked only to turn on aws-lc-rs `fips` (see Cargo.toml).
 use aws_lc_rs as _;
 
+pub mod issuer;
 pub mod jwks;
 pub mod validator;
 
+pub use issuer::{IssuerError, check_issuer};
 pub use jwks::{JwksCache, JwksError};
 pub use validator::{
     ALLOWED_ALGS, Claims, ConfigError, MAX_LEEWAY_SECS, ValidateError, Validator, ValidatorConfig,

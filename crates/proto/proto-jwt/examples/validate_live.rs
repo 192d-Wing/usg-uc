@@ -37,11 +37,12 @@ async fn main() {
     let http = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .use_preconfigured_tls(tls)
         .build()
         .expect("build http client");
 
-    let jwks = Arc::new(JwksCache::new(http, issuer.clone()));
+    let jwks = Arc::new(JwksCache::new(http, issuer.clone()).expect("JWT_ISSUER"));
     let validator = Validator::new(
         jwks,
         ValidatorConfig::new(issuer.clone(), vec![audience.clone()]),

@@ -359,11 +359,62 @@ fn monitored_trunk(
     })
 }
 
-/// Starts (or replaces) the OPTIONS monitor and registration loop for one
-/// trunk, mirroring the daemon's `start_trunk_services` field handling.
+/// The registration that `trunk` asks for. `None` when registration is
+/// switched off, or when the user name or the password is missing.
+#[allow(clippy::cast_possible_truncation)]
+fn trunk_registration(
+    config: &Config,
+    trunk_id: &str,
+    host: &str,
+    trunk: &serde_json::Value,
+) -> Option<TrunkRegConfig> {
+    let text = |key: &str| trunk.get(key).and_then(serde_json::Value::as_str);
+    let enabled = trunk
+        .get("register_enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    let username = text("sip_username").unwrap_or_default();
+    let password = text("sip_password").unwrap_or_default();
+    if username.is_empty() || password.is_empty() {
+        warn!(trunk_id, "register_enabled but credentials missing");
+        return None;
+    }
+    let port = trunk
+        .get("port")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(5060) as u16;
+    let expires = trunk
+        .get("register_expires")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(25) as u32;
+    // NIST 800-53 Rev5: CM-6, SI-10 — POA&M-255 MD5 policy; a non-bool
+    // stored value refuses MD5 (fail closed).
+    let (allow_md5_digest, md5_err) = sbc_config_store::trunk_allow_md5_digest_or_refuse(trunk);
+    if let Some(e) = md5_err {
+        warn!(trunk_id = %trunk_id, error = %e, "Invalid allow_md5_digest; refusing MD5");
+    }
+    Some(TrunkRegConfig {
+        trunk_id: trunk_id.to_string(),
+        host: host.to_string(),
+        port,
+        username: username.to_string(),
+        password: password.to_string(),
+        domain: text("sip_domain").unwrap_or(host).to_string(),
+        expires,
+        bind_ip: config.bind_ip,
+        external_ip: config.contact_ip,
+        allow_md5_digest,
+    })
+}
+
+/// Starts or replaces the OPTIONS monitor and the registration loop of one
+/// trunk, and stops the one that its configuration no longer asks for or
+/// cannot run. Mirrors the daemon's `start_trunk_services` field handling.
 /// Unlike the daemon there is no zone registry here: bind and Contact IPs
 /// come from the agent's env (`SBC_TRUNK_BIND_IP`, `SBC_SIP_CONTACT_IP`).
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 async fn start_trunk_services(
     config: &Config,
     monitor: &TrunkMonitor,
@@ -375,11 +426,13 @@ async fn start_trunk_services(
         .get("host")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let port = trunk
-        .get("port")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(5060) as u16;
-    if trunk_id.is_empty() || host.is_empty() {
+    if trunk_id.is_empty() {
+        return;
+    }
+    if host.is_empty() {
+        warn!(trunk_id, "Trunk has no host; stopping its services");
+        monitor.stop_trunk(trunk_id).await;
+        registrar.stop_trunk(trunk_id).await;
         return;
     }
 
@@ -399,51 +452,11 @@ async fn start_trunk_services(
         monitor.stop_trunk(trunk_id).await;
     }
 
-    let register_enabled = trunk
-        .get("register_enabled")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if register_enabled {
-        let username = trunk
-            .get("sip_username")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let password = trunk
-            .get("sip_password")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if username.is_empty() || password.is_empty() {
-            warn!(trunk_id, "register_enabled but credentials missing");
-            return;
-        }
-        let domain = trunk
-            .get("sip_domain")
-            .and_then(|v| v.as_str())
-            .unwrap_or(host);
-        let expires = trunk
-            .get("register_expires")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(25) as u32;
-        // NIST 800-53 Rev5: CM-6, SI-10 — POA&M-255 MD5 policy; a non-bool
-        // stored value refuses MD5 (fail closed).
-        let (allow_md5_digest, md5_err) = sbc_config_store::trunk_allow_md5_digest_or_refuse(trunk);
-        if let Some(e) = md5_err {
-            warn!(trunk_id = %trunk_id, error = %e, "Invalid allow_md5_digest; refusing MD5");
-        }
-        registrar.register_trunk(TrunkRegConfig {
-            trunk_id: trunk_id.to_string(),
-            host: host.to_string(),
-            port,
-            username: username.to_string(),
-            password: password.to_string(),
-            domain: domain.to_string(),
-            expires,
-            bind_ip: config.bind_ip,
-            external_ip: config.contact_ip,
-            allow_md5_digest,
-        });
+    if let Some(registration) = trunk_registration(config, trunk_id, host, trunk) {
+        registrar.register_trunk(registration);
         info!(trunk_id, host, "Started carrier registration");
     } else {
+        // An earlier loop would go on with the credentials it started with.
         registrar.stop_trunk(trunk_id).await;
     }
 }
@@ -771,7 +784,7 @@ mod trunk_ping_tests {
     use super::*;
     use serde_json::json;
 
-    fn config(trunk_tls: Option<Arc<rustls::ClientConfig>>) -> Config {
+    pub fn config(trunk_tls: Option<Arc<rustls::ClientConfig>>) -> Config {
         Config {
             postgres_url: String::new(),
             daemon_grpc_url: String::new(),
@@ -867,5 +880,81 @@ mod trunk_ping_tests {
         assert!(trunk_tls_client(Some(""), Some("")).unwrap().is_none());
         assert!(trunk_tls_client(Some("/nonexistent/ca.pem"), None).is_err());
         assert!(trunk_tls_client(None, Some("1.1")).is_err());
+    }
+}
+
+/// What an edit of a trunk leaves running.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod reconcile_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// A trunk with pings and a registration that nobody answers.
+    fn trunk() -> Value {
+        json!({
+            "id": "t1",
+            "host": "127.0.0.1",
+            "port": 9,
+            "options_ping_enabled": true,
+            "register_enabled": true,
+            "sip_username": "user",
+            "sip_password": "test-only",
+        })
+    }
+
+    /// Whether the trunk is pinged and registered once `edit` has replaced a
+    /// running [`trunk`].
+    async fn services_after(edit: Value) -> (bool, bool) {
+        let config = trunk_ping_tests::config(None);
+        let monitor = TrunkMonitor::new("agent");
+        let registrar = TrunkRegistrar::new("agent");
+        let mut last_seen = HashMap::new();
+        let running = async || {
+            let pinged = !monitor.get_all_status().await.is_empty();
+            (pinged, registrar.get_status("t1").await.is_some())
+        };
+
+        let groups = [json!({ "trunks": [trunk()] })];
+        reconcile_trunks(&config, &monitor, &registrar, &mut last_seen, &groups).await;
+        let started = async {
+            while running().await != (true, true) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap();
+
+        let groups = [json!({ "trunks": [edit] })];
+        reconcile_trunks(&config, &monitor, &registrar, &mut last_seen, &groups).await;
+        // A replaced loop reports its status once it runs.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        running().await
+    }
+
+    #[tokio::test]
+    async fn a_trunk_without_credentials_is_no_longer_registered() {
+        for key in ["sip_username", "sip_password"] {
+            for value in [json!(""), Value::Null] {
+                let mut edit = trunk();
+                edit[key] = value;
+                assert_eq!(services_after(edit.clone()).await, (true, false), "{key}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trunk_without_a_host_is_neither_pinged_nor_registered() {
+        let mut edit = trunk();
+        edit["host"] = json!("");
+        assert_eq!(services_after(edit).await, (false, false));
+    }
+
+    #[tokio::test]
+    async fn a_trunk_with_new_credentials_stays_registered() {
+        let mut edit = trunk();
+        edit["sip_password"] = json!("test-only-2");
+        assert_eq!(services_after(edit).await, (true, true));
     }
 }

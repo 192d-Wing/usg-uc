@@ -189,6 +189,16 @@ impl Binding {
         Ok(())
     }
 
+    /// Gives this binding the lifetime and the state of `other`: both expire
+    /// at the same instant, or already have. For a copy of a stored binding. Unlike [`Self::set_expires`]
+    /// this is no request for a new lifetime, so [`MIN_EXPIRES`] does not
+    /// apply: less than that may be left.
+    pub fn set_lifetime_from(&mut self, other: &Self) {
+        self.expires = other.expires;
+        self.updated_at = other.updated_at;
+        self.state = other.state;
+    }
+
     /// Sets the Q-value.
     pub fn set_q_value(&mut self, q: f32) {
         self.q_value = q.clamp(0.0, 1.0);
@@ -251,13 +261,34 @@ impl Binding {
 
     /// Checks if the binding has expired.
     pub fn is_expired(&self) -> bool {
-        if self.state == BindingState::Removed {
-            return true;
+        self.is_expired_at(Instant::now())
+    }
+
+    /// Checks if the binding has expired at `now`.
+    pub(crate) fn is_expired_at(&self, now: Instant) -> bool {
+        self.expires_at() <= now
+    }
+
+    /// Returns when the binding expires, or expired.
+    ///
+    /// A binding that was removed or marked as expired has no lifetime left
+    /// after its last update.
+    pub fn expires_at(&self) -> Instant {
+        if matches!(self.state, BindingState::Removed | BindingState::Expired) {
+            return self.updated_at;
         }
-        if self.expires == 0 {
-            return true;
-        }
-        self.time_until_expiry() == Duration::ZERO
+        // `expires` is at most MAX_EXPIRES, so this does not overflow. If the
+        // clock could not represent the sum, the binding counts as expired.
+        self.updated_at
+            .checked_add(Duration::from_secs(u64::from(self.expires)))
+            .unwrap_or(self.updated_at)
+    }
+
+    /// Moves the last update `by` into the past, so that tests of expiry
+    /// need not wait.
+    #[cfg(test)]
+    pub(crate) fn backdate(&mut self, by: Duration) {
+        self.updated_at = self.updated_at.checked_sub(by).unwrap();
     }
 
     /// Returns time until expiry.
@@ -655,6 +686,27 @@ mod tests {
         binding.remove();
         assert!(binding.is_expired());
         assert_eq!(binding.state(), BindingState::Removed);
+    }
+
+    #[test]
+    fn expires_at_agrees_with_is_expired() {
+        let mut binding = test_binding();
+        binding.set_expires(MIN_EXPIRES).unwrap();
+        let end = binding.updated_at() + Duration::from_secs(u64::from(MIN_EXPIRES));
+        assert_eq!(binding.expires_at(), end);
+        let just_before = end.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert!(!binding.is_expired_at(just_before));
+        assert!(binding.is_expired_at(end));
+
+        let mut marked = test_binding();
+        marked.expire();
+        assert_eq!(marked.expires_at(), marked.updated_at());
+        assert!(marked.is_expired());
+
+        let mut zero = test_binding();
+        zero.set_expires(0).unwrap();
+        assert_eq!(zero.expires_at(), zero.updated_at());
+        assert!(zero.is_expired());
     }
 
     #[test]

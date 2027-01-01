@@ -38,16 +38,22 @@
 //! Emergency calls (47 CFR 9.16) are exempt from `media.srtp.required`
 //! and, under `media.srtp.mode = Terminate` without a DTLS identity, are
 //! relayed opaquely instead of refused. Either bypass is audited once the
-//! call is routed, as a granted `media_security:emergency_cleartext`
-//! decision; the fingerprint and SDES rules still apply. Under
-//! `media.srtp.required` the no-route announcement (cleartext RTP) is
-//! replaced by a 480.
+//! call is routed and its offer re-anchored, as a granted
+//! `media_security:emergency_cleartext` decision; the fingerprint and SDES
+//! rules still apply. Under `media.srtp.required` the no-route announcement
+//! (cleartext RTP) is replaced by a 480.
 //!
 //! Each refusal is audited as a denied `AuthorizationDecision` with policy
 //! `media_security:<label>`. No log line, audit record or `Warning` carries
 //! SDP content, key material or fingerprints (SI-11).
 //!
-//! ## NIST 800-53 Rev5: SC-8, SC-12, SC-13, SC-24, CM-6, AU-2, SI-10, SI-11
+//! An SDP body that cannot be re-anchored on the SBC's media address
+//! ([`reanchored`]) is refused in the same way, by message type; no body
+//! crosses with an address of the peer because its rewrite failed. A stream
+//! the relay cannot carry (MSRP or WebSocket) is declined with port 0; a body
+//! with no other active stream is refused as an unsupported protocol.
+//!
+//! ## NIST 800-53 Rev5: SC-7, SC-8, SC-12, SC-13, SC-24, CM-6, AU-2, SI-10, SI-11
 //!
 //! ## RFC 4568 §8; RFC 3261 §9, §13.2.2.4, §14.2, §15, §20.43; RFC 3264 §6
 // POAM: POA&M-347 - refusals are audited per message, not aggregated per
@@ -61,11 +67,11 @@ use super::{
     parse_rseq, relayable_header_value, with_tag,
 };
 use crate::flow::Flow;
-use proto_b2bua::CallId;
 use proto_b2bua::media_policy::{
     KeyingMode, LegContext, LegKeying, MediaPolicyViolation, MediaSecurityPolicy, SdpRole, Secured,
     apply_media_security,
 };
+use proto_b2bua::{CallId, MediaAddress, SdpRewriteError};
 use proto_sip::message::{SipRequest, SipResponse};
 use proto_sip::{HeaderName, Headers, Method, SipMessage, StatusCode};
 use std::borrow::Cow;
@@ -178,6 +184,114 @@ impl std::fmt::Debug for RelayPlan {
     }
 }
 
+/// Why an SDP body does not cross, and so how the call is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// The sender's body breaks the policy or cannot be read: 488 with a
+    /// `Warning`, audited against the sender.
+    Policy(MediaPolicyViolation),
+    /// The SBC's own media address cannot be written into SDP: 500. No
+    /// decision about the sender was made, so none is audited against it.
+    LocalAddress,
+}
+
+impl From<MediaPolicyViolation> for Refusal {
+    fn from(violation: MediaPolicyViolation) -> Self {
+        Self::Policy(violation)
+    }
+}
+
+impl Refusal {
+    /// Bounded label for log lines.
+    pub(super) const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Policy(v) => v.as_str(),
+            Self::LocalAddress => "local_media_address",
+        }
+    }
+
+    /// The status the offerer or the caller gets.
+    pub(super) const fn status(self) -> StatusCode {
+        match self {
+            Self::Policy(_) => StatusCode::NOT_ACCEPTABLE_HERE,
+            Self::LocalAddress => StatusCode::SERVER_INTERNAL_ERROR,
+        }
+    }
+
+    /// The violation to audit against the sender of the body, if any.
+    pub(super) const fn violation(self) -> Option<MediaPolicyViolation> {
+        match self {
+            Self::Policy(v) => Some(v),
+            Self::LocalAddress => None,
+        }
+    }
+
+    /// Release cause of an INVITE refused before a call exists.
+    pub(super) const fn release_cause(self) -> uc_cdr::ReleaseCause {
+        match self {
+            Self::Policy(_) => uc_cdr::ReleaseCause::PolicyDenied,
+            Self::LocalAddress => uc_cdr::ReleaseCause::MediaFailure,
+        }
+    }
+
+    /// How the refused call ends in its CDR.
+    const fn cdr_end(self) -> crate::cdr::CdrEnd {
+        match self {
+            Self::Policy(_) => crate::cdr::CdrEnd::media_security(),
+            Self::LocalAddress => crate::cdr::CdrEnd::media_failure(),
+        }
+    }
+
+    /// How the refused call ends in the audit trail.
+    const fn termination(self) -> uc_audit::event::TerminationReason {
+        match self {
+            Self::Policy(_) => uc_audit::event::TerminationReason::PolicyTerminated,
+            Self::LocalAddress => uc_audit::event::TerminationReason::Failed,
+        }
+    }
+
+    /// Log text for a call this refusal ends: `policy` when the policy
+    /// refused, else that the SBC's own media address did.
+    pub(super) const fn why(self, policy: &'static str) -> &'static str {
+        match self {
+            Self::Policy(_) => policy,
+            Self::LocalAddress => "SDP not re-anchored: local media address not usable",
+        }
+    }
+
+    /// Puts the `Warning` of a policy refusal on `response`.
+    fn warn_on(self, response: &mut SipResponse, host: &str) {
+        if let Self::Policy(v) = self {
+            response.headers.set(HeaderName::Warning, warning(v, host));
+        }
+    }
+}
+
+/// The SDP as re-anchored on the SBC's media address, or why the call is
+/// refused: the body of a failed rewrite is never sent. Only the fixed
+/// error text is logged (SI-11). A body without a stream the relay can carry
+/// is refused like one with an unsupported transport protocol; as in other
+/// refusals of a whole body, the index is 0.
+///
+/// ## NIST 800-53 Rev5: SC-7, SI-10, SC-24 (fail closed)
+///
+/// ## RFC 8866 §5, §5.14
+pub(super) fn reanchored(rewrite: Result<String, SdpRewriteError>) -> Result<String, Refusal> {
+    rewrite.map_err(|e| {
+        if e == SdpRewriteError::InvalidLocalAddress {
+            error!(error = %e, "SDP not re-anchored; check the zone media addresses");
+            return Refusal::LocalAddress;
+        }
+        warn!(error = %e, "SDP not re-anchored; refused");
+        Refusal::Policy(match e {
+            SdpRewriteError::NoRelayableStream => {
+                MediaPolicyViolation::UnsupportedProtocol { index: 0 }
+            }
+            _ => MediaPolicyViolation::MalformedSdp,
+        })
+    })
+}
+
 /// Signalling confidentiality of the hop an SDP arrives on (`from`) and
 /// the hop it is sent on (`to`). Only TLS counts (RFC 4568 §8.3).
 // WSS is not offered (`wss_listen` is rejected at config load), so WS/WSS
@@ -210,19 +324,43 @@ pub(super) fn policy_label(violation: MediaPolicyViolation) -> String {
     format!("media_security:{}", violation.as_str())
 }
 
-/// Checks `body` (SDP) against the media security policy. A body that is
-/// not UTF-8 is malformed (SI-10). A rewrite is logged at debug level with
-/// counts only (no SDP content, SI-11).
+/// Applies the media security policy to `body` (SDP), which is malformed
+/// when it is not UTF-8 (SI-10).
 ///
 /// ## NIST 800-53 Rev5: SC-8, SC-12, SC-13, CM-6
-pub(super) fn check<'b>(
+fn apply<'b>(
     body: &'b [u8],
     role: SdpRole,
     policy: &MediaSecurityPolicy,
     legs: &LegContext,
 ) -> Result<Secured<'b>, MediaPolicyViolation> {
     let sdp = std::str::from_utf8(body).map_err(|_| MediaPolicyViolation::MalformedSdp)?;
-    let secured = apply_media_security(sdp, role, policy, legs)?;
+    apply_media_security(sdp, role, policy, legs)
+}
+
+/// [`apply`] to a body of the call `call_id` that is to cross. What the
+/// policy strips is logged at debug level. Keying offered only as a
+/// capability (RFC 5939) is a warning, once per body: the anchored rewrite
+/// removes it, so the stream may stay cleartext where the peers could have
+/// agreed on SRTP. Counts only, no SDP content (SI-11).
+///
+/// ## NIST 800-53 Rev5: SC-8, SC-12, SC-13, CM-6
+fn check<'b>(
+    call_id: &str,
+    body: &'b [u8],
+    role: SdpRole,
+    policy: &MediaSecurityPolicy,
+    legs: &LegContext,
+) -> Result<Secured<'b>, MediaPolicyViolation> {
+    let secured = apply(body, role, policy, legs)?;
+    if secured.capability_keying > 0 {
+        warn!(
+            call_id,
+            ?role,
+            removed = secured.capability_keying,
+            "SRTP keying offered in SDP capability attributes is not relayed; attributes removed"
+        );
+    }
     if matches!(secured.sdp, Cow::Owned(_)) {
         debug!(
             ?role,
@@ -334,15 +472,16 @@ fn answer_parties(addrs: &CallAddresses, answerer_is_b_leg: bool) -> (String, St
 }
 
 /// 488 + `Warning` for a refused offer, to the offerer (RFC 3261 §14.2,
-/// §20.43).
+/// §20.43); 500 when the fault is the SBC's own ([`Refusal`]).
 pub(super) fn offer_refusal(
     req: &SipRequest,
     source: SbcSocketAddr,
-    violation: MediaPolicyViolation,
+    refusal: impl Into<Refusal>,
     host: &str,
 ) -> ProcessResult {
-    let mut r = create_response_from_request(req, StatusCode::NOT_ACCEPTABLE_HERE);
-    r.headers.set(HeaderName::Warning, warning(violation, host));
+    let refusal = refusal.into();
+    let mut r = create_response_from_request(req, refusal.status());
+    refusal.warn_on(&mut r, host);
     ProcessResult::Response {
         message: SipMessage::Response(r),
         destination: source,
@@ -351,7 +490,8 @@ pub(super) fn offer_refusal(
 }
 
 /// Denied `AuthorizationDecision` for a refused body. `action` is the SIP
-/// method, or `answer` for a response.
+/// method, or `answer` for a response. A fault of the SBC's own is no
+/// decision about the sender and is in the error log only.
 ///
 /// ## NIST 800-53 Rev5: AU-2, AU-3, AU-12
 fn audit_refusal(
@@ -359,8 +499,11 @@ fn audit_refusal(
     resource: &str,
     action: &str,
     source_ip: std::net::IpAddr,
-    violation: MediaPolicyViolation,
+    refusal: Refusal,
 ) {
+    let Some(violation) = refusal.violation() else {
+        return;
+    };
     audit(uc_audit::AuditEvent::AuthorizationDecision(
         uc_audit::event::AuthorizationDecision {
             identity: identity.to_string(),
@@ -387,6 +530,34 @@ impl ReleasedCalls {
 }
 
 impl SipStack {
+    /// An in-dialog SDP re-anchored on `local`, the SBC's media address on
+    /// the other leg ([`reanchored`]).
+    pub(super) fn anchored_offer(
+        &self,
+        sdp: &str,
+        local: &MediaAddress,
+    ) -> Result<String, Refusal> {
+        reanchored(
+            self.sdp_rewriter
+                .rewrite_reinvite(sdp, local)
+                .map(|r| r.rewritten),
+        )
+    }
+
+    /// An SDP answer re-anchored on `local`, the SBC's media address on the
+    /// offerer's leg ([`reanchored`]).
+    pub(super) fn anchored_answer(
+        &self,
+        sdp: &str,
+        local: &MediaAddress,
+    ) -> Result<String, Refusal> {
+        reanchored(
+            self.sdp_rewriter
+                .rewrite_answer_for_a_leg(sdp, local)
+                .map(|r| r.rewritten),
+        )
+    }
+
     /// The configured policy: terminate when `media.srtp.mode = Terminate`
     /// or the SBC holds a DTLS identity, else passthrough; SRTP required per
     /// `media.srtp.required`.
@@ -465,7 +636,7 @@ impl SipStack {
         let Some(body) = InitialOffer::of(req).body() else {
             return Some(MediaPolicyViolation::DelayedOffer);
         };
-        check(body, SdpRole::Offer, &self.policy_for(false), legs).err()
+        apply(body, SdpRole::Offer, &self.policy_for(false), legs).err()
     }
 
     /// Checks the initial INVITE's offer before routing for the rules that
@@ -491,7 +662,8 @@ impl SipStack {
     /// An emergency call is exempt from `media.srtp.required` and from the
     /// Terminate-without-identity refusal (it is relayed opaquely); the
     /// fingerprint rule still applies. The exemption is audited by
-    /// [`Self::secure_initial_offer`] once the call is routed.
+    /// [`Self::audit_emergency_exemption`], once the call is routed and its
+    /// offer was re-anchored.
     ///
     /// ## NIST 800-53 Rev5: SC-8, SC-13, CM-6; 47 CFR 9.16
     // POAM: POA&M-351 - a delayed offer is not supported under
@@ -576,6 +748,7 @@ impl SipStack {
     ) -> Result<Option<String>, MediaPolicyViolation> {
         let role = initial_response_role(addrs);
         let secured = check(
+            &addrs.a_leg_sip_call_id,
             body,
             role,
             &self.call_policy(addrs),
@@ -700,6 +873,7 @@ impl SipStack {
         role: SdpRole,
     ) -> Result<Cow<'b, str>, MediaPolicyViolation> {
         check(
+            &addrs.a_leg_sip_call_id,
             body,
             role,
             &self.call_policy(addrs),
@@ -718,6 +892,7 @@ impl SipStack {
         originator_from_a_leg: bool,
     ) -> Result<Cow<'b, str>, MediaPolicyViolation> {
         check(
+            &addrs.a_leg_sip_call_id,
             body,
             SdpRole::Answer,
             &self.call_policy(addrs),
@@ -733,25 +908,20 @@ impl SipStack {
     /// forward as received) and whether an SDES key crosses. The T.38
     /// classification's copy of the offer gets the same rewrite.
     ///
-    /// An emergency call admitted only by its exemption is audited here,
-    /// once the SDES and fingerprint rules have passed
-    /// ([`Self::audit_emergency_exemption`]).
-    ///
-    /// ## NIST 800-53 Rev5: SC-8, SC-12, SC-13, CM-6, AU-2; 47 CFR 9.16
+    /// ## NIST 800-53 Rev5: SC-8, SC-12, SC-13, CM-6; 47 CFR 9.16
     pub(super) fn secure_initial_offer(
         &self,
         req: &SipRequest,
-        source: SbcSocketAddr,
         legs: &LegContext,
         t38: Option<&mut crate::t38::Classified>,
         emergency: bool,
     ) -> Result<(Option<String>, bool), MediaPolicyViolation> {
         let Some(body) = initial_offer_body(req) else {
-            self.audit_emergency_exemption(req, source, legs, emergency);
             return Ok((None, false));
         };
         let policy = self.policy_for(emergency);
-        let secured = check(body, SdpRole::Offer, &policy, legs)?;
+        let call_id = req.headers.call_id().unwrap_or("");
+        let secured = check(call_id, body, SdpRole::Offer, &policy, legs)?;
         let sdes_crossed = secured.keying == LegKeying::Sdes;
         if let Some(c) = t38 {
             let rewritten = match apply_media_security(&c.sdp, SdpRole::Offer, &policy, legs)?.sdp {
@@ -766,17 +936,17 @@ impl SipStack {
             Cow::Owned(s) => Some(s),
             Cow::Borrowed(_) => None,
         };
-        self.audit_emergency_exemption(req, source, legs, emergency);
         Ok((rewritten, sdes_crossed))
     }
 
     /// For an emergency call the configured policy would have refused
     /// ([`Self::emergency_bypass`]): a warning log and a granted
     /// `media_security:emergency_cleartext` decision. Called once per call,
-    /// after the call is routed and its offer passed the remaining rules.
+    /// after the call is routed, its offer passed the remaining rules and was
+    /// re-anchored: an offer refused by either is no granted exemption.
     ///
     /// ## NIST 800-53 Rev5: AU-2, AU-3, SC-8; 47 CFR 9.16
-    fn audit_emergency_exemption(
+    pub(super) fn audit_emergency_exemption(
         &self,
         req: &SipRequest,
         source: SbcSocketAddr,
@@ -799,13 +969,15 @@ impl SipStack {
         source: SbcSocketAddr,
         addrs: &CallAddresses,
         from_a_leg: bool,
-        violation: MediaPolicyViolation,
+        refusal: impl Into<Refusal>,
     ) -> ProcessResult {
+        let refusal = refusal.into();
         warn!(
             method = %req.method,
             call_id = %addrs.a_leg_sip_call_id,
-            reason = violation.as_str(),
-            "In-dialog SDP offer refused by media security policy, 488"
+            status = refusal.status().code(),
+            reason = refusal.as_str(),
+            "In-dialog SDP offer refused"
         );
         let identity = req
             .headers
@@ -816,9 +988,9 @@ impl SipStack {
             &req.uri.to_string(),
             req.method.as_str(),
             source.ip(),
-            violation,
+            refusal,
         );
-        offer_refusal(req, source, violation, addrs.leg_sent_by(!from_a_leg))
+        offer_refusal(req, source, refusal, addrs.leg_sent_by(!from_a_leg))
     }
 
     /// The callee's 2xx to the initial INVITE carries SDP that may not
@@ -835,20 +1007,18 @@ impl SipStack {
         resp: &SipResponse,
         internal_id: &CallId,
         addrs: &CallAddresses,
-        violation: MediaPolicyViolation,
+        refusal: impl Into<Refusal>,
     ) -> ProcessResult {
-        let mut a_response = build_a_leg_response(StatusCode::NOT_ACCEPTABLE_HERE, addrs);
-        a_response.headers.set(
-            HeaderName::Warning,
-            warning(violation, addrs.leg_sent_by(false)),
-        );
+        let refusal = refusal.into();
+        let mut a_response = build_a_leg_response(refusal.status(), addrs);
+        refusal.warn_on(&mut a_response, addrs.leg_sent_by(false));
         let mut ack = Self::initial_invite_ack(resp, addrs);
         if initial_response_role(addrs) == SdpRole::Offer {
             attach_declined_answer(&mut ack, resp, addrs);
         }
         let bye = self.reserved_leg_bye(internal_id, addrs, true).await;
-        self.fail_call_record(internal_id).await;
-        self.cleanup_terminated_call(internal_id, false, crate::cdr::CdrEnd::media_security())
+        self.fail_call_record(internal_id, refusal).await;
+        self.cleanup_terminated_call(internal_id, false, refusal.cdr_end())
             .await;
         // This to-tag already got our BYE: a retransmitted 2xx gets an ACK
         // only (RFC 3261 §13.2.2.4).
@@ -861,8 +1031,9 @@ impl SipStack {
         }
         warn!(
             call_id = %addrs.a_leg_sip_call_id,
-            reason = violation.as_str(),
-            "Callee answer refused by media security policy; ACK + BYE callee, 488 caller"
+            status = refusal.status().code(),
+            reason = refusal.as_str(),
+            "Callee answer refused; ACK + BYE callee, caller's INVITE failed"
         );
         let (identity, resource) = answer_parties(addrs, true);
         audit_refusal(
@@ -870,9 +1041,9 @@ impl SipStack {
             &resource,
             "answer",
             addrs.b_leg_destination.ip(),
-            violation,
+            refusal,
         );
-        audit_call_terminated(addrs, uc_audit::event::TerminationReason::PolicyTerminated);
+        audit_call_terminated(addrs, refusal.termination());
         ProcessResult::Multiple(vec![
             ProcessResult::Response {
                 message: SipMessage::Response(a_response),
@@ -908,8 +1079,9 @@ impl SipStack {
         resp: &SipResponse,
         internal_id: &CallId,
         addrs: &CallAddresses,
-        violation: MediaPolicyViolation,
+        refusal: impl Into<Refusal>,
     ) -> ProcessResult {
+        let refusal = refusal.into();
         let mut prack = (initial_response_role(addrs) == SdpRole::Offer)
             .then(|| declined_offer_prack(resp, addrs))
             .flatten();
@@ -925,7 +1097,7 @@ impl SipStack {
             }
         }
         let ended = self
-            .end_early_dialog(internal_id, addrs, violation, true)
+            .end_early_dialog(internal_id, addrs, refusal, true)
             .await;
         match prack {
             Some(prack) => ProcessResult::Multiple(vec![
@@ -947,22 +1119,20 @@ impl SipStack {
         &self,
         internal_id: &CallId,
         addrs: &CallAddresses,
-        violation: MediaPolicyViolation,
+        refusal: Refusal,
         answerer_is_b_leg: bool,
     ) -> ProcessResult {
-        let mut a_response = build_a_leg_response(StatusCode::NOT_ACCEPTABLE_HERE, addrs);
-        a_response.headers.set(
-            HeaderName::Warning,
-            warning(violation, addrs.leg_sent_by(false)),
-        );
+        let mut a_response = build_a_leg_response(refusal.status(), addrs);
+        refusal.warn_on(&mut a_response, addrs.leg_sent_by(false));
         let cancel = build_b_leg_cancel(addrs);
-        self.fail_call_record(internal_id).await;
-        self.cleanup_terminated_call(internal_id, false, crate::cdr::CdrEnd::media_security())
+        self.fail_call_record(internal_id, refusal).await;
+        self.cleanup_terminated_call(internal_id, false, refusal.cdr_end())
             .await;
         warn!(
             call_id = %addrs.a_leg_sip_call_id,
-            reason = violation.as_str(),
-            "Early answer refused by media security policy; CANCEL callee, 488 caller"
+            status = refusal.status().code(),
+            reason = refusal.as_str(),
+            "Early answer refused; CANCEL callee, caller's INVITE failed"
         );
         let (identity, resource) = answer_parties(addrs, answerer_is_b_leg);
         audit_refusal(
@@ -970,9 +1140,9 @@ impl SipStack {
             &resource,
             "answer",
             addrs.leg_target(answerer_is_b_leg).0.ip(),
-            violation,
+            refusal,
         );
-        audit_call_terminated(addrs, uc_audit::event::TerminationReason::PolicyTerminated);
+        audit_call_terminated(addrs, refusal.termination());
         ProcessResult::Multiple(vec![
             ProcessResult::Response {
                 message: SipMessage::Response(a_response),
@@ -1001,14 +1171,12 @@ impl SipStack {
         internal_id: &CallId,
         addrs: &CallAddresses,
         pending: &PendingReinvite,
-        violation: MediaPolicyViolation,
+        refusal: impl Into<Refusal>,
     ) -> ProcessResult {
+        let refusal = refusal.into();
         let (mut refused, orig_dest) =
-            Self::build_reinvite_response(StatusCode::NOT_ACCEPTABLE_HERE, pending, addrs);
-        refused.headers.set(
-            HeaderName::Warning,
-            warning(violation, addrs.leg_sent_by(!pending.from_a_leg)),
-        );
+            Self::build_reinvite_response(refusal.status(), pending, addrs);
+        refusal.warn_on(&mut refused, addrs.leg_sent_by(!pending.from_a_leg));
         let mut out = vec![ProcessResult::Response {
             message: SipMessage::Response(refused),
             destination: orig_dest,
@@ -1016,7 +1184,7 @@ impl SipStack {
         }];
         if !addrs.b_leg_answered {
             out.push(
-                self.end_early_dialog(internal_id, addrs, violation, pending.from_a_leg)
+                self.end_early_dialog(internal_id, addrs, refusal, pending.from_a_leg)
                     .await,
             );
             return ProcessResult::Multiple(out);
@@ -1041,13 +1209,13 @@ impl SipStack {
         }
         let (answerer, _) = addrs.leg_target(pending.from_a_leg);
         let (identity, resource) = answer_parties(addrs, pending.from_a_leg);
-        audit_refusal(&identity, &resource, "answer", answerer.ip(), violation);
+        audit_refusal(&identity, &resource, "answer", answerer.ip(), refusal);
         let (byes, snapshot) = self
             .terminate_call(
                 &internal_id.to_string(),
-                crate::cdr::CdrEnd::media_security(),
-                uc_audit::event::TerminationReason::PolicyTerminated,
-                "in-dialog answer refused by media security policy",
+                refusal.cdr_end(),
+                refusal.termination(),
+                refusal.why("in-dialog answer refused by media security policy"),
                 true,
             )
             .await;
@@ -1073,10 +1241,11 @@ impl SipStack {
         internal_id: &CallId,
         addrs: &CallAddresses,
         pending: &PendingRelay,
-        violation: MediaPolicyViolation,
+        refusal: impl Into<Refusal>,
     ) -> ProcessResult {
+        let refusal = refusal.into();
         let (mut refused, orig_dest) = Self::originator_response(
-            StatusCode::NOT_ACCEPTABLE_HERE,
+            refusal.status(),
             pending.from_a_leg,
             &pending.orig_via,
             &pending.orig_from,
@@ -1084,10 +1253,7 @@ impl SipStack {
             &pending.orig_cseq,
             addrs,
         );
-        refused.headers.set(
-            HeaderName::Warning,
-            warning(violation, addrs.leg_sent_by(!pending.from_a_leg)),
-        );
+        refusal.warn_on(&mut refused, addrs.leg_sent_by(!pending.from_a_leg));
         let mut out = vec![ProcessResult::Response {
             message: SipMessage::Response(refused),
             destination: orig_dest,
@@ -1096,13 +1262,13 @@ impl SipStack {
         if addrs.b_leg_answered {
             let (answerer, _) = addrs.leg_target(pending.from_a_leg);
             let (identity, resource) = answer_parties(addrs, pending.from_a_leg);
-            audit_refusal(&identity, &resource, "answer", answerer.ip(), violation);
+            audit_refusal(&identity, &resource, "answer", answerer.ip(), refusal);
             let (byes, snapshot) = self
                 .terminate_call(
                     &internal_id.to_string(),
-                    crate::cdr::CdrEnd::media_security(),
-                    uc_audit::event::TerminationReason::PolicyTerminated,
-                    "relayed answer refused by media security policy",
+                    refusal.cdr_end(),
+                    refusal.termination(),
+                    refusal.why("relayed answer refused by media security policy"),
                     true,
                 )
                 .await;
@@ -1115,18 +1281,18 @@ impl SipStack {
             }
         } else {
             out.push(
-                self.end_early_dialog(internal_id, addrs, violation, pending.from_a_leg)
+                self.end_early_dialog(internal_id, addrs, refusal, pending.from_a_leg)
                     .await,
             );
         }
         ProcessResult::Multiple(out)
     }
 
-    /// Marks the B2BUA call failed with 488 before its state is removed.
-    async fn fail_call_record(&self, internal_id: &CallId) {
+    /// Marks the B2BUA call failed with the refusal's status before its state is removed.
+    async fn fail_call_record(&self, internal_id: &CallId, refusal: Refusal) {
         let mut calls = self.calls.write().await;
         if let Some(call) = calls.get_mut(internal_id) {
-            let status = StatusCode::NOT_ACCEPTABLE_HERE;
+            let status = refusal.status();
             call.fail(status.code(), status.reason_phrase());
         }
     }
@@ -1160,8 +1326,9 @@ fn audit_emergency_cleartext(req: &SipRequest, source: SbcSocketAddr, why: Media
 }
 
 /// The m-lines of `sdp` as `(media, active, proto)`, tokenized as the
-/// policy does (trimmed, `m=` case-insensitive). A line that does not
-/// parse is reported inactive with an empty protocol.
+/// policy does (`m=` case-insensitive, fields split at any Unicode
+/// whitespace). A line that does not parse is reported inactive with an
+/// empty protocol.
 fn mlines(sdp: &str) -> impl Iterator<Item = (&str, bool, &str)> {
     sdp.lines().filter_map(|line| {
         let line = line.trim();
@@ -1169,7 +1336,7 @@ fn mlines(sdp: &str) -> impl Iterator<Item = (&str, bool, &str)> {
             .get(..2)
             .filter(|p| p.eq_ignore_ascii_case("m="))
             .and_then(|_| line.get(2..))?;
-        let mut fields = rest.split_ascii_whitespace();
+        let mut fields = rest.split_whitespace();
         let media = fields.next().unwrap_or("");
         let port = fields.next().unwrap_or("0");
         let port = port.split_once('/').map_or(port, |(p, _)| p);

@@ -841,13 +841,14 @@ async fn bye_from_dialog_peer_ends_call() {
 
 /// Media controller that counts relay teardown calls.
 #[derive(Default)]
-struct TeardownMedia {
-    inner: RecordingMedia,
+pub(super) struct TeardownMedia {
+    pub(super) inner: RecordingMedia,
+    pub(super) creates: AtomicUsize,
     stops: AtomicUsize,
-    removes: AtomicUsize,
+    pub(super) removes: AtomicUsize,
     /// A relay was started after the last stop (a leaked relay once the
     /// call is gone).
-    running: std::sync::atomic::AtomicBool,
+    pub(super) running: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -862,6 +863,7 @@ impl sbc_media_core::media_pipeline::MediaController for TeardownMedia {
         sbc_media_core::media_pipeline::AllocatedPorts,
         sbc_media_core::media_pipeline::MediaPipelineError,
     > {
+        self.creates.fetch_add(1, AtomicOrdering::Relaxed);
         self.inner
             .create_session_with_zones(call_id, mode, a, b)
             .await

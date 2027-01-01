@@ -135,7 +135,8 @@ trunk_retry_after_max_secs = 300
 # Maximum registration bindings per node (enforced). Counted by binding key
 # (+sip.instance/reg-id, else contact URI) after authentication; a REGISTER
 # that would exceed it gets 503 Retry-After: 60. Refreshes, re-registration
-# of an existing binding and de-registration are always allowed. 0 is rejected.
+# of an existing binding and de-registration are always allowed. Expired
+# registrations do not count. 0 is rejected.
 max_registrations = 50000
 ```
 
@@ -569,11 +570,35 @@ Registration is automatic — any SIP UA that sends a REGISTER request will have
 
 A REGISTER records the source address and the transport it actually arrived on (not the `Via` or the Contact `transport=`). Calls to that phone go back on the same flow: UDP to the source address, or the phone's own accepted TCP/TLS connection. The SBC never dials a phone and never falls back to UDP. If a TCP/TLS-registered phone's connection has closed, the INVITE is not sent and the caller gets a 503 until the phone reconnects and registers again. Before this change such calls went out over UDP. A binding with a TCP/TLS Contact but no recorded flow (for example one created by the API or replicated from another node) is not routed.
 
+### Contacts in a REGISTER (changed 2026-12-29)
+
+- **At most 64 contacts.** One REGISTER may carry at most 64 contacts, counted over all its Contact headers. A REGISTER with more gets 400 and nothing is stored. The limit is fixed. Phones normally send one or two.
+- **Unreadable Contact.** A Contact with an unclosed quote or angle bracket gets 400, and nothing of that REGISTER is stored.
+- **`Contact: *`** (remove all registrations of the user) must be the only contact, and the request must have `Expires: 0`. Any other use gets 400 and the existing registrations stay (RFC 3261 §10.2.2, §10.3).
+- **Log and audit.** The 400 carries no detail. The reason is in a `warn` line (`Contact set of REGISTER refused, 400`, at most one per second, with a `suppressed` count) and, with `logging.audit_enabled`, in a denied `AuthorizationDecision` with policy `register-contacts`; see "Logging".
+- **Expired registrations** no longer use up the contact limit of a user or `general.max_registrations`. An expired registration receives no calls from the moment it expires. Its memory is freed afterwards in small steps, so after many registrations expire together this takes a while.
+
 ### Authentication
 
-- **Bearer (wired)**: set `SBC_AUTH_MODE=bearer` and `SBC_OIDC_ISSUER` (optionally an extra CA for the internal IdP). Tokens are validated via `proto-jwt` (JWKS cache). Only `ES384` tokens signed by an EC P-384 key are accepted (CNSA 2.0); `RS256`, `PS256` and `ES256` tokens get 401. The IdP must sign access tokens with ES384; Keycloak signs with RS256 by default (see `docs/CLIENT-PROVISIONING-OIDC.md` "Token signing"). Tokens must carry `exp`, `iss` and `aud`; `nbf` is checked when present. Accepted audiences come from `SBC_OIDC_AUDIENCE` (comma-separated, default `sbc`); if it resolves to an empty set, `SBC_OIDC_ISSUER` is unset, or the extra CA file cannot be read or parsed, the daemon does not start (`bearer_auth` init error).
+- **Bearer (wired)**: set `SBC_AUTH_MODE=bearer` and `SBC_OIDC_ISSUER` (optionally an extra CA for the internal IdP). Tokens are validated via `proto-jwt` (JWKS cache). Only `ES384` tokens signed by an EC P-384 key are accepted (CNSA 2.0); `RS256`, `PS256` and `ES256` tokens get 401. The IdP must sign access tokens with ES384; Keycloak signs with RS256 by default (see `docs/CLIENT-PROVISIONING-OIDC.md` "Token signing"). Tokens must carry `exp`, `iss` and `aud`; `nbf` is checked when present. Accepted audiences come from `SBC_OIDC_AUDIENCE` (comma-separated, default `sbc`); if it resolves to an empty set, `SBC_OIDC_ISSUER` is unset or is not an `https://` URL (see "OIDC issuer: https only"), or the extra CA file cannot be read or parsed, the daemon does not start (`bearer_auth` init error).
 - **Digest (wired, off by default)**: `[digest_auth]` in `sbc.toml` with an HA1 credentials file; see the next section.
 - The two cannot be combined. With `SBC_AUTH_MODE=bearer` and `digest_auth.require_auth = true` the daemon refuses to start. `SBC_AUTH_MODE` is compared trimmed and case-insensitively, so a whitespace-padded value such as `" bearer "` now enables bearer mode (it did not before this change).
+
+### OIDC issuer: https only (changed 2026-12-29)
+
+The token-signing keys are fetched from the OIDC issuer, so its URL must be `https://`, with a host and without user name, password, query or fragment. A service with any other issuer **does not start**, and there is no setting to allow it:
+
+| Service | Variable | Checked | Helm value |
+| ------- | -------- | ------- | ---------- |
+| `sbc-daemon` | `SBC_OIDC_ISSUER` | with `SBC_AUTH_MODE=bearer` | `sbcDaemon.oidc.issuer`, else `sbcClientConfig.oidc.issuer` |
+| `sbc-api-server` | `SBC_OIDC_ISSUER` | when set | `sbcApi.oidc.issuer` |
+| `sbc-client-config-server` | `SBC_CLIENT_CONFIG_OIDC_ISSUER` | always | `sbcClientConfig.oidc.issuer` |
+| `central-config-api` | `CENTRAL_OIDC_ISSUER` | always | `api.oidc.issuer` (central-config chart) |
+
+- The error names the variable and the rule, not the configured URL.
+- The Helm charts check the same rule and refuse to render, for example `sbcApi.oidc.issuer must be an https:// URL with a host and without user information, query or fragment`. The sbc chart also checks `sbcFrontend.oidc.issuer`, the issuer the dashboard signs in with.
+- The `jwks_uri` in the issuer's metadata must be https too, and redirects are not followed: configure the issuer's final URL.
+- **Before upgrading**, look for `http://` issuers in your values files and environment. `helm template` with your values shows the error without touching the cluster. An IdP with a private CA works through the extra CA file.
 
 ### Digest authentication (`[digest_auth]`)
 
@@ -1115,7 +1140,7 @@ The health of a trunk is **unknown**, and calls still use it, until its first pi
 
 - A new trunk, or one with any changed setting, starts with new pings and a new registration. Its health is unknown, so calls use it until its first ping has a result.
 - A trunk that did not change keeps its registration and its health. If it is down, it stays down.
-- A deleted trunk, or one with `options_ping_enabled` or `register_enabled` switched off, is no longer pinged or registered. The SBC does not send the carrier an un-REGISTER, so the carrier's binding lasts until it expires.
+- A deleted trunk, or one with `options_ping_enabled` or `register_enabled` switched off, is no longer pinged or registered. The same goes for registration when `sip_username` or `sip_password` is missing. The SBC does not send the carrier an un-REGISTER, so the carrier's binding lasts until it expires.
 
 Health and registration are kept by trunk `id`: use each `id` in one trunk group only. In agent mode the agent makes the change at its next poll; see [Trunk Agent](#trunk-agent).
 
@@ -1146,7 +1171,7 @@ rtp_port_max = 32768
 [media.srtp]
 # Require SRTP on every call leg (default true). Enforced on call-leg SDP:
 # cleartext RTP and INVITEs without an SDP offer get 488. Emergency calls are
-# exempt. See "Required SRTP on call legs". Restart required.
+# exempt, but not from every SDP rule. See "Required SRTP on call legs". Restart required.
 required = true
 profile = "AeadAes256Gcm"        # only value; constrains SDES a=crypto lines only
 # "Passthrough" (default) relays SRTP/DTLS opaquely, end to end; "Terminate"
@@ -1411,8 +1436,31 @@ have a `Content-Encoding` other than `identity`, when they are `multipart/*`
 and contain an `application/sdp` or a nested multipart part, or when they
 are not `application/sdp` and contain `a=crypto` or `a=key-mgmt`. INVITE,
 re-INVITE, UPDATE, 18x and 2xx bodies are checked whole, whatever their
-`Content-Type`. A body with a NUL, a bare CR, invalid UTF-8 or an m-line
-that does not parse is refused as malformed.
+`Content-Type`.
+
+**SDP the SBC cannot read (stricter since 2026-12-29).** An SDP body is
+refused with 488 `malformed_sdp`, for **emergency calls too** and whatever
+`media.srtp.required` says, when it has:
+
+- a blank or tab before the type letter of a line (an indented line) or
+  between the letter and its `=` (`c =IN ...`);
+- an m-line without a format (`m=audio 4000 RTP/AVP`), with a missing field
+  or with a port that is not a number from 0 to 65535;
+- an upper-case `M=` line in an otherwise readable body, a NUL, a bare CR or
+  invalid UTF-8.
+
+Tabs or repeated blanks between the fields of a line, line ends without CR,
+and upper-case `C=` and `A=` are accepted and written in the normal form.
+Every body that crosses carries the SBC's own media address and port on
+every `c=` line and every active m-line. If the SBC cannot do that because
+its own media address is not usable, the request or call gets 500 without a
+`Warning`, and an `error` line points to the zone media addresses.
+
+**Attributes that do not cross.** The SBC removes attributes that name
+another media address or path: `a=candidate`, `a=ice-*` and the other ICE
+lines, `a=rtcp`, `a=altc`, `a=ccap`, `a=source-filter` and the like, and
+the capability attributes `a=acap`, `a=alt` and `a=cpar` (T.38 parameters
+and bandwidth lines in `a=cpar` are kept).
 
 **What a refusal does.**
 
@@ -1420,7 +1468,7 @@ that does not parse is refused as malformed.
 | ------------ | ------ |
 | Initial INVITE offer | 488 to the caller; nothing is sent to a trunk; CDR `PolicyDenied`, 488. Cleartext media, an unsupported protocol, the fingerprint rule, a delayed offer and Terminate without identity are refused before routing, so no slot or port is taken (a `multipart/*` offer is checked after routing) |
 | 183 answer | CANCEL to the callee, 488 to the caller. A reliable 183 that carried the offer (INVITE without SDP) is first PRACKed with an answer that declines every stream |
-| 2xx to the initial INVITE | ACK and BYE to the callee, 488 to the caller (who never sees the 2xx); no media relay is started. Also when the answer passes the SDP rules but the relay it would start does not (for example a Terminate leg without an accepted fingerprint under `media.srtp.required`). A retransmitted 2xx is re-ACKed only. When the 2xx carried an offer, the ACK carries an answer that declines every stream |
+| 2xx to the initial INVITE | ACK and BYE to the callee, 488 to the caller (who never sees the 2xx); no media relay is started. Also when the answer passes the SDP rules but the relay it would start does not (for example a Terminate leg without an accepted fingerprint under `media.srtp.required`). A retransmitted 2xx is re-ACKed only. When the 2xx carried an offer, the ACK carries an answer that declines every stream (none when the offer cannot be read) |
 | re-INVITE, UPDATE or relayed in-dialog request | 488 to the sender; the request is not forwarded and the session stays as it was |
 | 2xx to a re-INVITE or UPDATE on an answered call | ACK (re-INVITE), 488 to the offerer, BYE on both legs |
 | 2xx to an UPDATE before the call is answered | 488 to the UPDATE, CANCEL to the callee, 488 on the caller's INVITE |
@@ -1460,7 +1508,8 @@ response. A refusal that ends a call also records `CallTerminated` with
 reason `PolicyTerminated`. Refused offers, 183 answers and initial 2xx
 answers are also logged at `warn` with the Call-ID and label. No log line, audit record or `Warning` carries SDP, key
 material or fingerprints. An offer the SBC rewrote is logged only at
-`debug`, with counts of removed lines. There are no metrics for this policy
+`debug`, with counts of removed lines; removed SRTP capability attributes
+are logged at `warn` (see "`required = false`" below). There are no metrics for this policy
 and refusals are not aggregated per source (POA&M-347).
 
 **Limits.** The TLS check covers the two hops the SBC terminates, not hops
@@ -1514,13 +1563,34 @@ In `Terminate` mode only DTLS passes.
 | ----------- | ----- | ---- |
 | `RTP/AVP(F)`, or `RTP/SAVP(F)` with no keying left | `cleartext_media` | 302 |
 | `UDP`, `TCP`, `udptl` outside `m=image`, `TCP/TLS/RTP/AVP(F)`, BFCP, MSRP, unknown protocols | `unsupported_protocol` | 302 |
+| No active stream left that the relay can carry (see "Chat and WebSocket streams"; also with `required = false` and for emergency calls) | `unsupported_protocol` | 302 |
 | An answer on an audio call that puts an active `m=image` where the offer had another stream (unless `udptl` accepted by the T.38 rules) | `unsupported_protocol` | 302 |
 | Initial INVITE with no body, a non-SDP body, or `multipart/*` without an SDP part (delayed offer) | `delayed_offer` | 399 |
 | `media.srtp.mode = "Terminate"` with no DTLS identity (any new call, whatever `required` says) | `dtls_termination_unavailable` | 399 |
 
 One failing active m-line refuses the whole body; the stream is not
-declined in place (POA&M-353). Declined (port 0) m-lines are not checked.
-Refusals follow "What a refusal does" above.
+declined in place (POA&M-353); the exception is the next paragraph. Declined
+(port 0) m-lines are not checked. Refusals follow "What a refusal does"
+above.
+
+**Chat and WebSocket streams (changed 2026-12-29).** The media relay cannot
+carry MSRP chat or BFCP over WebSocket, because the two ends connect to each
+other through a URI. The SBC recognises such a stream by its transport (an
+`MSRP`, `WS` or `WSS` part, for example `TCP/TLS/MSRP` or `TCP/WSS/BFCP`) or
+by an `a=path` or `a=websocket-uri` line. With `required = false`, and in
+emergency calls:
+
+- the SBC **declines the stream** (port 0) and the rest of the call goes on,
+  for example the audio;
+- an offer with **no other active stream gets 488** `Warning: 302`, and the
+  callee is not called. **This includes emergency calls:** a chat-only call
+  to an emergency number is refused. The phone has to call with audio;
+- an answer that keeps only such a stream ends the call.
+
+With `required = true`, any other offer with an active MSRP or WebSocket
+stream is refused as a whole, as the table says. A declined stream is not logged.
+BFCP over plain TCP or TLS (`TCP/BFCP`, `TCP/TLS/BFCP`) is not declined by
+this rule; the SBC anchors one stream per call (POA&M-293).
 
 **No route.** Under `required` a call that nothing routes gets **480**
 instead of the "number not in service" announcement, which answers with
@@ -1529,10 +1599,16 @@ cleartext RTP. Emergency calls still get the announcement.
 **Emergency calls.** A call whose dialled number (the Request-URI user
 before any translation) is in `vps.emergency_numbers` is exempt from
 `required`, and with `Terminate` without a DTLS identity it is relayed
-opaquely. The fingerprint and SDES rules still apply. When the exemption
-admits a call the configured policy would have refused, the SBC logs a
-warning and, with `logging.audit_enabled`, records one `AuthorizationDecision`
-per call with `granted = true` and policy `media_security:emergency_cleartext`.
+opaquely. The fingerprint and SDES rules still apply, and so do two rules
+that refuse an emergency call with 488: SDP the SBC cannot read (see "Call-leg
+SRTP keying") and an offer whose only active streams are chat or WebSocket
+streams (above). When the exemption admits a call the configured policy would
+have refused, the SBC logs a warning and, with `logging.audit_enabled`,
+records one `AuthorizationDecision` per call with `granted = true` and policy
+`media_security:emergency_cleartext`. It is written once the offer was
+accepted and re-anchored; a later step can still refuse the call, so the
+record alone does not show that the call was placed. A refused emergency
+offer has only the denied record.
 
 **Recording.** `recording.enabled = true` with `required = true` and
 `mode = "Passthrough"` fails validation: a passthrough relay cannot record
@@ -1541,7 +1617,24 @@ cleartext calls only.
 
 **`required = false`.** Cleartext RTP crosses. The DTLS fingerprint and SDES
 rules still apply. A delayed offer is relayed, and the answer in the
-caller's ACK is not checked (POA&M-351).
+caller's ACK is not checked (POA&M-351). Chat and WebSocket streams are
+declined (above).
+
+**SRTP offered only as an alternative (changed 2026-12-29).** Some phones
+offer plain `RTP/AVP` and list SRTP as an alternative (SDP capability
+negotiation, RFC 5939: `a=acap` with a key or fingerprint). The SBC does not
+negotiate this. It removes the alternative and logs, for each such SDP body:
+
+```text
+SRTP keying offered in SDP capability attributes is not relayed; attributes removed
+```
+
+with the Call-ID and the number of removed attributes. **With `required =
+false` the call is then completed unencrypted**, even if both phones support
+SRTP. The same holds for emergency calls; with `required = true` any other
+such call is refused (`cleartext_media`). To get SRTP, set the phones to offer
+it directly (`UDP/TLS/RTP/SAVP`, or `RTP/SAVP` with TLS signalling on both
+sides).
 
 **Reload.** `[media.srtp]` is read at startup. A configuration reload reports
 a change as restart-required and does not apply it.
@@ -1560,6 +1653,14 @@ that worked before may now be refused:
   BFCP, MSRP): the whole offer is refused;
 - `recording.enabled` with `mode = "Passthrough"` no longer loads unless
   `required = false`.
+
+Since 2026-12-29, also with `required = false` **and for emergency calls**:
+
+- SDP with indented lines or an m-line without a format: 488 `Warning: 399`;
+- MSRP chat and BFCP over WebSocket: the stream is declined; with no other
+  active stream the call gets 488 `Warning: 302`;
+- SRTP offered only as an RFC 5939 alternative: removed with a warning, the
+  call stays unencrypted.
 
 ### T.38 fax relay (`[media.t38]`)
 
@@ -2017,7 +2118,7 @@ audit_on_full = "overwrite_oldest"   # overwrite_oldest | stop
 
 `level` is the base log level; `-v` / `-vv` raise it to debug / trace and `RUST_LOG`, when set and valid, replaces the default filter (`sbc=<level>,warn`). In every case the filter admits target `audit` at `info`, so audit records written to the log (no `audit_path`) cannot be filtered out by `level` or `RUST_LOG` (`off` and `audit=off` included); turn audit off only with `audit_enabled = false`. In the Helm chart audit records go to stdout for the cluster log pipeline; on that path tamper evidence is the hash chain carried in each record. The subscriber is configured from this section before anything else logs. With `audit_enabled`, the daemon records startup/shutdown, REGISTER authentication outcomes (bearer or digest), INVITE admission and VPS rejections, call establishment and termination (with duration and reason), rate-limit rejections, emergency-bypass grants, trunk failovers (`TrunkFailover`, reason: status, timeout or transport error) and trunk reachability changes (`TrunkReachabilityChanged`, source: OPTIONS or trunk agent). `AuthorizationDecision` records carry `source_ip` when it is known. Each record carries a sequence number and a SHA-384 hash chain for tamper evidence (`uc-audit`).
 
-Rejections an unauthenticated sender can drive at line rate are rate limited per window (`rate_limit.audit_interval_secs`), like digest and in-dialog rejects. An INVITE refused by source admission is an `AuthorizationDecision` with policy `source-admission`, and a failed bearer REGISTER is an `AuthenticationAttempt` (method `Jwt`) with `failure_reason` `bearer:invalid_token`, `bearer:invalid_request`, `bearer:insufficient_scope` or `bearer:forbidden`. Source-admission rejects and bearer failures each have their own aggregation table. The first one per source prefix (IPv4 /24, IPv6 /64) and policy in a window is written at once; later ones are counted and written as one record with `;count=<n>;prefix=<prefix>` when the window closes. Its `source_ip` is the last source seen, which may be spoofed: the prefix is the attribution. A bearer `forbidden` (the token verified but its subject may not register the AOR) is recorded with the token subject as `identity` and `failure_reason` `bearer:forbidden;aor=<percent-encoded AOR>`, aggregated per prefix and subject. From, Request-URI, AOR and subject are capped at 256 bytes with control characters removed. Each class (digest, in-dialog and signalling rejects, source admission, bearer, and bearer `forbidden` with a subject, which has its own table) writes at most 256 records per window. 64 of them are kept for the end-of-window flush, which writes suppressed counts highest first, so a source that keeps failing gets its own record (with identity and count) even after a one-shot flood of new spoofed sources used up the rest. Events beyond the budget are folded into one summary per window (`<class>:over-budget;count=<n>;keys=<k>;top=<key>/<identity>/<n>,...`, identity `*`, naming the four highest folded keys), counted in `sbc_signaling_audit_over_budget_total`. The five classes therefore write at most 1,285 records per window. Worst case, at 0.9 to 1.4 KiB per record, that is 68 to 106 MiB/h at the default 60 s window, so these classes alone turn over the default audit capacity (1.06 GiB) in about 10 to 16 h, or in about 10 to 16 min at the minimum 1 s window. Post-admission INVITE denials (policy, media security, VPS, no route, translation, privacy, `cdr-unavailable`, T.38) and the legacy registrar 401 path are still audited per request and are outside this bound (POA&M-431). Counters: `sbc_source_admission_rejects_total`, `sbc_bearer_register_failures_total`; records lost to a full aggregation table are counted in `sbc_signaling_audit_dropped_total` and chained as one `audit_records_dropped` record per window. The per-request log lines of these two paths are limited to one per second (with a `suppressed` count). Distinct sources in one prefix share a record, and an IPv6 sender spread over more than 4096 /64s overflows into counted drops (POA&M-431).
+Rejections an unauthenticated sender can drive at line rate are rate limited per window (`rate_limit.audit_interval_secs`), like digest and in-dialog rejects. An INVITE refused by source admission is an `AuthorizationDecision` with policy `source-admission`, and a failed bearer REGISTER is an `AuthenticationAttempt` (method `Jwt`) with `failure_reason` `bearer:invalid_token`, `bearer:invalid_request`, `bearer:insufficient_scope` or `bearer:forbidden`. Source-admission rejects and bearer failures each have their own aggregation table. The first one per source prefix (IPv4 /24, IPv6 /64) and policy in a window is written at once; later ones are counted and written as one record with `;count=<n>;prefix=<prefix>` when the window closes. Its `source_ip` is the last source seen, which may be spoofed: the prefix is the attribution. A bearer `forbidden` (the token verified but its subject may not register the AOR) is recorded with the token subject as `identity` and `failure_reason` `bearer:forbidden;aor=<percent-encoded AOR>`, aggregated per prefix and subject. From, Request-URI, AOR and subject are capped at 256 bytes with control characters removed. A REGISTER refused with 400 for its Contact set is an `AuthorizationDecision` with policy `register-contacts` and the AOR as `resource`; `identity` is the token subject, else the AOR verified by digest, else `unauthenticated:<aor>` when nothing verified the request. It belongs to the in-dialog and signalling class and is aggregated per source IP (`;count=<n>`; the counted record names the last subject). Each class (digest, in-dialog and signalling rejects, source admission, bearer, and bearer `forbidden` with a subject, which has its own table) writes at most 256 records per window. 64 of them are kept for the end-of-window flush, which writes suppressed counts highest first, so a source that keeps failing gets its own record (with identity and count) even after a one-shot flood of new spoofed sources used up the rest. Events beyond the budget are folded into one summary per window (`<class>:over-budget;count=<n>;keys=<k>;top=<key>/<identity>/<n>,...`, identity `*`, naming the four highest folded keys), counted in `sbc_signaling_audit_over_budget_total`. The five classes therefore write at most 1,285 records per window. Worst case, at 0.9 to 1.4 KiB per record, that is 68 to 106 MiB/h at the default 60 s window, so these classes alone turn over the default audit capacity (1.06 GiB) in about 10 to 16 h, or in about 10 to 16 min at the minimum 1 s window. Post-admission INVITE denials (policy, media security, VPS, no route, translation, privacy, `cdr-unavailable`, T.38) and the legacy registrar 401 path are still audited per request and are outside this bound (POA&M-431). Counters: `sbc_source_admission_rejects_total`, `sbc_bearer_register_failures_total`; records lost to a full aggregation table are counted in `sbc_signaling_audit_dropped_total` and chained as one `audit_records_dropped` record per window. The per-request log lines of these two paths are limited to one per second (with a `suppressed` count). Distinct sources in one prefix share a record, and an IPv6 sender spread over more than 4096 /64s overflows into counted drops (POA&M-431).
 
 Audit writes never block call handling. Records go onto a queue of 4096 and a background thread writes them. If the queue is full or the writer thread has died, the record is **dropped** and counted, and an error is logged at most once every 10 s. On shutdown the daemon waits up to 2 s for the queue to drain; records still queued after that are lost. Watch these:
 
@@ -2086,7 +2187,7 @@ stir_shaken = { sign = true, verify = true, strip_inbound_identity = true }
 
 Per-trunk `sign`/`verify` require the global switch; validation rejects them otherwise. `strip_inbound_identity = false` marks a trunk trusted: its Identity headers are relayed to the B-leg verbatim and the call is not re-signed.
 
-**Signing.** The PASSporT is signed after routing, number translation and header manipulation, so `orig`/`dest` match the wire: `orig` is the B-leg P-Asserted-Identity user (else From), `dest` the B-leg Request-URI user. The B-leg From stays the SBC's own identity. Toward a `sign = true` trunk the SBC adds a P-Asserted-Identity with the caller's number (unless a header-manipulation rule already set one): the A-leg P-Asserted-Identity when the call comes from a configured trunk (RFC 3325 trust domain; a PAI from any other source is ignored), else the A-leg From user when the source is a trunk or an authenticated endpoint. The value is rebuilt as `<sip:NUMBER@domain;user=phone>`. The B-leg `Date` header is set to the signing time, replacing any relayed A-leg `Date`, so it matches `iat` (RFC 8224 §4.1). If no number qualifies, the INVITE is sent unsigned and a `StirSignFailure` (`bad-number`) is audited. Trunks with `sign = false` get no added PAI.
+**Signing.** The PASSporT is signed after routing, number translation and header manipulation, so `orig`/`dest` match the wire: `orig` is the B-leg P-Asserted-Identity user (else From), `dest` the B-leg Request-URI user. The B-leg From stays the SBC's own identity. Toward a `sign = true` trunk the SBC adds a P-Asserted-Identity with the caller's number (unless a header-manipulation rule already set one): the A-leg P-Asserted-Identity when the call comes from a configured trunk (RFC 3325 trust domain; a PAI from any other source is ignored), else the A-leg From user when the source is a trunk or an authenticated endpoint. From several P-Asserted-Identity values the SBC takes the same one it verifies (see "Which caller number is verified"); if one of them cannot be read, it adds none. The value is rebuilt as `<sip:NUMBER@domain;user=phone>`. The B-leg `Date` header is set to the signing time, replacing any relayed A-leg `Date`, so it matches `iat` (RFC 8224 §4.1). If no number qualifies, the INVITE is sent unsigned and a `StirSignFailure` (`bad-number`) is audited. Trunks with `sign = false` get no added PAI.
 
 **Attestation for registered endpoints.** A call from a registered phone (not a trunk) counts as authenticated only when REGISTER authentication is enabled and the INVITE arrives from the same source IP, port and transport on which a successful REGISTER for that AOR was received, and that registration is still live. The From user must be the AOR user or a DID mapped to it. Consequences:
 
@@ -2098,7 +2199,18 @@ Per-trunk `sign`/`verify` require the global switch; validation rejects them oth
 - At registration capacity a new flow may not be indexed (the full-table cleanup runs at most once per second); such a caller is unauthenticated until a later REGISTER.
 - On failover the Identity is removed and the step is redone for the next trunk: re-signed with a fresh `iat` if it signs, no Identity or added PAI if it does not (a relayed Identity from a trusted ingress trunk is relayed again).
 
-**Verification.** The certificate named by `info`/`x5u` is fetched over HTTPS only, after an SSRF check (loopback, private, link-local/metadata, CGNAT, multicast, ULA, documentation and mapped forms are refused; the connection goes to the vetted address; no redirects; body and time limits), validated to the trust anchors, and cached. The repository's HTTPS certificate and web-PKI chain must be ECDSA P-384 / SHA-384 (TLS 1.2 or 1.3). **A public STI certificate repository that serves an RSA or P-256 web-PKI chain cannot be fetched from, and calls signed with its certificates fail verification (436 with `reject`).** Check each repository you depend on before upgrading. There is no override (accepted risk, POA&M-404). Such refusals log a warning naming the repository host (at most once a minute). The STI certificate itself may still be P-256 (ES256). A cache miss waits up to `cert_fetch_timeout_ms`. The result sets `verstat` on the B-leg P-Asserted-Identity URI (on the From only when there is no PAI), is passed to `[vps.stir_shaken]` screening (so `mode = "enforce"` with `minimum_attestation` can block), and is recorded in the CDR. `reject` answers 436 Bad Identity Info (bad info / certificate unobtainable), 437 Unsupported Credential (untrusted certificate / algorithm), 403 Stale Date (`iat` outside `max_passport_age_secs`) or 438 Invalid Identity Header (any other failure), with `Reason: SIP;cause=<code>;text="..."`; 428 Use Identity Header with `require_identity` when there is no SHAKEN Identity header. `ppt=div` PASSporTs are ignored (RFC 8946 is not implemented), so with `require_identity` an INVITE carrying only `div` Identity headers gets 428. An `x5u` URL with a fragment (`#...`) is refused (436 with `reject`). One SIP source runs at most 2 concurrent certificate fetches per repository host (4 per host in all); over that the call takes the `cert-fetch-busy` path. There is no replay cache and no revocation checking. National-format numbers (no leading `+`) are compared and signed as received, without country-code normalisation (POA&M-44). `orig` is accepted if it matches either the PAI or the From (POA&M-45). Identity headers from a trunk with `strip_inbound_identity = false` are relayed whatever the verification result (POA&M-42).
+**Verification.** The certificate named by `info`/`x5u` is fetched over HTTPS only, after an SSRF check (loopback, private, link-local/metadata, CGNAT, multicast, ULA, documentation and mapped forms are refused; the connection goes to the vetted address; no redirects; body and time limits), validated to the trust anchors, and cached. The repository's HTTPS certificate and web-PKI chain must be ECDSA P-384 / SHA-384 (TLS 1.2 or 1.3). **A public STI certificate repository that serves an RSA or P-256 web-PKI chain cannot be fetched from, and calls signed with its certificates fail verification (436 with `reject`).** Check each repository you depend on before upgrading. There is no override (accepted risk, POA&M-404). Such refusals log a warning naming the repository host (at most once a minute). The STI certificate itself may still be P-256 (ES256). A cache miss waits up to `cert_fetch_timeout_ms`. The result sets `verstat` on the B-leg P-Asserted-Identity URI (on the From only when there is no PAI; `TN-Validation-Passed` only on a value with the verified number, see "Which caller number is verified"), is passed to `[vps.stir_shaken]` screening (so `mode = "enforce"` with `minimum_attestation` can block), and is recorded in the CDR. `reject` answers 436 Bad Identity Info (bad info / certificate unobtainable), 437 Unsupported Credential (untrusted certificate / algorithm), 403 Stale Date (`iat` outside `max_passport_age_secs`) or 438 Invalid Identity Header (any other failure), with `Reason: SIP;cause=<code>;text="..."`; 428 Use Identity Header with `require_identity` when there is no SHAKEN Identity header. `ppt=div` PASSporTs are ignored (RFC 8946 is not implemented), so with `require_identity` an INVITE carrying only `div` Identity headers gets 428. An `x5u` URL with a fragment (`#...`) is refused (436 with `reject`). One SIP source runs at most 2 concurrent certificate fetches per repository host (4 per host in all); over that the call takes the `cert-fetch-busy` path. There is no replay cache and no revocation checking. National-format numbers (no leading `+`) are compared and signed as received, without country-code normalisation (POA&M-44). Identity headers from a trunk with `strip_inbound_identity = false` are relayed whatever the verification result (POA&M-42).
+
+**Which caller number is verified (changed 2026-12-29).** The SBC compares the number in the PASSporT (`orig`) with one number only, the one the INVITE asserts:
+
+1. the first P-Asserted-Identity value whose number starts with `+` (tel or SIP URI);
+2. else the first other `tel:` URI, or SIP URI with `user=phone`;
+3. else the first P-Asserted-Identity value that has only digits;
+4. else, when no P-Asserted-Identity value is a number, the From.
+
+If the PASSporT covers any other number, for example only the From although a P-Asserted-Identity is present, verification fails and the trunk's `failure_policy` applies: with `mark` the call goes on with `TN-Validation-Failed`, with `reject` it gets 438. A trunk that sends a P-Asserted-Identity but signs only the From number now fails verification, so check your trunks before you use `reject`. If one P-Asserted-Identity value cannot be read, the INVITE asserts no caller number and verification does not pass either.
+
+`TN-Validation-Passed` is written only on a header value that carries the verified number, never on the SBC's own From. Calls to registered phones and to trunks with `sign = false` get no added P-Asserted-Identity, so a phone that shows a "verified" mark from the From no longer shows it.
 
 `[stir_shaken]` and its `signing`, `attestation` and `verification` tables reject unknown keys. A deprecated flat key that disagrees with its nested replacement (including `max_passport_age_secs` and `default_attestation`) is an error.
 
@@ -2483,7 +2595,7 @@ Available gRPC services and their wiring state:
 - **SystemService** — `GetVersion`, `GetStats`, `GetMetrics`, `ReloadTls`, `GetTlsStatus` wired; `Shutdown` returns `UNIMPLEMENTED`
 - **Health** — standard gRPC health check (includes cluster components with `--features cluster`)
 - **TrunkHealthService** — List trunk health and registration status (reads from in-process monitor or `sbc-trunk-agent` snapshot, transparently)
-- **TrunkStatusPublishService** — Receives status snapshots from `sbc-trunk-agent` (consumed by the agent pod, not by operators directly)
+- **TrunkStatusPublishService** — Receives status snapshots from `sbc-trunk-agent` (consumed by the agent pod, not by operators directly); served by every build with `--features grpc`, also together with `cluster` or `grpc-reflection`
 - **TrunkSyncService**, **DialPlanSyncService**, **DidMappingSyncService**, **SbcSyncService** — push trunk-group / dial-plan / DID / partition-CSS-route-pattern-route-list changes from `sbc-api-server` into the live router
 - **ClusterService** (with `--features cluster`) — `GetClusterStatus`, `ListNodes`, `GetNodeStatus`, `DrainNode`, `WatchCluster` wired; `InitiateFailover` and `UndoFailover` return `UNIMPLEMENTED`
 

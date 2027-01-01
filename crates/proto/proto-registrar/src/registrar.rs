@@ -6,7 +6,12 @@ use crate::authentication::{AuthChallenge, AuthCredentials, AuthResult, Authenti
 use crate::binding::Binding;
 use crate::error::{RegistrarError, RegistrarResult};
 use crate::location::LocationService;
-use crate::{DEFAULT_EXPIRES, MAX_CONTACTS_PER_AOR, MAX_EXPIRES, MIN_EXPIRES};
+use crate::{
+    DEFAULT_EXPIRES, EVICT_PER_REGISTER, MAX_CONTACTS_PER_AOR, MAX_CONTACTS_PER_REGISTER,
+    MAX_EXPIRES, MIN_EXPIRES,
+};
+use std::collections::HashSet;
+use std::time::Instant;
 
 /// Registrar operation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -461,6 +466,26 @@ fn contact_binding_key(contact: &ContactInfo) -> String {
     }
 }
 
+/// Reason to refuse the Contact set of a REGISTER with 400, if there is one.
+///
+/// `Contact: *` removes all bindings, so it stands alone and with an expiry
+/// of zero. `Expires` has to be there: without it the default expiry applies.
+// RFC 3261 §10.2.2: "*" MUST NOT be used unless Expires is 0; §10.3 step 6:
+// otherwise, or with additional Contacts, 400 and no further steps.
+// NIST 800-53 Rev5: SI-10 (Information Input Validation), SC-5 (contact limit)
+fn contacts_refusal(request: &RegisterRequest) -> Option<&'static str> {
+    if request.contacts.len() > MAX_CONTACTS_PER_REGISTER {
+        return Some("Bad Request: too many contacts");
+    }
+    if !request.contacts.iter().any(|c| c.uri == "*") {
+        return None;
+    }
+    let removes_all = request.contacts.len() == 1
+        && request.expires == Some(0)
+        && request.contacts.iter().all(|c| c.expires.unwrap_or(0) == 0);
+    (!removes_all).then_some("Bad Request: wildcard contact must be alone, with zero expiry")
+}
+
 impl Registrar {
     /// Creates a new registrar.
     pub fn new(config: RegistrarConfig) -> Self {
@@ -491,17 +516,45 @@ impl Registrar {
     }
 
     /// Processes a REGISTER request.
+    ///
+    /// The response is 400, and nothing is stored, when the request has more
+    /// than [`MAX_CONTACTS_PER_REGISTER`] contacts, or uses `Contact: *` with
+    /// another contact or without an expiry of zero.
     pub fn process_register(
         &mut self,
         request: &RegisterRequest,
     ) -> RegistrarResult<RegisterResponse> {
+        if let Some(refused) = self.prepare_register(request) {
+            return Ok(refused);
+        }
+        self.apply_register(request)
+    }
+
+    /// Checks the contacts of `request`; `Some(response)` is the 400 to send.
+    /// If they are valid, evicts expired bindings, those of this AOR first,
+    /// so that only live ones are counted against the limits.
+    ///
+    /// ## NIST 800-53 Rev5: SC-5 (Denial-of-Service Protection)
+    fn prepare_register(&mut self, request: &RegisterRequest) -> Option<RegisterResponse> {
+        if let Some(reason) = contacts_refusal(request) {
+            return Some(RegisterResponse::error(400, reason));
+        }
+        let now = Instant::now();
+        // Only the bindings left matter here, not how many were evicted.
+        let _ = self.location.prune_aor(&request.aor, now);
+        let _ = self.location.evict_expired(now, EVICT_PER_REGISTER);
+        None
+    }
+
+    /// Applies a REGISTER request that `prepare_register` accepted.
+    fn apply_register(&mut self, request: &RegisterRequest) -> RegistrarResult<RegisterResponse> {
         // Check if this is a fetch (no contacts)
         if request.contacts.is_empty() {
             return Ok(self.fetch_bindings(&request.aor));
         }
 
         // Check for wildcard removal (Contact: *)
-        if request.contacts.len() == 1 && request.contacts[0].uri == "*" {
+        if request.contacts.iter().any(|c| c.uri == "*") {
             return Ok(self.remove_all_bindings(request));
         }
 
@@ -544,31 +597,26 @@ impl Registrar {
     /// the write path (`add_or_update_binding` / `LocationService::add_binding`)
     /// uses, so a contact counted 0 never creates a stored binding. Contacts
     /// sharing a key within the request count once. Contacts whose effective
-    /// expiry is 0, a query (no Contact) and `Contact: *` add nothing.
+    /// expiry is 0, a query (no Contact), `Contact: *` and a request that
+    /// `process_register` refuses with 400 add nothing.
     /// Removals in the same request are not netted off, so the count may
     /// over-state but never under-states the bindings actually added.
     pub fn new_binding_count(&self, request: &RegisterRequest) -> usize {
-        if request.contacts.is_empty()
-            || (request.contacts.len() == 1 && request.contacts[0].uri == "*")
-        {
+        if contacts_refusal(request).is_some() {
             return 0;
         }
-        let existing = self.location.get_bindings(&request.aor).unwrap_or(&[]);
-        let mut seen: Vec<String> = Vec::with_capacity(request.contacts.len());
-        let mut added = 0;
-        for contact in &request.contacts {
-            if self.calculate_expires(contact.expires, request.expires) == 0 {
-                continue;
-            }
-            let key = contact_binding_key(contact);
-            let bound = existing.iter().any(|b| b.binding_key() == key);
-            if bound || seen.contains(&key) {
-                continue;
-            }
-            seen.push(key);
-            added += 1;
-        }
-        added
+        let bindings = self.location.get_bindings(&request.aor).unwrap_or(&[]);
+        let existing: HashSet<String> = bindings.iter().map(Binding::binding_key).collect();
+        // At most MAX_CONTACTS_PER_REGISTER keys, checked above. A valid
+        // `Contact: *` has an effective expiry of 0.
+        let added: HashSet<String> = request
+            .contacts
+            .iter()
+            .filter(|c| self.calculate_expires(c.expires, request.expires) > 0)
+            .map(contact_binding_key)
+            .filter(|key| !existing.contains(key))
+            .collect();
+        added.len()
     }
 
     /// Fetches current bindings for an AOR.
@@ -578,13 +626,9 @@ impl Registrar {
         RegisterResponse::ok(bindings)
     }
 
-    /// Removes all bindings for an AOR.
+    /// Removes all bindings for an AOR. `contacts_refusal` has checked that
+    /// the expiry is zero.
     fn remove_all_bindings(&mut self, request: &RegisterRequest) -> RegisterResponse {
-        // Wildcard removal requires expires=0
-        if request.expires != Some(0) {
-            return RegisterResponse::error(400, "Bad Request");
-        }
-
         let _ = self.location.remove_all_bindings(&request.aor);
         RegisterResponse::ok(Vec::new())
     }
@@ -605,8 +649,11 @@ impl Registrar {
         // same Call-ID/CSeq ordering `Binding::refresh` enforces before the
         // whole-binding replacement, so a stale/replayed REGISTER cannot
         // overwrite a newer flow.
-        if let Some(existing) = self.location.get_binding_by_key_mut(&request.aor, &key)
-            && existing.contact_uri() != contact.uri
+        let bindings = self.location.get_bindings(&request.aor).unwrap_or(&[]);
+        let existing = bindings.iter().find(|b| b.binding_key() == key);
+        let same_uri = existing.is_some_and(|b| b.contact_uri() == contact.uri);
+        if let Some(existing) = existing
+            && !same_uri
             && existing.call_id() == request.call_id
             && request.cseq <= existing.cseq()
         {
@@ -615,17 +662,22 @@ impl Registrar {
                 reason: format!("CSeq {} not higher than {}", request.cseq, existing.cseq()),
             });
         }
-        if let Some(existing) = self
-            .location
-            .get_binding_by_key_mut(&request.aor, &key)
-            .filter(|b| b.contact_uri() == contact.uri)
-        {
+        if same_uri {
             // Update existing binding
-            existing.refresh(&request.call_id, request.cseq, expires)?;
-
-            if let Some(q) = contact.q_value {
-                existing.set_q_value(q);
-            }
+            let refresh = |existing: &mut Binding| {
+                existing.refresh(&request.call_id, request.cseq, expires)?;
+                if let Some(q) = contact.q_value {
+                    existing.set_q_value(q);
+                }
+                Ok(())
+            };
+            self.location
+                .update_binding_by_key(&request.aor, &key, refresh)
+                .unwrap_or_else(|| {
+                    Err(RegistrarError::BindingNotFound {
+                        contact: contact.uri.clone(),
+                    })
+                })?;
         } else {
             // Create new binding
             let mut binding =
@@ -752,6 +804,11 @@ impl AuthenticatedRegistrar {
     /// `Ok(None)` is returned, so the caller can answer (e.g. 503) knowing
     /// the identity was authenticated.
     ///
+    /// A contact set that [`Registrar::process_register`] refuses is answered
+    /// with 400 before `admit` is called. Expired bindings never cause a
+    /// refusal: before the count they are evicted, or at least as many slots
+    /// are freed as one REGISTER can use.
+    ///
     /// ## NIST 800-53 Rev5: SC-5 (Denial-of-Service Protection)
     pub fn process_register_with_admission<F>(
         &mut self,
@@ -764,11 +821,14 @@ impl AuthenticatedRegistrar {
         if let Some(denied) = self.authenticate(request) {
             return Ok(Some(denied));
         }
+        if let Some(refused) = self.registrar.prepare_register(request) {
+            return Ok(Some(refused));
+        }
         let new = self.registrar.new_binding_count(request);
         if new > 0 && !admit(self.registrar.total_bindings(), new) {
             return Ok(None);
         }
-        self.registrar.process_register(request).map(Some)
+        self.registrar.apply_register(request).map(Some)
     }
 
     /// Runs digest authentication; `Some(response)` is the 401/403 to send.
@@ -819,6 +879,14 @@ impl AuthenticatedRegistrar {
         let bindings_removed = self.registrar.cleanup_expired();
         let nonces_removed = self.authenticator.cleanup_expired();
         bindings_removed + nonces_removed
+    }
+
+    /// Removes the bindings that have expired at `now`, for at most
+    /// `max_aors` AORs; see [`LocationService::evict_expired`].
+    ///
+    /// Returns the number of removed bindings.
+    pub fn evict_expired(&mut self, now: Instant, max_aors: usize) -> usize {
+        self.registrar.location.evict_expired(now, max_aors)
     }
 
     /// Returns the total number of bindings.

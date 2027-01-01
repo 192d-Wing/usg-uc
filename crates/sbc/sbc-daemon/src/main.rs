@@ -173,15 +173,38 @@ fn main() {
             Ok(mut runtime) => {
                 if let Err(e) = runtime.run().await {
                     tracing::error!("Fatal error: {e}");
-                    std::process::exit(1);
+                    exit_after_audit(1).await;
                 }
             }
             Err(e) => {
                 tracing::error!("Initialization failed: {e}");
-                std::process::exit(e.exit_code());
+                exit_after_audit(e.exit_code()).await;
             }
         }
     });
+}
+
+/// Longest wait for the audit queue before the process exits on an error.
+const AUDIT_FLUSH_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Ends the process with `code` once the queued audit records are written,
+/// or after [`AUDIT_FLUSH_LIMIT`]: the audit writer has its own thread, which
+/// `exit` would stop with records still in the queue. The exits before the
+/// runtime starts do not need this, since [`Runtime::new`] starts the audit
+/// trail.
+///
+/// ## NIST 800-53 Rev5: AU-5, AU-12
+async fn exit_after_audit(code: i32) -> ! {
+    // `flush` blocks, so it runs off the async workers. The outer limit also
+    // covers the wait for a free blocking thread.
+    let flush = tokio::task::spawn_blocking(|| uc_audit::flush(AUDIT_FLUSH_LIMIT));
+    if !matches!(
+        tokio::time::timeout(AUDIT_FLUSH_LIMIT, flush).await,
+        Ok(Ok(true))
+    ) {
+        tracing::error!("Audit queue not drained before exit; audit records may be lost");
+    }
+    std::process::exit(code)
 }
 
 /// Reads only the `[logging]` section of the configuration file so the
