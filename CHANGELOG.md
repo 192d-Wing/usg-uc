@@ -377,6 +377,10 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
   the CA of `sbcDaemon.trunkTls` in the agent. Without a CA the agent does not
   ping `tls` trunks. A trunk without a `port` is pinged on the default port of
   its protocol (5061 for `tls`).
+- **SBC:** when a call with `Privacy: user` fails over to another trunk, its
+  CANCEL, ACK and BYE carry the anonymous From of the INVITE (RFC 3261 §9.1).
+  Before, they carried the From without privacy, which a header rule may have
+  set to the caller's number.
 - **CDR:** a file name that retention has freed is not used again in the same
   second. The newest file could sort as the oldest, so `sbc-cli cdrs verify`
   failed in name order and retention deleted it first. This needs more file
