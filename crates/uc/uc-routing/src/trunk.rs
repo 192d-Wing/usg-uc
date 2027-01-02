@@ -4,6 +4,10 @@ use crate::{DEFAULT_PRIORITY, DEFAULT_WEIGHT};
 use std::collections::HashMap;
 use std::time::Instant;
 
+/// Longest cooldown, one year. Keeps its end within what [`Instant`] can hold
+/// for any configured `cooldown_secs`.
+const MAX_COOLDOWN: std::time::Duration = std::time::Duration::from_hours(365 * 24);
+
 /// Trunk state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TrunkState {
@@ -267,6 +271,15 @@ impl TrunkConfig {
         self
     }
 
+    /// Whether calls reach both at the same address in the same way.
+    fn same_peer(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.protocol == other.protocol
+            && self.tls_name() == other.tls_name()
+            && self.tls_client_cert == other.tls_client_cert
+    }
+
     /// Name the trunk's TLS certificate is verified against.
     pub fn tls_name(&self) -> &str {
         self.tls_server_name.as_deref().unwrap_or(&self.host)
@@ -430,6 +443,33 @@ impl Trunk {
         self.state = TrunkState::Disabled;
     }
 
+    /// Takes over what `old`, the trunk of the same ID that this one
+    /// replaces, has learned. Its calls go on and give their slots back here,
+    /// so they are counted whatever has changed. Statistics, cooldown and
+    /// reachability belong to the address and stay behind with it. A running
+    /// cooldown also ends when `cooldown_secs` was changed. A disabled trunk
+    /// stays disabled.
+    ///
+    /// ## NIST 800-53 Rev5: SC-5 (Denial-of-Service Protection)
+    fn take_over(&mut self, old: &Self) {
+        if !self.config.same_peer(&old.config) {
+            self.stats.active_calls = old.stats.active_calls;
+            return;
+        }
+        self.stats = old.stats.clone();
+        if self.state != TrunkState::Available {
+            return;
+        }
+        match old.state() {
+            TrunkState::Failed => self.state = TrunkState::Failed,
+            TrunkState::Cooldown if self.config.cooldown_secs == old.config.cooldown_secs => {
+                self.state = TrunkState::Cooldown;
+                self.cooldown_until = old.cooldown_until;
+            }
+            _ => {}
+        }
+    }
+
     /// Records a call attempt (takes one of the `max_calls` slots).
     pub fn start_call(&mut self) {
         self.stats.active_calls = self.stats.active_calls.saturating_add(1);
@@ -479,9 +519,9 @@ impl Trunk {
     /// Like [`Self::start_cooldown`] but for `duration` instead of
     /// `cooldown_secs` (e.g. the trunk's `Retry-After`, RFC 3261 §21.5.4).
     pub fn start_cooldown_for(&mut self, duration: std::time::Duration) {
-        if matches!(self.state, TrunkState::Available | TrunkState::Busy) {
-            self.state = TrunkState::Cooldown;
-            self.cooldown_until = Some(Instant::now() + duration);
+        // `state()`, because one that has expired is still stored.
+        if matches!(self.state(), TrunkState::Available | TrunkState::Busy) {
+            self.enter_cooldown(duration);
         }
     }
 
@@ -518,17 +558,19 @@ impl Trunk {
         // Check if we need to enter cooldown. A disabled or probe-failed
         // trunk stays in that state (cooldown would expire it to Available).
         if self.stats.consecutive_failures >= self.config.max_failures
-            && matches!(self.state, TrunkState::Available | TrunkState::Busy)
+            && matches!(self.state(), TrunkState::Available | TrunkState::Busy)
         {
-            self.enter_cooldown();
+            self.enter_cooldown(std::time::Duration::from_secs(self.config.cooldown_secs));
         }
     }
 
-    /// Enters cooldown state.
-    fn enter_cooldown(&mut self) {
+    /// Enters cooldown state. The failures that led to it are dealt with, so
+    /// it takes `max_failures` new ones to start the next: a trunk that has
+    /// recovered is not taken out by a single failed call.
+    fn enter_cooldown(&mut self, duration: std::time::Duration) {
         self.state = TrunkState::Cooldown;
-        self.cooldown_until =
-            Some(Instant::now() + std::time::Duration::from_secs(self.config.cooldown_secs));
+        self.cooldown_until = Instant::now().checked_add(duration.min(MAX_COOLDOWN));
+        self.stats.consecutive_failures = 0;
     }
 
     /// Resets the trunk state.
@@ -682,6 +724,18 @@ impl TrunkGroup {
         }
         if !is_tls {
             self.non_tls_count = self.non_tls_count.saturating_add(1);
+        }
+    }
+
+    /// Takes over the call counts and the health of the trunks of `old`, the
+    /// group that this one replaces (see [`Trunk`]).
+    ///
+    /// ## NIST 800-53 Rev5: SC-5 (Denial-of-Service Protection)
+    pub(crate) fn take_over(&mut self, old: &Self) {
+        for (id, trunk) in &mut self.trunks {
+            if let Some(old) = old.trunks.get(id) {
+                trunk.take_over(old);
+            }
         }
     }
 
@@ -1148,6 +1202,57 @@ mod tests {
         trunk.start_call();
         // max_calls + reserve reached: emergency skipped too.
         assert!(!trunk.is_usable_for(Admission::Emergency));
+    }
+
+    #[test]
+    fn a_trunk_cools_down_again_after_a_cooldown_has_expired() {
+        let config = TrunkConfig::new("t", "t.example.com").with_max_failures(1);
+        let expired = || {
+            let mut trunk = Trunk::new(config.clone());
+            trunk.start_cooldown_for(std::time::Duration::ZERO);
+            assert!(trunk.is_usable());
+            trunk
+        };
+        let mut answered_503 = expired();
+        answered_503.start_cooldown();
+        assert_eq!(answered_503.state(), TrunkState::Cooldown);
+        let mut failed = expired();
+        failed.note_failure();
+        assert_eq!(failed.state(), TrunkState::Cooldown);
+        // One that runs is not made longer.
+        let until = failed.cooldown_until();
+        failed.start_cooldown_for(std::time::Duration::from_secs(3600));
+        assert_eq!(failed.cooldown_until(), until);
+    }
+
+    #[test]
+    fn a_huge_cooldown_time_does_not_panic() {
+        let config = TrunkConfig::new("t", "t.example.com").with_cooldown_secs(u64::MAX);
+        let mut trunk = Trunk::new(config);
+        trunk.start_cooldown();
+        assert_eq!(trunk.state(), TrunkState::Cooldown);
+        assert!(trunk.cooldown_until().is_some());
+    }
+
+    /// NIST 800-53 Rev5: CP-8 — also for the emergency calls of a site with
+    /// one trunk.
+    #[test]
+    fn every_cooldown_takes_max_failures_new_failures() {
+        let config = TrunkConfig::new("t", "t.example.com")
+            .with_max_failures(3)
+            .with_cooldown_secs(0);
+        let mut trunk = Trunk::new(config);
+        for _ in 0..3 {
+            trunk.note_failure();
+        }
+        assert!(trunk.cooldown_until().is_some());
+        assert!(trunk.is_usable(), "a cooldown of 0 s has expired");
+        trunk.config.cooldown_secs = 60;
+        trunk.note_failure();
+        trunk.note_failure();
+        assert!(trunk.is_usable());
+        trunk.note_failure();
+        assert_eq!(trunk.state(), TrunkState::Cooldown);
     }
 
     #[test]

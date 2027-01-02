@@ -108,6 +108,103 @@ async fn a_created_edited_or_deleted_trunk_is_pinged_as_it_is_now() {
     assert!(monitor.get_all_status().await.is_empty());
 }
 
+/// Starts `change` while the stack is busy half-way through it, and gives
+/// it up there.
+async fn give_up(f: &Fixture, change: impl Future<Output = ()>) {
+    let busy = f.state.remote_trunk_status.write().await;
+    let given_up = tokio::time::timeout(Duration::from_secs(1), change).await;
+    assert!(given_up.is_err());
+    drop(busy);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
+
+/// NIST 800-53 Rev5: CM-3, CP-8, SI-17 — a caller that gives up half-way
+/// leaves the change whole.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_is_given_up_is_still_applied_whole() {
+    let f = in_process();
+    let registrar = f.state.trunk_registrar.clone().unwrap();
+    let registered = |port| {
+        let mut trunk = trunk("t", port);
+        trunk["register_enabled"] = true.into();
+        trunk
+    };
+    let ((_a, old), (_b, new)) = (silent_peer().await, silent_peer().await);
+    save(&f, &[registered(old)]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    give_up(&f, save(&f, &[registered(new)])).await;
+    let status = registrar.get_status("t").await.expect("it registers");
+    assert_eq!(status.registrar, format!("127.0.0.1:{new}"));
+    let monitor = f.state.trunk_monitor.clone().unwrap();
+    assert_eq!(monitor.get_all_status().await.len(), 1);
+
+    let mut second = registered(old);
+    second["id"] = "u".into();
+    save(&f, &[registered(new), second]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(registrar.get_all_status().await.len(), 2);
+    let audit = uc_audit::capture::start();
+    give_up(&f, delete(&f)).await;
+    assert!(registrar.get_all_status().await.is_empty());
+    assert!(monitor.get_all_status().await.is_empty());
+    assert!(!f.stack().has_trunk("t").await);
+    let removals = audit.events();
+    let removals = removals.iter().filter(|event| {
+        matches!(event, uc_audit::AuditEvent::ConfigurationChange(c)
+            if c.description.contains("RemoveTrunkGroup") && c.description.ends_with("outcome=ok"))
+    });
+    assert_eq!(removals.count(), 1);
+}
+
+/// A stop that was cut off does not look like a running trunk: saving the
+/// same settings starts its services again.
+#[tokio::test(start_paused = true)]
+async fn services_start_again_after_a_stop_that_was_cut_off() {
+    let f = in_process();
+    let (_peer, port) = silent_peer().await;
+    let monitor = f.state.trunk_monitor.clone().unwrap();
+    save(&f, &[trunk("t", port)]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stack = f.stack();
+    give_up(
+        &f,
+        crate::trunk_services::remove_group(&f.state, stack, "g"),
+    )
+    .await;
+    assert!(monitor.get_all_status().await.is_empty());
+    save(&f, &[trunk("t", port)]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(monitor.get_all_status().await.len(), 1);
+}
+
+/// A save puts a trunk back into use that is no longer known to be down.
+#[tokio::test(start_paused = true)]
+async fn a_save_corrects_a_trunk_that_was_left_down() {
+    let f = external();
+    save(&f, &[trunk("t", 5060)]).await;
+    f.stack().set_trunk_reachable("t", false).await;
+    save(&f, &[trunk("t", 5060)]).await;
+    assert_eq!(state_of(&f, "t").await, TrunkState::Available);
+}
+
+/// NIST 800-53 Rev5: SC-5 — `max_calls` also holds after a save.
+#[tokio::test(start_paused = true)]
+async fn a_save_keeps_the_count_of_the_calls_in_progress() {
+    let f = in_process();
+    let (_peer, port) = silent_peer().await;
+    save(&f, &[trunk("t", port)]).await;
+    let router = f.stack().router().unwrap();
+    assert!(router.write().await.acquire_trunk("g", "t").is_some());
+    let mut edited = trunk("t", port);
+    edited["max_calls"] = 1.into();
+    for trunk in [trunk("t", port), edited] {
+        save(&f, &[trunk]).await;
+        assert_eq!(router.read().await.trunk_active_calls("g", "t"), Some(1));
+    }
+    assert!(router.write().await.acquire_trunk("g", "t").is_none());
+}
+
 /// Also a trunk that the edit takes out of the group, whose id the new
 /// document does not name.
 #[tokio::test(start_paused = true)]

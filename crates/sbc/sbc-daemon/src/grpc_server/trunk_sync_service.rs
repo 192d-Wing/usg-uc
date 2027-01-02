@@ -19,9 +19,9 @@ use sbc_grpc_api::sbc::{
     SyncTrunkGroupResponse,
 };
 use tonic::{Request, Response, Status};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
-use crate::api_server::AppState;
+use crate::api_server::{AppState, TrunkGroupError};
 
 /// TrunkSyncService implementation.
 pub struct TrunkSyncServiceImpl {
@@ -40,6 +40,36 @@ impl TrunkSyncServiceImpl {
     pub const fn new(state: Arc<AppState>) -> Self {
         Self { state }
     }
+}
+
+/// The name of the removal in the audit trail.
+const REMOVE_RPC: &str = "TrunkSyncService/RemoveTrunkGroup";
+
+/// Takes a trunk group out of both routers, stops its trunks' services and
+/// audits the removal.
+async fn remove_group(state: &AppState, admin: String, group_id: &str) {
+    // Also clear from the SbcRouter for symmetry with the REST
+    // delete handler — keeps both internal routers in step even
+    // when only the SIP-stack sync was requested.
+    let in_sbc_router = if let Some(sbc) = state.sbc_router() {
+        sbc.write().await.remove_route_group(group_id);
+        true
+    } else {
+        false
+    };
+    let in_sip_router = if let Some(ref sip_stack) = state.sip_stack {
+        crate::trunk_services::remove_group(state, sip_stack, group_id).await;
+        true
+    } else {
+        false
+    };
+    let applied = in_sbc_router || in_sip_router;
+    super::admin_audit::audit_admin_rpc(
+        admin,
+        REMOVE_RPC,
+        group_id,
+        super::admin_audit::AdminOutcome::applied(applied),
+    );
 }
 
 #[tonic::async_trait]
@@ -68,7 +98,10 @@ impl TrunkSyncService for TrunkSyncServiceImpl {
                     crate::api_server::sync_trunk_group_to_router(&self.state, &group_json).await
                 {
                     warn!(group_id, error = %e, "trunk group rejected");
-                    return Err(Status::invalid_argument(e));
+                    return Err(match e {
+                        TrunkGroupError::Refused(reason) => Status::invalid_argument(reason),
+                        TrunkGroupError::Unfinished => Status::internal(e.to_string()),
+                    });
                 }
                 Ok(Response::new(SyncTrunkGroupResponse {
                     synced: true,
@@ -97,28 +130,19 @@ impl TrunkSyncService for TrunkSyncServiceImpl {
         let group_id = req.group_id;
         info!(group_id, "gRPC RemoveTrunkGroup");
 
-        // Also clear from the SbcRouter for symmetry with the REST
-        // delete handler — keeps both internal routers in step even
-        // when only the SIP-stack sync was requested.
-        let in_sbc_router = if let Some(sbc) = self.state.sbc_router() {
-            sbc.write().await.remove_route_group(&group_id);
-            true
-        } else {
-            false
-        };
-        let in_sip_router = if let Some(ref sip_stack) = self.state.sip_stack {
-            crate::trunk_services::remove_group(&self.state, sip_stack, &group_id).await;
-            true
-        } else {
-            false
-        };
-        let applied = in_sbc_router || in_sip_router;
-        super::admin_audit::audit_admin_rpc(
-            admin,
-            "TrunkSyncService/RemoveTrunkGroup",
-            &group_id,
-            super::admin_audit::AdminOutcome::applied(applied),
-        );
+        // In a task of its own: a caller that gives up must not leave a group
+        // half removed, or its removal unaudited.
+        // NIST 800-53 Rev5: AC-3, AU-2, CM-3, SI-17
+        let state = Arc::clone(&self.state);
+        let (caller, group) = (admin.clone(), group_id.clone());
+        let removal = tokio::spawn(async move { remove_group(&state, caller, &group).await });
+        if let Err(e) = removal.await {
+            error!(group_id, error = %e, "Trunk group removal did not finish");
+            let status = Status::internal("the trunk group removal did not finish");
+            let outcome = super::admin_audit::AdminOutcome::Failed(&status);
+            super::admin_audit::audit_admin_rpc(admin, REMOVE_RPC, &group_id, outcome);
+            return Err(status);
+        }
         Ok(Response::new(RemoveTrunkGroupResponse {
             success: true,
             message: "removed from SIP router".to_string(),

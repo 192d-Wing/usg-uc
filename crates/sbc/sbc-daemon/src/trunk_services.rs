@@ -25,7 +25,7 @@ struct Tracked {
     /// The trunk group that has the trunk.
     group: String,
     /// What its services were started from; `None` for a trunk of the
-    /// configuration file. Holds the trunk's SIP password: never log it.
+    /// configuration file, or one being stopped. Holds the trunk's SIP password: never log it.
     config: Option<Value>,
 }
 
@@ -88,7 +88,7 @@ impl TrunkServices {
 /// with `group_json`. The caller holds the trunk-sync guard.
 ///
 /// A trunk that did not change keeps its services, and is down in the rebuilt
-/// router group if it was down before. A new or changed one gets new services
+/// router group if its last ping results say so. A new or changed one gets new services
 /// and is usable until its first ping result.
 pub async fn refresh(state: &Arc<AppState>, stack: &SipStack, group: &str, group_json: &Value) {
     let trunks = group_json.get("trunks").and_then(Value::as_array);
@@ -104,9 +104,8 @@ pub async fn refresh(state: &Arc<AppState>, stack: &SipStack, group: &str, group
     }
     for (id, trunk) in trunks {
         if state.trunk_services.is_running(group, id, trunk) {
-            if is_known_down(state, id).await {
-                stack.set_trunk_reachable(id, false).await;
-            }
+            let down = is_known_down(state, id).await;
+            stack.set_trunk_reachable(id, !down).await;
             continue;
         }
         stop(state, stack, id).await;
@@ -145,6 +144,11 @@ async fn stop_group(state: &AppState, stack: &SipStack, group: &str) {
 
 /// Stops the services of a trunk and forgets what they learned about it.
 async fn stop(state: &AppState, stack: &SipStack, trunk: &str) {
+    // From here on it does not count as running with that configuration, but
+    // is still known, so that a later change stops what is left of it.
+    if let Some(tracked) = state.trunk_services.lock().get_mut(trunk) {
+        tracked.config = None;
+    }
     if let Some(ref monitor) = state.trunk_monitor {
         monitor.stop_trunk(trunk).await;
     }

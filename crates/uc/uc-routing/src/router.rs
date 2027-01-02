@@ -270,10 +270,15 @@ impl Router {
     }
 
     /// Adds a trunk group. The effective `require_tls` policy is the group's
-    /// own flag ORed with the global default.
+    /// own flag ORed with the global default. A group that replaces one of the
+    /// same ID takes over the call counts and the health of its trunks (see
+    /// [`TrunkGroup::take_over`]).
     pub fn add_trunk_group(&mut self, mut group: TrunkGroup) {
         if self.require_tls_default {
             group.set_require_tls(true);
+        }
+        if let Some(old) = self.trunk_groups.remove(group.id()) {
+            group.take_over(&old);
         }
         self.trunk_groups.insert(group.id().to_string(), group);
     }
@@ -890,6 +895,7 @@ impl Default for Router {
 mod tests {
     use super::*;
     use crate::dialplan::{DialPattern, DialPlanEntry, NumberTransform};
+    use crate::trunk::TrunkState;
     use crate::trunk::{Trunk, TrunkConfig};
 
     fn setup_test_router() -> Router {
@@ -1147,6 +1153,79 @@ mod tests {
         ));
         router.release_trunk("g", "a", TrunkOutcome::Abandoned);
         assert_eq!(router.route("1").unwrap().trunk_id, "a");
+    }
+
+    /// NIST 800-53 Rev5: SC-5 — saving a group does not lift `max_calls`.
+    #[test]
+    fn a_replaced_group_still_counts_the_calls_in_progress() {
+        let group = |host: &str, max_calls| {
+            let config = TrunkConfig::new("a", host).with_max_calls(max_calls);
+            let mut group = TrunkGroup::new("g", "G");
+            group.add_trunk(Trunk::new(config));
+            group
+        };
+        let mut router = Router::with_defaults();
+        router.add_trunk_group(group("one.example.com", 2));
+        assert!(router.acquire_trunk("g", "a").is_some());
+        assert!(router.acquire_trunk("g", "a").is_some());
+        // Also when the trunk has a new address or a lower limit.
+        for (host, max_calls) in [
+            ("one.example.com", 2),
+            ("two.example.com", 2),
+            ("two.example.com", 1),
+        ] {
+            router.add_trunk_group(group(host, max_calls));
+            assert_eq!(router.trunk_active_calls("g", "a"), Some(2));
+            assert!(router.acquire_trunk("g", "a").is_none());
+        }
+        router.release_trunk("g", "a", TrunkOutcome::Abandoned);
+        assert!(router.acquire_trunk("g", "a").is_none());
+        router.release_trunk("g", "a", TrunkOutcome::Abandoned);
+        assert!(router.acquire_trunk("g", "a").is_some());
+    }
+
+    #[test]
+    fn a_replaced_trunk_keeps_its_health_unless_its_address_changed() {
+        let add = |router: &mut Router, config: TrunkConfig, disabled: bool| {
+            let mut trunk = Trunk::new(config);
+            if disabled {
+                trunk.disable();
+            }
+            let mut group = TrunkGroup::new("g", "G");
+            group.add_trunk(trunk);
+            router.add_trunk_group(group);
+        };
+        let state = |router: &Router| {
+            let trunk = router.get_trunk_group("g").unwrap().get_trunk("a");
+            trunk.unwrap().state()
+        };
+        let config = || TrunkConfig::new("a", "one.example.com");
+        for down in [TrunkState::Cooldown, TrunkState::Failed] {
+            let mut router = Router::with_defaults();
+            add(&mut router, config(), false);
+            if down == TrunkState::Cooldown {
+                router.cooldown_trunk("g", "a", None);
+            } else {
+                router.set_trunk_reachable("a", false);
+            }
+            add(&mut router, config().with_priority(7), false);
+            assert_eq!(state(&router), down);
+            add(&mut router, config(), true);
+            assert_eq!(state(&router), TrunkState::Disabled);
+            add(&mut router, config(), false);
+            assert_eq!(state(&router), TrunkState::Available);
+        }
+        for corrected in [
+            config().with_port(5070),
+            config().with_tls_client_cert(true),
+            config().with_cooldown_secs(1),
+        ] {
+            let mut router = Router::with_defaults();
+            add(&mut router, config(), false);
+            router.cooldown_trunk("g", "a", None);
+            add(&mut router, corrected, false);
+            assert_eq!(state(&router), TrunkState::Available);
+        }
     }
 
     #[test]
