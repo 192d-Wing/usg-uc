@@ -314,6 +314,13 @@ behaviour. `deploy/helm/sbc/DEPLOYING.md` has the Helm steps.
   until a restart, also for a deleted trunk. An edit elsewhere in the group no
   longer puts a trunk that is down back into use, with `sbc-trunk-agent` too.
   An edited trunk is used until its first ping has a result.
+- **SBC:** saving a trunk group no longer sets the count of its calls in
+  progress back to zero, which let a trunk exceed `max_calls`, and no longer
+  ends the cooldown of a trunk whose address and cooldown time did not change.
+  A trunk now also cools down again after an earlier cooldown has expired.
+- **SBC:** a change of a trunk group is completed once the host names of its
+  trunks are looked up, also when the caller gives up half-way. So is a
+  removal, which is audited too.
 - **SBC trunk agent:** a TLS trunk is no longer marked down because the agent
   does not accept its certificate or TLS version. The agent's settings can
   differ from those of the daemon, which places the calls. A trunk that closes

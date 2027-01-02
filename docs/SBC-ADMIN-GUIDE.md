@@ -1140,6 +1140,8 @@ The health of a trunk is **unknown**, and calls still use it, until its first pi
 
 - A new trunk, or one with any changed setting, starts with new pings and a new registration. Its health is unknown, so calls use it until its first ping has a result.
 - A trunk that did not change keeps its registration and its health. If it is down, it stays down.
+- Calls in progress still count towards `max_calls` after the change. A cooldown goes on too, unless the trunk's `host`, `port`, `protocol`, TLS server name, `tls_client_cert` or cooldown time changed. If `max_calls` is now lower than the calls in progress, the trunk takes no new call until enough of them have ended; an emergency call can still use the reserve above the new limit. A trunk that is taken out of its group and added again starts at zero.
+- The SBC looks up the host names of the trunks before it changes anything. If that takes longer than the 10 s the management API waits, the change is saved but **not in force**: save the group again once the names resolve. Once the lookups are done, the change is completed even if the caller gives up.
 - A deleted trunk, or one with `options_ping_enabled` or `register_enabled` switched off, is no longer pinged or registered. The same goes for registration when `sip_username` or `sip_password` is missing. The SBC does not send the carrier an un-REGISTER, so the carrier's binding lasts until it expires.
 
 Health and registration are kept by trunk `id`: use each `id` in one trunk group only. In agent mode the agent makes the change at its next poll; see [Trunk Agent](#trunk-agent).

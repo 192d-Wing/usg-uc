@@ -1968,6 +1968,17 @@ fn tls_trunk_without_ca(group: &uc_routing::TrunkGroup, ca_configured: bool) -> 
     !ca_configured && group.non_tls_count() as usize != group.trunk_count()
 }
 
+/// Why a trunk group was not put in force.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TrunkGroupError {
+    /// The group is not valid; nothing was changed.
+    #[error("{0}")]
+    Refused(String),
+    /// The change failed half-way, or the daemon is shutting down.
+    #[error("the trunk group change did not finish")]
+    Unfinished,
+}
+
 /// Syncs a trunk group from MemStore JSON to the SipStack router, and
 /// its inbound mapping (source IP and transport → trunk group + CSS).
 ///
@@ -1976,7 +1987,7 @@ fn tls_trunk_without_ca(group: &uc_routing::TrunkGroup, ca_configured: bool) -> 
 pub async fn sync_trunk_group_to_router(
     state: &Arc<AppState>,
     group_json: &serde_json::Value,
-) -> Result<(), String> {
+) -> Result<(), TrunkGroupError> {
     sync_trunk_group_to_router_with(state, group_json, crate::sip_stack::resolve_trunk_host_ips)
         .await
 }
@@ -1989,7 +2000,7 @@ pub async fn load_trunk_group_to_router(
     state: &Arc<AppState>,
     group_json: &serde_json::Value,
     hosts: &ResolvedHosts,
-) -> Result<bool, String> {
+) -> Result<bool, TrunkGroupError> {
     let hosts = hosts.clone();
     let resolve = move |host: &str| hosts.0.get(host).cloned().unwrap_or_default();
     put_trunk_group(state, group_json, resolve, TrunkChange::Load).await
@@ -2081,7 +2092,7 @@ async fn sync_trunk_group_to_router_with<R>(
     state: &Arc<AppState>,
     group_json: &serde_json::Value,
     resolve: R,
-) -> Result<(), String>
+) -> Result<(), TrunkGroupError>
 where
     R: Fn(&str) -> Vec<std::net::IpAddr> + Send + 'static,
 {
@@ -2120,7 +2131,7 @@ async fn put_trunk_group<R>(
     group_json: &serde_json::Value,
     resolve: R,
     change: TrunkChange,
-) -> Result<bool, String>
+) -> Result<bool, TrunkGroupError>
 where
     R: Fn(&str) -> Vec<std::net::IpAddr> + Send + 'static,
 {
@@ -2129,27 +2140,59 @@ where
     };
     let Some(group) = trunk_group_from_json_admitted(group_json, |id, raw| {
         sip_stack.api_trunk_max_calls(id, raw)
-    })?
+    })
+    .map_err(TrunkGroupError::Refused)?
     else {
         return Ok(false);
     };
-    let id = group.id().to_string();
-    let id = id.as_str();
     if tls_trunk_without_ca(&group, sip_stack.trunk_tls_ca_configured()) {
         // NIST 800-53 Rev5: SC-8, SI-4 — the TLS trunk fails closed (no
         // trust anchors), so calls on it are refused; flag it loudly.
         tracing::error!(
-            trunk_group = id,
+            trunk_group = group.id(),
             "TLS trunk synced but security.trunk_tls_ca_path is not set; TLS connections to it will fail"
         );
     }
 
-    // Inbound trunk mapping: source IP and transport → trunk group + CSS.
-    let css_id = group_json.get("css_id").and_then(|v| v.as_str());
     let hosts = trunk_source_hosts(group_json);
     // Names are resolved before the trunk-sync guard is taken.
     let sources = crate::sip_stack::SipStack::resolve_trunk_sources_with(&hosts, resolve).await;
 
+    if change == TrunkChange::Load {
+        return Ok(
+            install_trunk_group(state, sip_stack, group, group_json, &sources, change).await,
+        );
+    }
+    // In a task of its own: a caller that gives up ends this future at any
+    // `await`, which must not leave the group half changed. A caller that
+    // gives up before this changes nothing.
+    // NIST 800-53 Rev5: CM-3, CP-8, SI-17
+    let (state, sip_stack) = (Arc::clone(state), Arc::clone(sip_stack));
+    let group_json = group_json.clone();
+    tokio::spawn(async move {
+        install_trunk_group(&state, &sip_stack, group, &group_json, &sources, change).await
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "Trunk group change did not finish");
+        TrunkGroupError::Unfinished
+    })
+}
+
+/// The part of [`put_trunk_group`] that changes the SIP stack, with the trunk
+/// names resolved. Returns whether the group was installed.
+async fn install_trunk_group(
+    state: &Arc<AppState>,
+    sip_stack: &crate::sip_stack::SipStack,
+    group: uc_routing::TrunkGroup,
+    group_json: &serde_json::Value,
+    sources: &std::collections::HashSet<crate::sip_stack::TrunkSourceKey>,
+    change: TrunkChange,
+) -> bool {
+    let id = group.id().to_string();
+    let id = id.as_str();
+    // Inbound trunk mapping: source IP and transport → trunk group + CSS.
+    let css_id = group_json.get("css_id").and_then(|v| v.as_str());
     // NIST 800-53 Rev5: AC-3, AC-4, CM-3 - router add, source map and peer
     // set change under the trunk-sync guard, so a concurrent removal runs
     // wholly before or after them. The source map is replaced (no hosts
@@ -2163,12 +2206,12 @@ where
     let window = sip_stack.sync_window();
     match change {
         TrunkChange::Sync => window.note(SavedTable::TrunkGroups, id),
-        TrunkChange::Load if window.is_noted(SavedTable::TrunkGroups, id) => return Ok(false),
+        TrunkChange::Load if window.is_noted(SavedTable::TrunkGroups, id) => return false,
         TrunkChange::Load => {}
     }
     sip_stack.add_trunk_group_to_router(group).await;
     sip_stack
-        .register_inbound_trunk_sources(id, css_id, &sources)
+        .register_inbound_trunk_sources(id, css_id, sources)
         .await;
     // The config-file load warning (`routing_warnings`) for a trusted group
     // with a non-TLS trunk, also for a group synced over REST/gRPC: its PAI
@@ -2199,7 +2242,7 @@ where
     drop(sync);
 
     tracing::info!(trunk_group = id, css = ?css_id, "Synced trunk group to SIP stack router");
-    Ok(true)
+    true
 }
 
 /// Builds a router `DialPlan` from the JSON entries of an API dial plan.
@@ -2413,6 +2456,33 @@ mod tests {
             .map(|t| t.config().max_calls)
     }
 
+    /// A save that is given up during its name lookup is not installed later,
+    /// when a newer one may be in force.
+    #[tokio::test]
+    async fn a_save_that_is_given_up_during_its_lookup_changes_nothing() {
+        let state = divided_state(1).await;
+        let (looked_up, done) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let resolver = move |_: &str| -> Vec<std::net::IpAddr> {
+            let _ = released.lock().unwrap().recv();
+            let _ = looked_up.send(());
+            Vec::new()
+        };
+        let g = serde_json::json!({"id": "slow", "trunks": [
+            {"id": "a", "host": "slow.carrier.test"}
+        ]});
+        let save = sync_trunk_group_to_router_with(&state, &g, resolver);
+        let given_up = tokio::time::timeout(std::time::Duration::from_millis(50), save).await;
+        assert!(given_up.is_err());
+        release.send(()).unwrap();
+        tokio::task::spawn_blocking(move || done.recv().unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(api_trunk_cap(&state, "slow", "a").await, None);
+    }
+
     /// SR-24: while a REST/gRPC trunk sync is blocked in name resolution,
     /// the trunk-sync guard and the inbound trunk map are free; the
     /// group's sources land once resolution finishes.
@@ -2510,7 +2580,7 @@ mod tests {
             let err = sync_trunk_group_to_router(&state, &g)
                 .await
                 .expect_err("rejected");
-            assert!(err.contains(needle), "{err}");
+            assert!(err.to_string().contains(needle), "{err}");
             assert_eq!(api_trunk_cap(&state, "g", "ok").await, None);
         }
         // max_calls = 0 is rejected under per_node as well.
