@@ -13,12 +13,12 @@
   "dependencies": {
     "@cloudscape-design/components": "^3.0.1310",
     "@cloudscape-design/global-styles": "^1.0.60",
-    "react": "^19.2.7",
+    "react": "^19.3.1",
     "react-dom": "^19.2.7",
     "react-router-dom": "^7.18.5"
   },
   "devDependencies": {
-    "@types/react": "^19.2.17",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.3.0",
     "typescript": "^7.0.2",
